@@ -115,6 +115,12 @@ impl Fonts {
         s.chars().map(|c| self.font(f).metrics(c, px).advance_width).sum()
     }
 
+    /// Baseline to the top of a capital H, in px: measured from the glyph, per font and size.
+    pub fn cap_height(&self, px: f32, f: Face) -> f32 {
+        let m = self.font(f).metrics('H', px);
+        m.height as f32 + m.ymin as f32
+    }
+
     /// Cut `s` with an ellipsis so it fits in `max` px.
     pub fn fit(&self, s: &str, px: f32, f: Face, max: f32) -> String {
         if self.width(s, px, f) <= max {

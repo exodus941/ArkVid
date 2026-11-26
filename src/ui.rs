@@ -107,14 +107,14 @@ enum Item {
 }
 
 const LEFT: &[Item] = &[
-    Item::Btn(Act::Stop), Item::Btn(Act::Prev), Item::Play, Item::Btn(Act::Next), Item::Sep,
+    Item::Btn(Act::Open), Item::Btn(Act::Stop), Item::Btn(Act::Prev), Item::Play, Item::Btn(Act::Next), Item::Sep,
     Item::Btn(Act::FPrev), Item::Btn(Act::FNext), Item::Sep,
     Item::Btn(Act::Loop), Item::Btn(Act::Ab), Item::Btn(Act::Cut),
 ];
 const RIGHT: &[Item] = &[
     Item::Speed, Item::Btn(Act::Sub), Item::Btn(Act::Zoom), Item::Btn(Act::Bars), Item::Sep,
     Item::Btn(Act::Hdr), Item::Btn(Act::Color), Item::Btn(Act::Filter), Item::Btn(Act::Snap), Item::Sep,
-    Item::Vol, Item::Sep, Item::Btn(Act::Open), Item::Btn(Act::List), Item::Btn(Act::Full),
+    Item::Vol, Item::Sep, Item::Btn(Act::List), Item::Btn(Act::Full),
 ];
 
 pub fn icon_svg(a: Act, alt: bool) -> &'static str {

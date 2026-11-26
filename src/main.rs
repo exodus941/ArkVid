@@ -8,6 +8,8 @@ mod config;
 mod export;
 mod filters;
 mod icon;
+#[cfg(windows)]
+mod osd;
 mod update;
 mod backup;
 #[cfg(windows)]
@@ -175,6 +177,12 @@ struct App {
     // tooltip / toast
     tip_act: Option<(Act, Instant)>,
     toast: Option<(String, Instant)>,
+    /// the OSD in the upper left (osd.rs): its window, what it shows, what it last drew
+    #[cfg(windows)]
+    osd: Option<osd::Osd>,
+    osd_msg: Option<(String, bool, Instant)>,
+    /// the position at the last poll, to tell a seek from playback
+    last_pos: (f64, Instant),
     tip_shown: Option<String>,
     // per-video
     video: Option<PathBuf>,
@@ -260,7 +268,109 @@ impl App {
     fn toast(&mut self, msg: impl Into<String>) {
         let m = msg.into();
         log(&format!("toast: {m}"));
-        self.toast = Some((m, Instant::now()));
+        self.osd(m, false);
+    }
+
+    /// Show `text` in the OSD; `mono` sets it in Geist Mono (times).
+    fn osd(&mut self, text: impl Into<String>, mono: bool) {
+        self.osd_msg = Some((text.into(), mono, Instant::now()));
+    }
+
+    /// The OSD for what changed since the last poll: volume, mute, speed, pause, seeks.
+    fn osd_changes(&mut self, old: &View, v: &View, idle: bool, pos: f64) {
+        let now = Instant::now();
+        let (p0, t0) = self.last_pos;
+        self.last_pos = (pos, now);
+        if idle || old.dur <= 0.0 || v.dur <= 0.0 {
+            return;
+        }
+        let t = format!("{} / {}", gfx::fmt_time(pos), gfx::fmt_time(v.dur));
+        if (v.volume - old.volume).abs() >= 0.5 {
+            self.osd(format!("Volume {:.0}%", v.volume), false);
+        } else if v.mute != old.mute {
+            self.osd(if v.mute { "Muted" } else { "Sound on" }, false);
+        } else if (v.speed - old.speed).abs() > 0.001 {
+            self.osd(format!("Speed {:.2}\u{00D7}", v.speed), false);
+        } else if v.paused != old.paused {
+            self.osd(format!("{}  {t}", if v.paused { "Paused" } else { "Playing" }), false);
+        } else {
+            // a jump the clock does not explain is a seek or a frame step
+            let expect = p0 + if old.paused { 0.0 } else { (now - t0).as_secs_f64() * v.speed };
+            if (pos - expect).abs() > 0.75 || (old.paused && v.paused && (pos - p0).abs() > 0.0005) {
+                self.osd(t, true);
+            }
+        }
+    }
+
+    /// Draw and place the OSD: the newest message (fading in and out over 250 ms around
+    /// 1.5 s), or, with no file open, how to open one, for as long as nothing is open.
+    /// It is drawn again every tick while it shows, so the frosted video under it moves.
+    #[cfg(windows)]
+    fn place_osd(&mut self) {
+        const HOLD: f32 = 1.5;
+        const FADE: f32 = 0.25;
+        let idle = self.video.is_none() && self.view.dur <= 0.0;
+        let msg = match &self.osd_msg {
+            Some((m, mono, t)) if t.elapsed().as_secs_f32() < HOLD + FADE => {
+                let e = t.elapsed().as_secs_f32();
+                // in over FADE, out over the last FADE
+                let a = (e / FADE).min(1.0).min((HOLD + FADE - e) / FADE).clamp(0.0, 1.0);
+                Some((m.clone(), *mono, a))
+            }
+            _ => None,
+        };
+        let msg = msg.or_else(|| idle.then(|| ("Click anywhere or drop files to open them".to_string(), false, 1.0)));
+        let minimized = self.window.as_ref().map(|w| w.is_minimized().unwrap_or(false)).unwrap_or(true);
+        if self.osd.is_none() {
+            return;
+        }
+        let Some((text, mono, fade)) = msg.filter(|_| !minimized) else {
+            self.osd.as_mut().unwrap().hide();
+            return;
+        };
+        let s = self.bar.scale;
+        let mut p = windows_sys::Win32::Foundation::POINT { x: (osd::MARGIN * s).round() as i32, y: (osd::MARGIN * s).round() as i32 };
+        unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(self.hwnd as _, &mut p) };
+        let face = if mono { gfx::Face::Mono } else { gfx::Face::Medium };
+        let px = osd::TEXT_PX * s;
+        let max = (self.size.0 as f32 - 2.0 * (osd::MARGIN + osd::PAD) * s).max(40.0 * s);
+        let text = self.bar.fonts.fit(&text, px, face, max);
+        let (w, h) = ((self.bar.fonts.width(&text, px, face) + 2.0 * osd::PAD * s).round() as usize, (osd::H * s).round() as usize);
+        // the screen under the pill and a blur radius around it, blurred
+        let m = (osd::BLUR * s).round() as usize;
+        let (cw, chh) = (w + 2 * m, h + 2 * m);
+        let mut under = osd::Osd::capture(p.x - m as i32, p.y - m as i32, cw as i32, chh as i32);
+        osd::blur(&mut under, cw, chh, m);
+        // the pill's shape, smooth at its round ends
+        let mut mask = resvg::tiny_skia::Pixmap::new(w as u32, h as u32).unwrap();
+        gfx::rrect(&mut mask, gfx::rect(0.0, 0.0, w as f32, h as f32), h as f32 / 2.0, &gfx::paint(0xFFFFFF, 1.0));
+        let mut pm = resvg::tiny_skia::Pixmap::new(w as u32, h as u32).unwrap();
+        let (ta, tint) = (osd::TINT_A, osd::TINT);
+        {
+            let out = pm.data_mut();
+            let mk = mask.data();
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    let j = ((y + m) * cw + x + m) * 4;
+                    let a = mk[i + 3] as f32 / 255.0;
+                    for c in 0..3 {
+                        let v = under[j + c] as f32 * (1.0 - ta) + tint[c] as f32 * ta;
+                        out[i + c] = (v * a).round() as u8;
+                    }
+                    out[i + 3] = mk[i + 3];
+                }
+            }
+        }
+        // the cap height sits in the middle of the pill
+        let base = ((h as f32 + self.bar.fonts.cap_height(px, face)) / 2.0).round();
+        self.bar.fonts.draw(&mut pm, &text, px, face, osd::PAD * s, base, 0xE8E8E8);
+        // test hook: the exact picture shown (the OSD is excluded from screen capture)
+        if let Some(f) = std::env::var_os("ARKVID_DUMP_OSD") {
+            let _ = pm.save_png(f);
+        }
+        let osd = self.osd.as_mut().unwrap();
+        osd.present(pm.data(), w as i32, h as i32, p.x, p.y, (fade * 255.0).round() as u8);
     }
 
     // ---------------------------------------------------------------- state
@@ -298,9 +408,12 @@ impl App {
         };
         // While the speed hold runs, the bar shows the held speed but the
         // speed menu keeps its own value.
+        let raw_pos = v.pos;
         v.pos = (v.pos * 10.0).round() / 10.0;
         v.cached = (v.cached * 2.0).round() / 2.0;
-        self.view = v;
+        let old = std::mem::replace(&mut self.view, v);
+        let (nv, idle_now) = (self.view.clone(), idle);
+        self.osd_changes(&old, &nv, idle_now, raw_pos);
     }
 
     fn set_show(&mut self, show: bool) {
@@ -1878,6 +1991,10 @@ impl ApplicationHandler<UserEv> for App {
         self.bar.scale = window.scale_factor() as f32;
         self.mpv = Some(mpv);
         self.window = Some(window);
+        #[cfg(windows)]
+        {
+            self.osd = Some(osd::Osd::new(hwnd as isize));
+        }
         let (tx, rx) = spawn_prober(self.dll.clone(), self.proxy.clone());
         self.dur_tx = Some(tx);
         self.dur_rx = Some(rx);
@@ -1927,9 +2044,15 @@ impl ApplicationHandler<UserEv> for App {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
         match ev {
             WindowEvent::CloseRequested => self.quit(el),
+            // Windows runs its own loop while the window is dragged: no tick comes until
+            // it ends, so the OSD follows each move here
+            #[cfg(windows)]
+            WindowEvent::Moved(_) => self.place_osd(),
             WindowEvent::Resized(s) => {
                 self.size = (s.width, s.height);
                 self.place_bar(true);
+                #[cfg(windows)]
+                self.place_osd();
                 self.pdirty = true;
                 self.ddirty = true;
             }
@@ -1950,7 +2073,7 @@ impl ApplicationHandler<UserEv> for App {
                 let zone = self.size.1 as f64 - 2.0 * self.bar.height_px() as f64;
                 if position.y >= zone {
                     self.poke();
-                } else if self.open.is_none() && !self.drawer && self.drag.is_none() {
+                } else if self.open.is_none() && !self.drawer && self.drag.is_none() && !(self.video.is_none() && self.view.dur <= 0.0) {
                     if self.show {
                         log(&format!("cursor at y={:.0} above the bar zone {zone:.0}", position.y));
                     }
@@ -1959,7 +2082,16 @@ impl ApplicationHandler<UserEv> for App {
                 }
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                // with no file open, a click on the empty video opens files; a click that
+                // only closes a panel or the drawer does not
+                let idle = self.video.is_none() && self.view.dur <= 0.0;
+                let closing = self.open.is_some() || self.drawer;
                 self.open_panel(None);
+                if idle && !closing {
+                    self.last_click = None;
+                    self.open_files_dialog(true);
+                    return;
+                }
                 let now = Instant::now();
                 if self.last_click.is_some_and(|t| now - t < Duration::from_millis(400)) {
                     self.toggle_fullscreen();
@@ -2025,7 +2157,9 @@ impl ApplicationHandler<UserEv> for App {
             self.side.position = self.view.pos;
             self.save_side();
         }
-        let busy = self.open.is_some() || self.drawer || self.hovering_bar || self.drag.is_some();
+        // with no file open the bar stays up: there is nothing to watch
+        let idle = self.video.is_none() && self.view.dur <= 0.0;
+        let busy = idle || self.open.is_some() || self.drawer || self.hovering_bar || self.drag.is_some();
         if self.show && !busy && now - self.last_move > IDLE_HIDE {
             self.set_show(false);
         }
@@ -2054,9 +2188,18 @@ impl ApplicationHandler<UserEv> for App {
             self.place_drawer();
         }
         self.place_tip();
-        let next = if fading || self.drag.is_some() || self.pdrag.is_some() || self.hold.is_some() {
+        #[cfg(windows)]
+        self.place_osd();
+        if self.osd_msg.as_ref().is_some_and(|m| m.2.elapsed() >= Duration::from_millis(1750)) {
+            self.osd_msg = None;
+        }
+        // the frosted video under a showing OSD moves: 30 frames a second
+        let osd_live = self.osd_msg.is_some();
+        let next = if osd_live {
+            now + Duration::from_millis(33)
+        } else if fading || self.drag.is_some() || self.pdrag.is_some() || self.hold.is_some() {
             now + Duration::from_millis(16)
-        } else if self.show || self.toast.is_some() || self.tip_act.is_some() {
+        } else if self.show || self.toast.is_some() || self.osd_msg.is_some() || self.tip_act.is_some() {
             (now + Duration::from_millis(100)).min(self.last_move + IDLE_HIDE + Duration::from_millis(1))
         } else {
             // while a video plays, the backup gets the position 4 times a second
@@ -2318,6 +2461,10 @@ fn main() {
         expected_next: None,
         tip_act: None,
         toast: None,
+        #[cfg(windows)]
+        osd: None,
+        osd_msg: None,
+        last_pos: (0.0, Instant::now()),
         tip_shown: None,
         video: None,
         guard: None,
