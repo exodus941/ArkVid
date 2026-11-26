@@ -1,0 +1,96 @@
+// Windows: a manifest that declares Windows 10 support. Without it, Windows
+// refuses layered child windows, and the interface windows are layered.
+// Release builds embed libmpv and ffmpeg (vendor/mpv, vendor/ffmpeg) as
+// zstd-compressed packs: per file a u32 name length, the name, a u64 size, the bytes.
+use std::io::Write;
+use std::path::Path;
+
+fn pack(files: &[std::path::PathBuf], out: &Path) {
+    let mut raw = Vec::new();
+    for f in files {
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        let data = std::fs::read(f).expect("read vendor file");
+        raw.extend((name.len() as u32).to_le_bytes());
+        raw.extend(name.as_bytes());
+        raw.extend((data.len() as u64).to_le_bytes());
+        raw.extend(&data);
+    }
+    let mut enc = zstd::Encoder::new(std::fs::File::create(out).unwrap(), 12).unwrap();
+    enc.multithread(8).unwrap();
+    enc.write_all(&raw).unwrap();
+    enc.finish().unwrap();
+}
+
+/// An ICO of PNG frames, 16 to 256 px.
+fn make_ico(svg: &Path, out: &Path) {
+    let data = std::fs::read(svg).expect("assets/icon.svg");
+    let tree = resvg::usvg::Tree::from_data(&data, &resvg::usvg::Options::default()).expect("valid SVG");
+    let sizes = [16u32, 20, 24, 32, 40, 48, 64, 96, 128, 256];
+    let pngs: Vec<Vec<u8>> = sizes
+        .iter()
+        .map(|&s| {
+            let mut pm = resvg::tiny_skia::Pixmap::new(s, s).unwrap();
+            let k = s as f32 / tree.size().width().max(tree.size().height());
+            resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(k, k), &mut pm.as_mut());
+            pm.encode_png().unwrap()
+        })
+        .collect();
+    let mut o = Vec::new();
+    o.extend([0u8, 0, 1, 0]);
+    o.extend((sizes.len() as u16).to_le_bytes());
+    let mut off = 6 + 16 * sizes.len() as u32;
+    for (s, p) in sizes.iter().zip(&pngs) {
+        let b = if *s >= 256 { 0 } else { *s as u8 };
+        o.extend([b, b, 0, 0]);
+        o.extend(1u16.to_le_bytes());
+        o.extend(32u16.to_le_bytes());
+        o.extend((p.len() as u32).to_le_bytes());
+        o.extend(off.to_le_bytes());
+        off += p.len() as u32;
+    }
+    for p in &pngs {
+        o.extend(p);
+    }
+    std::fs::write(out, o).unwrap();
+}
+
+fn main() {
+    println!("cargo:rustc-check-cfg=cfg(arkvid_embed_mpv)");
+    println!("cargo:rustc-check-cfg=cfg(arkvid_embed_ffmpeg)");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=vendor/mpv/libmpv-2.dll");
+    println!("cargo:rerun-if-changed=vendor/ffmpeg");
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
+        return;
+    }
+    embed_manifest::embed_manifest(embed_manifest::new_manifest("ArkVid")).expect("embed manifest");
+    // exe icon (Explorer, pins, Alt+Tab) from assets/icon.svg
+    println!("cargo:rerun-if-changed=assets/icon.svg");
+    let ico = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("icon.ico");
+    make_ico(Path::new("assets/icon.svg"), &ico);
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon(ico.to_str().unwrap());
+    if let Err(e) = res.compile() {
+        println!("cargo:warning=exe icon not embedded: {e}");
+    }
+    if std::env::var("PROFILE").map(|p| p != "release").unwrap_or(true) {
+        return;
+    }
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let mpv = Path::new("vendor/mpv/libmpv-2.dll");
+    if mpv.exists() {
+        pack(&[mpv.to_path_buf()], &out.join("mpv.pack.zst"));
+        println!("cargo:rustc-cfg=arkvid_embed_mpv");
+    }
+    let ff = Path::new("vendor/ffmpeg");
+    if ff.join("ffmpeg.exe").exists() && ff.join("ffprobe.exe").exists() {
+        let mut files: Vec<_> = std::fs::read_dir(ff)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().map(|x| x == "exe" || x == "dll").unwrap_or(false))
+            .collect();
+        files.sort();
+        pack(&files, &out.join("ffmpeg.pack.zst"));
+        println!("cargo:rustc-cfg=arkvid_embed_ffmpeg");
+    }
+}

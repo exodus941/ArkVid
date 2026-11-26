@@ -1,0 +1,216 @@
+//! Settings in `ArkVid.ini`, placed as in ArkImage:
+//! 1. AppData's ArkVid.ini, when it exists, always wins (it exists after an install).
+//! 2. Else ArkVid.ini beside the exe (portable), created on first run.
+//! 3. A folder ArkVid cannot write to falls back to AppData.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const INI: &str = "ArkVid.ini";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub bar_style: u8,
+    pub volume: f64,
+    pub opensubtitles_api_key: String,
+    pub sub_languages: String,
+    pub export_mode: u8,  // 0 lossless, 1 smart cut
+    pub export_scale: u8, // percent: 100, 66, 50, 33, 25
+    pub repeat_playlist: bool,
+    pub resume_playback: bool,
+    pub install_offered: bool,
+    pub dir: PathBuf,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            bar_style: 0,
+            volume: 100.0,
+            opensubtitles_api_key: String::new(),
+            sub_languages: "en".into(),
+            export_mode: 1,
+            export_scale: 100,
+            repeat_playlist: false,
+            resume_playback: true,
+            install_offered: false,
+            dir: PathBuf::new(),
+        }
+    }
+}
+
+/// Per-user settings folder: %APPDATA%\ArkVid, ~/Library/Application Support/ArkVid.
+pub fn roaming_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("ARKVID_APPDATA") {
+        return PathBuf::from(d);
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("ArkVid")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/ArkVid")
+    }
+}
+
+/// Per-user local data (unpacked DLL, shaders, fallback sidecars).
+pub fn local_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("ARKVID_APPDATA") {
+        return PathBuf::from(d).join("local");
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("ArkVid")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/ArkVid")
+    }
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+/// The folder whose ArkVid.ini is used, by the rules at the top.
+pub fn pick(appdata: PathBuf, exe_dir: Option<PathBuf>) -> PathBuf {
+    if appdata.join(INI).exists() {
+        return appdata;
+    }
+    let Some(e) = exe_dir else { return appdata };
+    let ini = e.join(INI);
+    if ini.exists() || fs::write(&ini, b"").is_ok() {
+        return e;
+    }
+    appdata
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let dir = pick(roaming_dir(), exe_dir());
+        let mut c = Config { dir: dir.clone(), ..Default::default() };
+        if let Ok(text) = fs::read_to_string(dir.join(INI)) {
+            for (k, v) in parse(&text) {
+                c.set(&k, &v);
+            }
+        }
+        c.save();
+        c
+    }
+
+    fn set(&mut self, k: &str, v: &str) {
+        let b = |v: &str| v == "1" || v == "true";
+        match k {
+            "bar_style" => self.bar_style = v.parse().unwrap_or(0).min(2),
+            "volume" => self.volume = v.parse().unwrap_or(100.0f64).clamp(0.0, 200.0),
+            "opensubtitles_api_key" => self.opensubtitles_api_key = v.to_string(),
+            "sub_languages" => self.sub_languages = v.to_string(),
+            "export_mode" => self.export_mode = v.parse().unwrap_or(1).min(1),
+            "export_scale" => {
+                let s: u8 = v.parse().unwrap_or(100);
+                self.export_scale = if [100, 66, 50, 33, 25].contains(&s) { s } else { 100 };
+            }
+            "repeat_playlist" => self.repeat_playlist = b(v),
+            "resume_playback" => self.resume_playback = b(v),
+            "install_offered" => self.install_offered = b(v),
+            _ => {}
+        }
+    }
+
+    pub fn save(&self) {
+        let text = format!(
+            "; ArkVid settings\n\
+             ; 0 panel, 1 glass, 2 compact (Ctrl+B)\n\
+             bar_style = {}\n\
+             volume = {}\n\
+             ; free key from opensubtitles.com (Consumers), for the subtitle finder\n\
+             opensubtitles_api_key = {}\n\
+             ; preferred subtitle languages, comma separated ISO 639-1\n\
+             sub_languages = {}\n\
+             ; clip export: 0 lossless keyframe cut, 1 smart cut\n\
+             export_mode = {}\n\
+             ; clip export size in percent: 100, 66, 50, 33, 25\n\
+             export_scale = {}\n\
+             repeat_playlist = {}\n\
+             ; reopen each video where it was left (playlist drawer: Resume)\n\
+             resume_playback = {}\n\
+             install_offered = {}\n",
+            self.bar_style,
+            self.volume,
+            self.opensubtitles_api_key,
+            self.sub_languages,
+            self.export_mode,
+            self.export_scale,
+            self.repeat_playlist as u8,
+            self.resume_playback as u8,
+            self.install_offered as u8,
+        );
+        let path = self.dir.join(INI);
+        if fs::write(&path, text.as_bytes()).is_err() {
+            let d = roaming_dir();
+            let _ = fs::create_dir_all(&d);
+            let _ = fs::write(d.join(INI), text.as_bytes());
+        }
+    }
+}
+
+/// `key = value` lines; `;` and `#` start comments.
+pub fn parse(text: &str) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with(';') || l.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = l.split_once('=') {
+            m.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("arkvid-cfg-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn appdata_wins_then_local_then_new() {
+        let d = tmp("pick");
+        let (a, e) = (d.join("appdata"), d.join("exe"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&e).unwrap();
+        // no ini anywhere: a new local one
+        assert_eq!(pick(a.clone(), Some(e.clone())), e);
+        assert!(e.join(INI).exists());
+        // AppData's exists (after an install): it wins
+        fs::write(a.join(INI), "").unwrap();
+        assert_eq!(pick(a.clone(), Some(e.clone())), a);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unwritable_folder_uses_appdata() {
+        let d = tmp("ro");
+        let a = d.join("appdata");
+        let e = d.join("exe").join("missing");
+        assert_eq!(pick(a.clone(), Some(e)), a);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn parse_skips_comments() {
+        let m = parse("; c\nbar_style = 2\n# x\nvolume=150\n");
+        assert_eq!(m.get("bar_style").map(String::as_str), Some("2"));
+        assert_eq!(m.get("volume").map(String::as_str), Some("150"));
+        assert_eq!(m.len(), 2);
+    }
+}

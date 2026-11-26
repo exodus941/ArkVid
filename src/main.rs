@@ -1,0 +1,2352 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! ArkVid. mpv draws the video into our window (`wid`), so it keeps its full
+//! GPU pipeline (gpu-next, d3d11, tone mapping, shaders). The interface is
+//! layered child windows above mpv's video window: the bar, one panel, the
+//! playlist drawer and a tooltip.
+
+mod config;
+mod export;
+mod filters;
+mod icon;
+mod update;
+mod backup;
+#[cfg(windows)]
+mod stackdump;
+mod ipc;
+mod drive;
+mod gfx;
+mod install;
+mod libinit;
+mod mpv;
+#[cfg(windows)]
+mod overlay_win;
+mod panel;
+mod playlist;
+mod sidecar;
+mod subs;
+mod ui;
+
+use config::Config;
+use export::Progress;
+use overlay_win::{Kind, OvEvent, Overlay};
+use panel::{PHit, Pw, Ui};
+use playlist::{DHit, DrawState, Dw, Entry, Playlist};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use sidecar::{Marker, Sidecar};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use ui::{Act, Bar, Style, View};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{Fullscreen, Window, WindowId};
+
+/// Fixed playback behaviour from SPEC.md.
+const MPV_OPTS: &[(&str, &str)] = &[
+    ("vo", "gpu-next"),
+    ("hwdec", "auto-safe"),
+    // stop on the last frame of the last file; earlier files go on to the next
+    ("keep-open", "yes"),
+    ("volume-max", "200"),
+    ("background-color", "#000000"),
+    // mpv owns and paints the video window from the start, so an empty or
+    // resized window shows black, not stale white
+    ("force-window", "yes"),
+    ("idle", "yes"),
+    ("input-default-bindings", "no"),
+    ("input-vo-keyboard", "no"),
+    ("input-cursor-passthrough", "yes"), // the mouse reaches our window, not mpv's
+    ("osc", "no"),
+    ("osd-level", "0"),
+    ("terminal", "yes"),
+    ("msg-level", "all=warn"),
+    // HDR Fixer on by default: tone map with per-scene peak detection.
+    ("tone-mapping", "auto"),
+    ("hdr-compute-peak", "yes"),
+    // perfect loops and gapless playlists
+    ("gapless-audio", "yes"),
+    ("prefetch-playlist", "yes"),
+    ("cache", "yes"),
+    ("demuxer-max-bytes", "64MiB"),
+    ("audio-pitch-correction", "yes"),
+    ("screenshot-format", "png"),
+    ("screenshot-template", "%F %wH-%wM-%wS"),
+    ("sub-auto", "fuzzy"),
+];
+
+/// Every UI animation takes 250 ms (SPEC).
+const ANIM: Duration = Duration::from_millis(250);
+/// The bar hides this long after the mouse stops.
+const IDLE_HIDE: Duration = Duration::from_millis(2000);
+/// The speed hold starts after the keys are held alone this long.
+const HOLD_DELAY: Duration = Duration::from_millis(250);
+const TIP_DELAY: Duration = Duration::from_millis(600);
+
+const BAR: u8 = 0;
+const PANEL: u8 = 1;
+const DRAWER: u8 = 2;
+const TIP: u8 = 3;
+
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+#[derive(Debug)]
+pub enum UserEv {
+    Wake,
+    FileLoaded,
+    EndFile,
+    /// script-message from mpv's IPC (test hooks)
+    Message(Vec<String>),
+    /// files from a second launch (ipc.rs): they replace what plays
+    Open(Vec<String>),
+    Update(update::Outcome),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Open {
+    Act(Act),
+    Marker(usize),
+}
+
+struct Hold {
+    tier: u8,
+    since: Instant,
+    cancelled: bool,
+    /// Set once active: speed and mute to restore.
+    restore: Option<(f64, bool)>,
+}
+
+#[derive(Default)]
+struct Cutter {
+    rx: Option<Receiver<Progress>>,
+    status: String,
+    last: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct SubState {
+    rx: Option<Receiver<Result<Vec<subs::Found>, String>>>,
+    dl: Option<Receiver<Result<PathBuf, String>>>,
+    results: Vec<subs::Found>,
+    status: String,
+    auto: bool,
+}
+
+struct App {
+    cfg: Config,
+    files: Vec<String>,
+    proxy: EventLoopProxy<UserEv>,
+    window: Option<Arc<Window>>,
+    hwnd: isize,
+    mpv: Option<Arc<mpv::Mpv>>,
+    ov: Vec<Overlay>,
+    bar: Bar,
+    view: View,
+    drawn: Option<(View, Style, u32, u32)>,
+    alpha: f32,
+    show: bool,
+    fade_from: (f32, Instant),
+    was_fading: bool,
+    last_move: Instant,
+    cursor_hidden: bool,
+    hovering_bar: bool,
+    drag: Option<Act>,
+    mods: ModifiersState,
+    last_click: Option<Instant>,
+    size: (u32, u32),
+    // panel
+    open: Option<Open>,
+    phits: Vec<PHit>,
+    phover: Option<Pw>,
+    pdrag: Option<Pw>,
+    pdirty: bool,
+    // drawer
+    pl: Playlist,
+    drawer: bool,
+    dhits: Vec<DHit>,
+    dstate: DrawState,
+    dpress: Option<(usize, f32, bool)>, // row, y, dragging
+    dlast: Option<(usize, Instant)>,
+    ddirty: bool,
+    expected_next: Option<String>,
+    // tooltip / toast
+    tip_act: Option<(Act, Instant)>,
+    toast: Option<(String, Instant)>,
+    tip_shown: Option<String>,
+    // per-video
+    video: Option<PathBuf>,
+    /// crash recovery: the backup process and the state it last got (backup.rs)
+    guard: Option<backup::Guard>,
+    /// after a takeover: the state to reopen, until its file has loaded
+    restore: Option<backup::State>,
+    side_path: PathBuf,
+    side: Sidecar,
+    side_saved: Option<Sidecar>,
+    last_save: Instant,
+    // features
+    hold: Option<Hold>,
+    cutter: Cutter,
+    bars_rx: Option<Receiver<Result<Option<String>, String>>>,
+    subs: SubState,
+    edit: Option<String>,
+    shader_dir: PathBuf,
+    dur_tx: Option<Sender<String>>,
+    dur_rx: Option<Receiver<(String, f64)>>,
+    dump: Option<String>,
+    dll: Option<PathBuf>,
+}
+
+/// Per-file read-ahead option for loadfile, by the drive the file is on.
+fn read_ahead(path: &str) -> String {
+    let k = drive::kind(path);
+    log(&format!("drive {k:?}: read-ahead {}", k.read_ahead()));
+    format!("demuxer-max-bytes={}", k.read_ahead())
+}
+
+/// Rewind cache: 256 MiB, or 128 MiB on a machine with less than 8 GB of RAM.
+fn rewind_cache() -> &'static str {
+    if installed_ram_gb() < 8.0 {
+        "128MiB"
+    } else {
+        "256MiB"
+    }
+}
+
+/// Installed RAM in GB (as sold, not as usable). ARKVID_TEST_RAM_GB overrides it.
+fn installed_ram_gb() -> f64 {
+    if let Some(v) = std::env::var("ARKVID_TEST_RAM_GB").ok().and_then(|v| v.parse().ok()) {
+        return v;
+    }
+    #[cfg(windows)]
+    {
+        let mut kb = 0u64;
+        if unsafe { windows_sys::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory(&mut kb) } != 0 {
+            return kb as f64 / (1024.0 * 1024.0);
+        }
+    }
+    16.0
+}
+
+fn log(msg: &str) {
+    if std::env::var_os("ARKVID_DUMP_BAR").is_some() || std::env::var_os("ARKVID_LOG").is_some() {
+        eprintln!("[{:>6}] {msg}", START.get().map(|t| t.elapsed().as_millis()).unwrap_or(0));
+    }
+}
+
+impl App {
+    fn mpv(&self) -> &mpv::Mpv {
+        self.mpv.as_ref().unwrap()
+    }
+
+    fn cmd(&self, args: &[&str]) {
+        if let Err(e) = self.mpv().command(args) {
+            log(&e);
+        }
+    }
+
+    fn set(&self, k: &str, v: &str) {
+        if let Err(e) = self.mpv().set(k, v) {
+            log(&e);
+        }
+    }
+
+    fn getf(&self, k: &str) -> Option<f64> {
+        self.mpv().get(k).and_then(|s| s.parse().ok())
+    }
+
+    fn toast(&mut self, msg: impl Into<String>) {
+        let m = msg.into();
+        log(&format!("toast: {m}"));
+        self.toast = Some((m, Instant::now()));
+    }
+
+    // ---------------------------------------------------------------- state
+
+    fn poll_view(&mut self) {
+        let m = self.mpv();
+        let f = |n: &str| m.get(n).and_then(|s| s.parse::<f64>().ok());
+        let b = |n: &str| m.get(n).as_deref() == Some("yes");
+        let idle = b("idle-active");
+        let mut v = View {
+            paused: b("pause") || idle,
+            pos: if idle { 0.0 } else { f("time-pos").unwrap_or(0.0) },
+            dur: if idle { 0.0 } else { f("duration").unwrap_or(0.0) },
+            cached: f("demuxer-cache-time").unwrap_or(0.0),
+            volume: f("volume").unwrap_or(100.0),
+            mute: b("mute"),
+            looping: m.get("loop-file").as_deref() == Some("inf"),
+            ab_a: f("ab-loop-a"),
+            ab_b: f("ab-loop-b"),
+            speed: f("speed").unwrap_or(1.0),
+            hdr: self.side.hdr,
+            crop: !self.side.crop.is_empty(),
+            color: self.side.color.on && !self.side.color.is_neutral(),
+            filter: self.side.filter.on,
+            zoomed: self.side.zoom != "fit",
+            subs: m.get("sid").map(|s| s != "no" && s != "auto").unwrap_or(false),
+            list: self.drawer,
+            open: match self.open {
+                Some(Open::Act(a)) => Some(a),
+                _ => None,
+            },
+            markers: self.side.markers.iter().map(|m| m.t).collect(),
+            hover: self.view.hover,
+            drag_seek: self.view.drag_seek,
+        };
+        // While the speed hold runs, the bar shows the held speed but the
+        // speed menu keeps its own value.
+        v.pos = (v.pos * 10.0).round() / 10.0;
+        v.cached = (v.cached * 2.0).round() / 2.0;
+        self.view = v;
+    }
+
+    fn set_show(&mut self, show: bool) {
+        if show != self.show {
+            self.fade_from = (self.alpha, Instant::now());
+            self.show = show;
+            log(&format!("bar show={show}"));
+            if show {
+                self.ov[BAR as usize].set_visible(true);
+            }
+        }
+        self.show_cursor(show || !self.is_fullscreen());
+    }
+
+    fn show_cursor(&mut self, on: bool) {
+        if let Some(w) = &self.window {
+            w.set_cursor_visible(on);
+        }
+        self.cursor_hidden = !on;
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.window.as_ref().map(|w| w.fullscreen().is_some()).unwrap_or(false)
+    }
+
+    fn toggle_fullscreen(&self) {
+        if let Some(w) = &self.window {
+            w.set_fullscreen(if w.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) });
+        }
+    }
+
+    /// The cursor left the window (not just onto the bar): hide the bar now.
+    fn left_window(&mut self) {
+        if self.open.is_some() || self.drawer || self.drag.is_some() || !self.cursor_outside() {
+            return;
+        }
+        self.hovering_bar = false;
+        self.set_show(false);
+    }
+
+    #[cfg(windows)]
+    fn cursor_outside(&self) -> bool {
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+        // test hook: 1 the cursor is outside, 0 it is inside (on the bar)
+        if let Some(v) = std::env::var_os("ARKVID_TEST_OUTSIDE") {
+            return v == "1";
+        }
+        let mut p = POINT { x: 0, y: 0 };
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe {
+            if GetCursorPos(&mut p) == 0 || GetWindowRect(self.hwnd as _, &mut r) == 0 {
+                return false;
+            }
+        }
+        p.x < r.left || p.x >= r.right || p.y < r.top || p.y >= r.bottom
+    }
+
+    #[cfg(not(windows))]
+    fn cursor_outside(&self) -> bool {
+        true
+    }
+
+    fn poke(&mut self) {
+        self.last_move = Instant::now();
+        self.set_show(true);
+    }
+
+    // ------------------------------------------------------------ per video
+
+    fn save_side(&mut self) {
+        let Some(v) = self.video.clone() else { return };
+        if self.side_saved.as_ref() == Some(&self.side) {
+            return;
+        }
+        self.side_path = sidecar::save(&v, &self.side_path, &self.side);
+        self.side_saved = Some(self.side.clone());
+        log(&format!("sidecar saved: {}", self.side_path.display()));
+    }
+
+    /// After a crash: the playlist, the file, and the window as they were.
+    fn restore_session(&mut self, s: backup::State) {
+        if let Some(w) = &self.window {
+            if s.fs {
+                w.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else if s.max {
+                w.set_maximized(true);
+            } else if s.w > 0 && s.h > 0 {
+                w.set_outer_position(winit::dpi::PhysicalPosition::new(s.x, s.y));
+                let _ = w.request_inner_size(winit::dpi::PhysicalSize::new(s.w, s.h));
+            }
+        }
+        let list = if s.list.is_empty() { vec![s.current.clone()] } else { s.list.clone() };
+        self.pl.add(&list);
+        for p in &list {
+            if let Some(tx) = &self.dur_tx {
+                let _ = tx.send(p.clone());
+            }
+        }
+        let i = self.pl.items.iter().position(|e| e.path == s.current).unwrap_or(0);
+        let e = self.pl.play_index(i);
+        self.play_entry(e);
+        self.ddirty = true;
+    }
+
+    /// Normal exit: save, and tell the backup to stand down.
+    fn quit(&mut self, el: &ActiveEventLoop) {
+        if let Some(g) = &mut self.guard {
+            g.bye();
+        }
+        self.side.position = self.view.pos;
+        self.save_side();
+        self.cfg.volume = self.view.volume;
+        self.cfg.save();
+        el.exit();
+    }
+
+    /// The state the backup needs to reopen this window after a crash.
+    fn backup_state(&self) -> backup::State {
+        let w = self.window.as_ref();
+        let pos = w.and_then(|w| w.outer_position().ok()).unwrap_or_default();
+        let size = w.map(|w| w.inner_size()).unwrap_or_default();
+        backup::State {
+            list: self.pl.items.iter().map(|e| e.path.clone()).collect(),
+            current: self.mpv().get("path").unwrap_or_default(),
+            pos: self.getf("time-pos").unwrap_or(0.0),
+            paused: self.view.paused,
+            x: pos.x,
+            y: pos.y,
+            w: size.width,
+            h: size.height,
+            max: w.map(|w| w.is_maximized()).unwrap_or(false),
+            fs: self.is_fullscreen(),
+        }
+    }
+
+    fn on_file_loaded(&mut self) {
+        let path = self.mpv().get("path").unwrap_or_default();
+        // mpv went on to the file we queued as next (entry 1 of its two-entry
+        // list): move the model with it. Paths are not compared: mpv may
+        // report them with other slashes.
+        let pos = self.getf("playlist-pos").unwrap_or(0.0) as i64;
+        if self.expected_next.is_some() && pos >= 1 {
+            self.pl.advance();
+        }
+        self.expected_next = None;
+        self.sync_next();
+        self.ddirty = true;
+
+        self.save_side();
+        let p = PathBuf::from(&path);
+        let local = p.exists();
+        self.video = if local { Some(p.clone()) } else { None };
+        if local {
+            let (s, sp) = sidecar::load(&p);
+            self.side = s;
+            self.side_path = sp;
+            self.side_saved = None;
+            // first open creates the file (SPEC: created the first time the video opens)
+            self.save_side();
+        } else {
+            self.side = Sidecar::default();
+        }
+        self.apply_all();
+        let dur = self.getf("duration").unwrap_or(0.0);
+        let resume = self.side.position;
+        if let Some(s) = self.restore.take() {
+            // after a crash: the exact position, whatever the Resume setting
+            self.cmd(&["seek", &format!("{:.3}", s.pos), "absolute+exact"]);
+            self.set("pause", if s.paused { "yes" } else { "no" });
+            self.toast(format!("Recovered at {}", gfx::fmt_time(s.pos)));
+            log(&format!("recovered at {:.3}", s.pos));
+        } else if self.cfg.resume_playback && resume > 5.0 && (dur <= 0.0 || resume < dur - 5.0) {
+            self.cmd(&["seek", &format!("{resume:.3}"), "absolute+exact"]);
+            self.toast(format!("Resumed at {}", gfx::fmt_time(resume)));
+        }
+        let title = self.mpv().get("media-title").unwrap_or_default();
+        if let Some(w) = &self.window {
+            w.set_title(&format!("{title} - ArkVid"));
+        }
+        log(&format!(
+            "loaded: {title} | vo={} hwdec={}",
+            self.mpv().get("current-vo").unwrap_or_default(),
+            self.mpv().get("hwdec-current").unwrap_or_default()
+        ));
+        if let Some(i) = self.pl.now_index() {
+            if self.pl.items[i].dur.is_none() && dur > 0.0 {
+                self.pl.items[i].dur = Some(dur);
+            }
+        }
+        self.subs.results.clear();
+        self.subs.status.clear();
+        self.auto_subs();
+        self.raise_all();
+    }
+
+    fn raise_all(&self) {
+        for o in &self.ov {
+            if o.visible() {
+                o.raise();
+            }
+        }
+    }
+
+    /// mpv's playlist holds the current file and the next one only.
+    fn sync_next(&mut self) {
+        let count = self.getf("playlist-count").unwrap_or(0.0) as i64;
+        if count > 1 {
+            self.cmd(&["playlist-clear"]); // keeps the current file
+        }
+        if let Some(n) = self.pl.next() {
+            if self.pl.now.is_some() {
+                self.cmd(&["loadfile", &n.path, "append", "-1", &read_ahead(&n.path)]);
+                self.expected_next = Some(n.path);
+            }
+        }
+    }
+
+    fn play_entry(&mut self, e: Option<Entry>) {
+        if let Some(e) = e {
+            self.save_side();
+            self.expected_next = None;
+            self.cmd(&["loadfile", &e.path, "replace", "-1", &read_ahead(&e.path)]);
+            self.set("pause", "no");
+            self.ddirty = true;
+        }
+    }
+
+    fn add_files(&mut self, paths: Vec<String>, play: bool) {
+        let mut list = Vec::new();
+        for p in paths {
+            let pb = PathBuf::from(&p);
+            if pb.is_dir() {
+                let mut v: Vec<PathBuf> = std::fs::read_dir(&pb)
+                    .map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| playlist::is_media(p)).collect())
+                    .unwrap_or_default();
+                v.sort();
+                list.extend(v.into_iter().map(|p| p.to_string_lossy().into_owned()));
+            } else {
+                list.push(p);
+            }
+        }
+        if list.is_empty() {
+            return;
+        }
+        let first = self.pl.items.len();
+        self.pl.add(&list);
+        for p in &list {
+            if let Some(tx) = &self.dur_tx {
+                let _ = tx.send(p.clone());
+            }
+        }
+        let idle = self.mpv().get("idle-active").as_deref() == Some("yes");
+        if play || idle {
+            let e = self.pl.play_index(first);
+            self.play_entry(e);
+        } else {
+            // the next file may have changed
+            self.sync_next();
+        }
+        self.ddirty = true;
+    }
+
+    // ---------------------------------------------------- apply per-video
+
+    fn apply_all(&mut self) {
+        self.apply_zoom();
+        self.set("video-crop", &self.side.crop.clone());
+        self.apply_hdr();
+        self.apply_shaders();
+    }
+
+    fn apply_hdr(&self) {
+        let (tm, peak) = if self.side.hdr { ("auto", "yes") } else { ("clip", "no") };
+        self.set("tone-mapping", tm);
+        self.set("hdr-compute-peak", peak);
+    }
+
+    fn apply_zoom(&self) {
+        let z = self.side.zoom.as_str();
+        let (panscan, keep, unscaled, zoom) = match z {
+            "fill" => ("1", "yes", "no", "0"),
+            "stretch" => ("0", "no", "no", "0"),
+            "50" => ("0", "yes", "yes", "-1"),
+            "100" => ("0", "yes", "yes", "0"),
+            "200" => ("0", "yes", "yes", "1"),
+            _ => ("0", "yes", "no", "0"),
+        };
+        self.set("panscan", panscan);
+        self.set("keepaspect", keep);
+        self.set("video-unscaled", unscaled);
+        self.set("video-zoom", zoom);
+    }
+
+    /// Colour correction and filters share mpv's shader list and options.
+    fn apply_shaders(&mut self) {
+        let c = self.side.color.clone();
+        let on = c.on;
+        let v = |x: i32| if on { x.to_string() } else { "0".into() };
+        self.set("brightness", &v(c.brightness));
+        self.set("contrast", &v(c.contrast));
+        self.set("saturation", &v(c.saturation));
+        self.set("gamma", &v(c.gamma));
+        self.set("lut", if on { &c.lut } else { "" });
+        let dir = self.shader_dir.to_string_lossy().replace('\\', "/");
+        let (props, mut shaders) = filters::apply(&self.side.filter, &dir);
+        for (k, val) in props {
+            self.set(&k, &val);
+        }
+        let color_active = on && (c.temperature != 0 || c.shadows != 0 || c.mids != 0 || c.highlights != 0);
+        if color_active {
+            shaders.push(format!("{dir}/color.glsl"));
+        }
+        self.cmd(&["change-list", "glsl-shaders", "clr", ""]);
+        for s in &shaders {
+            self.cmd(&["change-list", "glsl-shaders", "append", s]);
+        }
+        let mut opts = format!(
+            "temperature={:.2},shadows={:.2},mids={:.2},highlights={:.2}",
+            c.temperature as f64 / 100.0,
+            c.shadows as f64 / 100.0,
+            c.mids as f64 / 100.0,
+            c.highlights as f64 / 100.0
+        );
+        opts.push(',');
+        opts.push_str(&filters::sharpen_opts(&self.side.filter));
+        self.set("glsl-shader-opts", &opts);
+        log(&format!("shaders: {shaders:?}"));
+    }
+
+    // ------------------------------------------------------------- actions
+
+    fn act(&mut self, a: Act, right: bool, x: f32) {
+        match a {
+            Act::Stop => {
+                self.save_side();
+                self.cmd(&["stop"]);
+                self.pl.now = None;
+                self.video = None;
+                self.side = Sidecar::default();
+                self.side_saved = None;
+                self.ddirty = true;
+                if let Some(w) = &self.window {
+                    w.set_title("ArkVid");
+                }
+            }
+            Act::Prev => {
+                if self.view.pos > 3.0 {
+                    self.cmd(&["seek", "0", "absolute"]);
+                } else {
+                    let e = self.pl.prev();
+                    self.play_entry(e);
+                }
+            }
+            Act::Next => {
+                if self.pl.next().is_some() {
+                    let e = self.pl.advance();
+                    self.play_entry(e);
+                }
+            }
+            Act::Play => {
+                if self.mpv().get("idle-active").as_deref() == Some("yes") {
+                    if let Some(i) = self.pl.cursor.or(if self.pl.items.is_empty() { None } else { Some(0) }) {
+                        let e = self.pl.play_index(i);
+                        self.play_entry(e);
+                    } else {
+                        self.open_files_dialog(true);
+                    }
+                } else if self.mpv().get("eof-reached").as_deref() == Some("yes") {
+                    self.cmd(&["seek", "0", "absolute"]);
+                    self.set("pause", "no");
+                } else {
+                    self.cmd(&["cycle", "pause"]);
+                }
+            }
+            Act::FPrev => self.cmd(&["frame-back-step"]),
+            Act::FNext => self.cmd(&["frame-step"]),
+            Act::Loop => {
+                self.cmd(&["cycle-values", "loop-file", "inf", "no"]);
+                // turned on while stopped on the last frame: start the loop
+                let on = self.mpv().get("loop-file").as_deref() == Some("inf");
+                if on && self.mpv().get("eof-reached").as_deref() == Some("yes") {
+                    self.cmd(&["seek", "0", "absolute"]);
+                    self.set("pause", "no");
+                }
+            }
+            Act::Ab => self.cmd(&["ab-loop"]),
+            Act::Snap => self.snapshot(),
+            Act::Bars => self.black_bars(),
+            Act::Hdr => {
+                self.side.hdr = !self.side.hdr;
+                self.apply_hdr();
+                self.toast(if self.side.hdr { "HDR Fixer on" } else { "HDR Fixer off" });
+            }
+            Act::Mute => self.cmd(&["cycle", "mute"]),
+            Act::Full => self.toggle_fullscreen(),
+            Act::Open => self.open_files_dialog(true),
+            Act::List => self.toggle_drawer(),
+            Act::Seek => {
+                let t = self.bar.track_frac(Act::Seek, x) * self.view.dur;
+                if right {
+                    self.add_marker(t, true);
+                    return;
+                }
+                self.view.drag_seek = Some(t);
+                self.cmd(&["seek", &format!("{t:.3}"), "absolute+keyframes"]);
+            }
+            Act::Marker(i) => {
+                if right {
+                    self.open_panel(Some(Open::Marker(i)));
+                    self.edit = Some(self.side.markers.get(i).map(|m| m.name.clone()).unwrap_or_default());
+                } else if let Some(m) = self.side.markers.get(i) {
+                    let t = m.t;
+                    self.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
+                }
+            }
+            Act::Vol => {
+                let v = (self.bar.track_frac(Act::Vol, x) * 200.0).round();
+                self.set("volume", &format!("{v}"));
+                self.set("mute", "no");
+            }
+            Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter => {
+                let o = Some(Open::Act(a));
+                self.open_panel(if self.open == o { None } else { o });
+            }
+        }
+    }
+
+    fn snapshot(&mut self) {
+        let dir = dirs::picture_dir().unwrap_or_else(|| PathBuf::from(".")).join("ArkVid");
+        let _ = std::fs::create_dir_all(&dir);
+        self.set("screenshot-dir", &dir.to_string_lossy());
+        self.cmd(&["screenshot", "video"]);
+        self.toast(format!("Snapshot saved to {}", dir.display()));
+    }
+
+    fn black_bars(&mut self) {
+        if !self.side.crop.is_empty() {
+            self.side.crop.clear();
+            self.set("video-crop", "");
+            self.toast("Black bars restored");
+            return;
+        }
+        let Some(v) = self.video.clone() else { return };
+        let (pos, dur) = (self.view.pos, self.view.dur);
+        let (tx, rx) = channel();
+        self.bars_rx = Some(rx);
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(export::detect_bars(&v, pos, dur));
+            let _ = p.send_event(UserEv::Wake);
+        });
+        self.toast("Looking for black bars");
+    }
+
+    fn add_marker(&mut self, t: f64, open: bool) {
+        self.side.markers.push(Marker { t, name: String::new() });
+        self.side.markers.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let i = self.side.markers.iter().position(|m| m.t == t).unwrap_or(0);
+        self.toast(format!("Marker at {}", gfx::fmt_time(t)));
+        if open {
+            self.open_panel(Some(Open::Marker(i)));
+            self.edit = Some(String::new());
+        }
+        self.save_side();
+    }
+
+    fn toggle_drawer(&mut self) {
+        self.drawer = !self.drawer;
+        self.ddirty = true;
+        if !self.drawer {
+            self.ov[DRAWER as usize].set_visible(false);
+        }
+    }
+
+    /// `play`: the files replace what plays (Open button, Ctrl+O); else they join the queue (drawer +).
+    fn open_files_dialog(&mut self, play: bool) {
+        let mut pats = String::new();
+        for e in playlist::VIDEO_EXT.iter().chain(playlist::AUDIO_EXT) {
+            pats.push_str(&format!("*.{e};"));
+        }
+        let title = if play { "Open in ArkVid" } else { "Add to ArkVid" };
+        let files = overlay_win::open_files(self.hwnd, title, &[("Media files", &pats), ("All files", "*.*")], true);
+        if !files.is_empty() {
+            self.add_files(files, play);
+        }
+    }
+
+    fn open_panel(&mut self, o: Option<Open>) {
+        if self.open != o {
+            self.open = o;
+            self.phover = None;
+            self.pdrag = None;
+            if !matches!(o, Some(Open::Marker(_))) {
+                self.edit = None;
+            }
+        }
+        self.pdirty = true;
+        if o.is_none() {
+            self.ov[PANEL as usize].set_visible(false);
+        }
+    }
+
+    // --------------------------------------------------------------- panels
+
+    fn build_panel(&mut self) {
+        let Some(open) = self.open else { return };
+        let s = self.bar.scale;
+        let side = self.side.clone();
+        let speed = self.view.speed;
+        let tracks = self.sub_tracks();
+        let sid = self.mpv().get("sid").unwrap_or_default();
+        let ab = (self.view.ab_a, self.view.ab_b);
+        let cfg = (self.cfg.export_mode, self.cfg.export_scale);
+        let cut_status = self.cutter.status.clone();
+        let cut_last = self.cutter.last.is_some();
+        let cut_busy = self.cutter.rx.is_some();
+        let subs_results: Vec<(String, String)> = self.subs.results.iter().map(|f| (f.name.clone(), f.lang.clone())).collect();
+        let subs_status = self.subs.status.clone();
+        let edit = self.edit.clone();
+        let (width, build): (f32, Box<dyn Fn(&mut Ui)>) = match open {
+            Open::Act(Act::Speed) => (208.0, Box::new(move |ui: &mut Ui| {
+                ui.header("Playback speed", None);
+                let labels: Vec<String> = (1..=16).map(|i| format!("{:.2}", i as f64 * 0.25)).collect();
+                for row in 0..4 {
+                    let ids: Vec<Pw> = (0..4).map(|c| Pw::Speed((row * 4 + c) as u8)).collect();
+                    let ls: Vec<&str> = (0..4).map(|c| labels[row * 4 + c].as_str()).collect();
+                    let sel = (0..4).position(|c| ((row * 4 + c + 1) as f64 * 0.25 - speed).abs() < 1e-6);
+                    ui.chips(&ids, &ls, sel);
+                }
+                ui.note("Hold Ctrl 2\u{00D7} \u{00B7} +Shift 4\u{00D7} \u{00B7} +Alt 8\u{00D7}", gfx::S500);
+            })),
+            Open::Act(Act::Zoom) => (232.0, Box::new(move |ui: &mut Ui| {
+                ui.header("Zoom", None);
+                for (i, (k, l)) in ZOOMS.iter().enumerate() {
+                    ui.item(Pw::Zoom(i as u8), l, "", side.zoom == *k);
+                }
+                ui.sep();
+                ui.item(Pw::Zoom(99), "Fit window to video", "", false);
+            })),
+            Open::Act(Act::Sub) => (320.0, Box::new(move |ui: &mut Ui| {
+                ui.header("Subtitles", None);
+                ui.item(Pw::SubOff, "Off", "", sid == "no" || sid.is_empty());
+                for (id, label) in &tracks {
+                    ui.item(Pw::SubTrack(*id), label, "", sid == id.to_string());
+                }
+                ui.sep();
+                ui.item(Pw::SubLoadFile, "Load file\u{2026}", "", false);
+                ui.button(Pw::SubSearch, "Find online", true);
+                for (i, (name, lang)) in subs_results.iter().enumerate() {
+                    ui.item(Pw::SubResult(i), name, lang, false);
+                }
+                if !subs_status.is_empty() {
+                    ui.note(&subs_status, gfx::S400);
+                }
+            })),
+            Open::Act(Act::Cut) => (296.0, Box::new(move |ui: &mut Ui| {
+                ui.header("Loop Cutter", None);
+                match ab {
+                    (Some(a), Some(b)) => ui.note(&format!("A {}  \u{2192}  B {}  ({:.1} s)", gfx::fmt_time(a), gfx::fmt_time(b), b - a), gfx::S300),
+                    _ => ui.note("Set A and B with the A-B button first (L).", gfx::ROSE),
+                }
+                ui.note("Cut", gfx::S500);
+                ui.chips(&[Pw::CutMode(0), Pw::CutMode(1)], &["Lossless", "Smart cut"], Some(cfg.0 as usize));
+                ui.note("Size", gfx::S500);
+                let sizes = [100u8, 66, 50, 33, 25];
+                let ids: Vec<Pw> = sizes.iter().map(|&v| Pw::CutScale(v)).collect();
+                ui.chips(&ids, &["100%", "66%", "50%", "33%", "25%"], sizes.iter().position(|&v| v == cfg.1));
+                let hint = if cfg.1 != 100 {
+                    "Scaled clips are re-encoded."
+                } else if cfg.0 == 0 {
+                    "No re-encode; cuts land on keyframes."
+                } else {
+                    "Exact frames; only the edges are re-encoded."
+                };
+                ui.note(hint, gfx::S400);
+                ui.button(Pw::CutExport, if cut_busy { "Exporting\u{2026}" } else { "Export clip" }, !cut_busy);
+                if !cut_status.is_empty() {
+                    ui.note(&cut_status, gfx::S400);
+                }
+                if cut_last {
+                    ui.button(Pw::CutReveal, "Show in folder", false);
+                }
+            })),
+            Open::Act(Act::Color) => (296.0, Box::new(move |ui: &mut Ui| {
+                let c = &side.color;
+                ui.header("Colour Correction", Some((Pw::ColorOn, c.on)));
+                let vals = [c.brightness, c.contrast, c.saturation, c.gamma, c.temperature, c.shadows, c.mids, c.highlights];
+                for (i, name) in COLOR_NAMES.iter().enumerate() {
+                    ui.slider(Pw::ColorSlider(i as u8), name, vals[i] as f32, -100.0, 100.0, &format!("{:+}", vals[i]), true);
+                }
+                let lut = Path::new(&c.lut).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "No LUT".into());
+                ui.note(&format!("LUT: {lut}"), gfx::S400);
+                ui.buttons2((Pw::ColorLut, "Load LUT\u{2026}", false), (Pw::ColorLutClear, "Clear LUT", false));
+                ui.button(Pw::ColorReset, "Reset", false);
+            })),
+            Open::Act(Act::Filter) => (312.0, Box::new(move |ui: &mut Ui| {
+                let f = &side.filter;
+                ui.header("Filters", Some((Pw::FilterOn, f.on)));
+                let pi = filters::preset_index(f);
+                for (i, p) in filters::PRESETS.iter().enumerate() {
+                    ui.item(Pw::FilterPreset(i as u8), p.0, "", pi == Some(i));
+                }
+                ui.sep();
+                ui.note(&format!("Kernel: {}", filters::KERNELS[f.kernel as usize]), gfx::S300);
+                ui.buttons2((Pw::KernelPrev, "\u{2039} Previous", false), (Pw::KernelNext, "Next \u{203A}", false));
+                ui.slider(Pw::FilterSlider(0), "Sharpen", f.amount as f32, 0.0, 400.0, &format!("{:.2}", f.amount as f32 / 100.0), false);
+                ui.slider(Pw::FilterSlider(1), "Radius", f.radius as f32, 30.0, 300.0, &format!("{:.2}", f.radius as f32 / 100.0), false);
+                ui.slider(Pw::FilterSlider(2), "Threshold", f.threshold as f32, 0.0, 64.0, &format!("{}", f.threshold), false);
+                ui.item(Pw::FilterClamp, "Clamp ringing", "", f.clamp);
+            })),
+            Open::Marker(i) => (264.0, Box::new(move |ui: &mut Ui| {
+                let t = side.markers.get(i).map(|m| m.t).unwrap_or(0.0);
+                ui.header(&format!("Marker at {}", gfx::fmt_time(t)), None);
+                ui.field(Pw::MarkerName, edit.as_deref().unwrap_or(""), "Name (optional)", edit.is_some());
+                ui.buttons2((Pw::MarkerSave, "Save", true), (Pw::MarkerDelete, "Delete", false));
+            })),
+            Open::Act(_) => return,
+        };
+        let (pm, hits) = panel::render(width, s, self.phover, &mut self.bar.fonts, &mut self.bar.icons, |ui| build(ui));
+        // anchor above the button (or marker), inside the window
+        let anchor = match open {
+            Open::Act(a) => self.bar.rect_of(a),
+            Open::Marker(i) => self.bar.rect_of(Act::Marker(i)),
+        };
+        let bar_top = self.size.1 as f32 - self.bar.height_px() as f32;
+        let cx = anchor.map(|r| r.left() + r.width() / 2.0).unwrap_or(self.size.0 as f32 / 2.0);
+        let (pw, ph) = (pm.width() as f32, pm.height() as f32);
+        let x = (cx - pw / 2.0).clamp(8.0 * s, (self.size.0 as f32 - pw - 8.0 * s).max(0.0));
+        let y = (bar_top - ph - 8.0 * s).max(8.0 * s);
+        let o = &mut self.ov[PANEL as usize];
+        o.set_visible(true);
+        o.present(pm.data(), pw as i32, ph as i32, x.round() as i32, y.round() as i32, 255);
+        if std::env::var_os("ARKVID_HITS").is_some() {
+            let (px, py) = (x.round(), y.round());
+            let list: Vec<String> = hits.iter().map(|h| format!("{:?}@{},{}", h.w, (px + h.r.left() + h.r.width() / 2.0).round(), (py + h.r.top() + h.r.height() / 2.0).round())).collect();
+            log(&format!("panel {open:?} at {px},{py} {pw}x{ph}: {}", list.join(" ")));
+        }
+        self.phits = hits;
+        self.pdirty = false;
+    }
+
+    fn sub_tracks(&self) -> Vec<(i64, String)> {
+        let m = self.mpv();
+        let n = m.get("track-list/count").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        let mut v = Vec::new();
+        for i in 0..n {
+            if m.get(&format!("track-list/{i}/type")).as_deref() != Some("sub") {
+                continue;
+            }
+            let id = m.get(&format!("track-list/{i}/id")).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let lang = m.get(&format!("track-list/{i}/lang")).unwrap_or_default();
+            let title = m.get(&format!("track-list/{i}/title")).unwrap_or_default();
+            let ext = m.get(&format!("track-list/{i}/external")).as_deref() == Some("yes");
+            let mut label = [lang, title].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" \u{00B7} ");
+            if label.is_empty() {
+                label = format!("Track {id}");
+            }
+            if ext {
+                label.push_str(" (file)");
+            }
+            v.push((id, label));
+        }
+        v
+    }
+
+    fn panel_click(&mut self, w: Pw, x: f32) {
+        match w {
+            Pw::Speed(i) => {
+                let sp = (i as f64 + 1.0) * 0.25;
+                self.set("speed", &format!("{sp:.2}"));
+            }
+            Pw::Zoom(99) => {
+                let (w, h) = (self.getf("dwidth").unwrap_or(0.0), self.getf("dheight").unwrap_or(0.0));
+                if w > 0.0 && h > 0.0 {
+                    if let Some(win) = &self.window {
+                        // no larger than 90% of the monitor, same shape
+                        let (mut fw, mut fh) = (w, h);
+                        if let Some(m) = win.current_monitor() {
+                            let ms = m.size();
+                            let k = (ms.width as f64 * 0.9 / w).min(ms.height as f64 * 0.9 / h).min(1.0);
+                            fw = (w * k).round();
+                            fh = (h * k).round();
+                        }
+                        let _ = win.request_inner_size(PhysicalSize::new(fw as u32, fh as u32));
+                    }
+                    self.side.zoom = "fit".into();
+                    self.apply_zoom();
+                }
+            }
+            Pw::Zoom(i) => {
+                self.side.zoom = ZOOMS[i as usize].0.into();
+                self.apply_zoom();
+            }
+            Pw::SubOff => self.set("sid", "no"),
+            Pw::SubTrack(id) => self.set("sid", &id.to_string()),
+            Pw::SubLoadFile => {
+                let f = overlay_win::open_files(self.hwnd, "Load subtitles", &[("Subtitles", "*.srt;*.ass;*.ssa;*.vtt;*.sub;*.sup"), ("All files", "*.*")], false);
+                if let Some(p) = f.first() {
+                    self.cmd(&["sub-add", p, "select"]);
+                }
+            }
+            Pw::SubSearch => self.search_subs(false),
+            Pw::SubResult(i) => self.download_sub(i),
+            Pw::CutMode(m) => {
+                self.cfg.export_mode = m;
+                self.cfg.save();
+            }
+            Pw::CutScale(v) => {
+                self.cfg.export_scale = v;
+                self.cfg.save();
+            }
+            Pw::CutExport => self.export_clip(),
+            Pw::CutReveal => {
+                if let Some(p) = &self.cutter.last {
+                    overlay_win::reveal(&p.to_string_lossy());
+                }
+            }
+            Pw::ColorOn => {
+                self.side.color.on = !self.side.color.on;
+                self.apply_shaders();
+            }
+            Pw::ColorSlider(_) | Pw::FilterSlider(_) => self.panel_slide(w, x),
+            Pw::ColorLut => {
+                let f = overlay_win::open_files(self.hwnd, "Load LUT", &[("LUT files", "*.cube;*.3dl"), ("All files", "*.*")], false);
+                if let Some(p) = f.first() {
+                    self.side.color.lut = p.clone();
+                    self.side.color.on = true;
+                    self.apply_shaders();
+                }
+            }
+            Pw::ColorLutClear => {
+                self.side.color.lut.clear();
+                self.apply_shaders();
+            }
+            Pw::ColorReset => {
+                self.side.color = sidecar::Color::default();
+                self.apply_shaders();
+            }
+            Pw::FilterOn => {
+                self.side.filter.on = !self.side.filter.on;
+                self.apply_shaders();
+            }
+            Pw::FilterPreset(i) => {
+                let p = filters::PRESETS[i as usize];
+                let f = &mut self.side.filter;
+                f.on = true;
+                f.kernel = p.1;
+                f.amount = p.2;
+                f.radius = p.3;
+                f.threshold = p.4;
+                self.apply_shaders();
+            }
+            Pw::KernelPrev | Pw::KernelNext => {
+                let k = self.side.filter.kernel as i32 + if w == Pw::KernelNext { 1 } else { -1 };
+                self.side.filter.kernel = ((k - 1).rem_euclid(21) + 1) as u8;
+                self.side.filter.on = true;
+                self.apply_shaders();
+            }
+            Pw::FilterClamp => {
+                self.side.filter.clamp = !self.side.filter.clamp;
+                self.apply_shaders();
+            }
+            Pw::MarkerName => {
+                if self.edit.is_none() {
+                    self.edit = Some(String::new());
+                }
+            }
+            Pw::MarkerSave => self.marker_save(),
+            Pw::MarkerDelete => {
+                if let Some(Open::Marker(i)) = self.open {
+                    if i < self.side.markers.len() {
+                        self.side.markers.remove(i);
+                    }
+                }
+                self.open_panel(None);
+                self.save_side();
+            }
+        }
+        self.pdirty = true;
+        self.save_side();
+    }
+
+    fn marker_save(&mut self) {
+        if let (Some(Open::Marker(i)), Some(name)) = (self.open, self.edit.clone()) {
+            if let Some(m) = self.side.markers.get_mut(i) {
+                m.name = name.trim().to_string();
+            }
+        }
+        self.edit = None;
+        self.open_panel(None);
+        self.save_side();
+    }
+
+    fn panel_slide(&mut self, w: Pw, x: f32) {
+        let Some(h) = self.phits.iter().find(|h| h.w == w).copied() else { return };
+        let Some((min, max, tr)) = h.slide else { return };
+        let px = x - self.ov[PANEL as usize].x as f32;
+        let f = ((px - tr.left()) / tr.width()).clamp(0.0, 1.0);
+        let v = (min + (max - min) * f).round() as i32;
+        match w {
+            Pw::ColorSlider(i) => {
+                let c = &mut self.side.color;
+                c.on = true;
+                let slot = match i {
+                    0 => &mut c.brightness,
+                    1 => &mut c.contrast,
+                    2 => &mut c.saturation,
+                    3 => &mut c.gamma,
+                    4 => &mut c.temperature,
+                    5 => &mut c.shadows,
+                    6 => &mut c.mids,
+                    _ => &mut c.highlights,
+                };
+                // snap to 0 near the middle
+                *slot = if v.abs() <= 2 { 0 } else { v };
+            }
+            Pw::FilterSlider(i) => {
+                let f = &mut self.side.filter;
+                f.on = true;
+                match i {
+                    0 => f.amount = v as u16,
+                    1 => f.radius = v as u16,
+                    _ => f.threshold = v as u8,
+                }
+            }
+            _ => {}
+        }
+        self.apply_shaders();
+        self.pdirty = true;
+    }
+
+    // --------------------------------------------------------------- export
+
+    fn export_clip(&mut self) {
+        if self.cutter.rx.is_some() {
+            return;
+        }
+        let (Some(a), Some(b)) = (self.view.ab_a, self.view.ab_b) else {
+            self.cutter.status = "Set A and B first.".into();
+            return;
+        };
+        let Some(src) = self.video.clone() else { return };
+        let mode = if self.cfg.export_mode == 0 { export::Mode::Lossless } else { export::Mode::Smart };
+        let scale = self.cfg.export_scale;
+        let (tx, rx) = channel();
+        self.cutter.rx = Some(rx);
+        self.cutter.status = "Starting".into();
+        let p = self.proxy.clone();
+        let (txw, rxw) = channel::<Progress>();
+        std::thread::spawn(move || export::export(src, a, b, mode, scale, txw));
+        std::thread::spawn(move || {
+            for m in rxw {
+                let end = matches!(m, Progress::Done(_) | Progress::Failed(_));
+                let _ = tx.send(m);
+                let _ = p.send_event(UserEv::Wake);
+                if end {
+                    break;
+                }
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ subtitles
+
+    fn auto_subs(&mut self) {
+        if self.cfg.opensubtitles_api_key.is_empty() || self.video.is_none() {
+            return;
+        }
+        let audio = self.pl.now_entry().map(|e| e.is_audio()).unwrap_or(false);
+        if audio || !self.sub_tracks().is_empty() {
+            return;
+        }
+        self.search_subs(true);
+    }
+
+    fn search_subs(&mut self, auto: bool) {
+        let Some(v) = self.video.clone() else { return };
+        let key = self.cfg.opensubtitles_api_key.clone();
+        let langs = self.cfg.sub_languages.clone();
+        let (tx, rx) = channel();
+        self.subs.rx = Some(rx);
+        self.subs.auto = auto;
+        self.subs.status = "Searching".into();
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(subs::search(&v, &key, &langs));
+            let _ = p.send_event(UserEv::Wake);
+        });
+        self.pdirty = true;
+    }
+
+    fn download_sub(&mut self, i: usize) {
+        let (Some(v), Some(f)) = (self.video.clone(), self.subs.results.get(i).cloned()) else { return };
+        let key = self.cfg.opensubtitles_api_key.clone();
+        let (tx, rx) = channel();
+        self.subs.dl = Some(rx);
+        self.subs.status = format!("Downloading {}", f.name);
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(subs::download(&v, &f, &key));
+            let _ = p.send_event(UserEv::Wake);
+        });
+    }
+
+    fn poll_jobs(&mut self) {
+        if let Some(rx) = &self.cutter.rx {
+            while let Ok(m) = rx.try_recv() {
+                match m {
+                    Progress::Step(s) => self.cutter.status = s,
+                    Progress::Done(p) => {
+                        self.cutter.status = format!("Saved {}", p.file_name().unwrap_or_default().to_string_lossy());
+                        self.cutter.last = Some(p.clone());
+                        self.cutter.rx = None;
+                        log(&format!("export done: {}", p.display()));
+                        self.toast("Clip exported");
+                        break;
+                    }
+                    Progress::Failed(e) => {
+                        self.cutter.status = e.clone();
+                        self.cutter.rx = None;
+                        log(&format!("export failed: {e}"));
+                        break;
+                    }
+                }
+                self.pdirty = true;
+            }
+        }
+        if let Some(rx) = &self.bars_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.bars_rx = None;
+                match r {
+                    Ok(Some(c)) => {
+                        log(&format!("crop: {c}"));
+                        self.side.crop = c.clone();
+                        self.set("video-crop", &c);
+                        self.toast(format!("Black bars removed ({c})"));
+                        self.save_side();
+                    }
+                    Ok(None) => self.toast("No black bars found"),
+                    Err(e) => self.toast(e),
+                }
+            }
+        }
+        if let Some(rx) = &self.subs.rx {
+            if let Ok(r) = rx.try_recv() {
+                self.subs.rx = None;
+                match r {
+                    Ok(v) => {
+                        let exact = v.first().map(|f| f.hash_match).unwrap_or(false);
+                        self.subs.status = match (v.is_empty(), exact) {
+                            (true, _) => "Nothing found".into(),
+                            (false, true) => format!("{} found; first matches this exact file", v.len()),
+                            (false, false) => format!("{} found by name; pick one", v.len()),
+                        };
+                        log(&format!("subtitle search: {}", self.subs.status));
+                        self.subs.results = v;
+                        // automatic loading only for an exact file match: a name
+                        // match can belong to another film or cut
+                        if self.subs.auto && exact {
+                            self.download_sub(0);
+                        }
+                    }
+                    Err(e) => {
+                        log(&format!("subtitle search: {e}"));
+                        self.subs.status = e;
+                    }
+                }
+                self.pdirty = true;
+            }
+        }
+        if let Some(rx) = &self.subs.dl {
+            if let Ok(r) = rx.try_recv() {
+                self.subs.dl = None;
+                match r {
+                    Ok(p) => {
+                        self.cmd(&["sub-add", &p.to_string_lossy(), "select"]);
+                        self.subs.status = "Loaded".into();
+                        self.toast("Subtitles loaded");
+                    }
+                    Err(e) => self.subs.status = e,
+                }
+                self.pdirty = true;
+            }
+        }
+        if let Some(rx) = &self.dur_rx {
+            let mut any = false;
+            while let Ok((p, d)) = rx.try_recv() {
+                for e in self.pl.items.iter_mut().chain(self.pl.queue.iter_mut()) {
+                    if e.path == p {
+                        e.dur = Some(d);
+                        any = true;
+                    }
+                }
+            }
+            if any {
+                self.ddirty = true;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- speed hold
+
+    fn hold_tier(&self) -> u8 {
+        let m = self.mods;
+        let ctrl = m.control_key() || m.super_key();
+        if !ctrl || self.edit.is_some() {
+            return 0;
+        }
+        match (m.shift_key(), m.alt_key()) {
+            (true, true) => 8,
+            (true, false) => 4,
+            (false, false) => 2,
+            (false, true) => 0, // Ctrl+Alt alone is AltGr on many layouts
+        }
+    }
+
+    fn mods_changed(&mut self) {
+        let tier = self.hold_tier();
+        match (&mut self.hold, tier) {
+            (None, 0) => {}
+            (None, t) => {
+                log(&format!("hold armed {t}x"));
+                self.hold = Some(Hold { tier: t, since: Instant::now(), cancelled: false, restore: None });
+            }
+            (Some(_), 0) => self.hold_release(),
+            (Some(h), t) => {
+                if h.tier != t {
+                    h.tier = t;
+                    if h.restore.is_some() {
+                        self.hold_apply();
+                    } else {
+                        h.since = Instant::now();
+                    }
+                }
+            }
+        }
+    }
+
+    fn hold_cancel(&mut self) {
+        if let Some(h) = &mut self.hold {
+            if h.restore.is_none() {
+                h.cancelled = true;
+            }
+        }
+    }
+
+    fn hold_tick(&mut self) {
+        let fire = matches!(&self.hold, Some(h) if !h.cancelled && h.restore.is_none() && h.since.elapsed() >= HOLD_DELAY);
+        if fire {
+            let speed = self.getf("speed").unwrap_or(1.0);
+            let mute = self.mpv().get("mute").as_deref() == Some("yes");
+            if let Some(h) = &mut self.hold {
+                h.restore = Some((speed, mute));
+            }
+            self.hold_apply();
+        }
+    }
+
+    fn hold_apply(&mut self) {
+        let Some(h) = &self.hold else { return };
+        let (t, mute) = (h.tier, h.restore.map(|r| r.1).unwrap_or(false));
+        self.set("speed", &format!("{t}"));
+        // audio mutes above 4x (SPEC)
+        self.set("mute", if t > 4 || mute { "yes" } else { "no" });
+        log(&format!("hold speed {t}x"));
+    }
+
+    fn hold_release(&mut self) {
+        if let Some(h) = self.hold.take() {
+            if let Some((sp, mute)) = h.restore {
+                self.set("speed", &format!("{sp}"));
+                self.set("mute", if mute { "yes" } else { "no" });
+                log(&format!("hold released, speed {sp}"));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- drawing
+
+    fn place_bar(&mut self, force: bool) {
+        let (w, h) = self.size;
+        self.bar.width = w as f32;
+        let bh = self.bar.height_px();
+        let key = (self.view.clone(), self.bar.style, w, h);
+        let a = (self.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if force || self.drawn.as_ref() != Some(&key) {
+            let pm = self.bar.draw(&self.view);
+            self.ov[BAR as usize].present(pm.data(), pm.width() as i32, bh as i32, 0, h as i32 - bh as i32, a);
+            if let Some(p) = &self.dump {
+                let _ = pm.save_png(p);
+            }
+            self.drawn = Some(key);
+            // panels that show live values follow the bar
+            if matches!(self.open, Some(Open::Act(Act::Speed | Act::Cut | Act::Sub))) {
+                self.pdirty = true;
+            }
+        } else {
+            self.ov[BAR as usize].fade(a);
+        }
+    }
+
+    fn place_drawer(&mut self) {
+        if !self.drawer {
+            return;
+        }
+        let s = self.bar.scale;
+        let dw = (playlist::DRAWER_W * s).round().min(self.size.0 as f32);
+        let dh = (self.size.1 as f32 - self.bar.height_px() as f32).max(100.0);
+        let (pm, hits) = playlist::draw(&self.pl, &self.dstate, s, dw, dh, &mut self.bar.fonts, &mut self.bar.icons);
+        let o = &mut self.ov[DRAWER as usize];
+        o.set_visible(true);
+        o.present(pm.data(), dw as i32, dh as i32, self.size.0 as i32 - dw as i32, 0, 255);
+        if std::env::var_os("ARKVID_HITS").is_some() {
+            let x0 = self.size.0 as f32 - dw;
+            let list: Vec<String> = hits.iter().filter(|h| !matches!(h.w, Dw::Row(i) if i > 6)).map(|h| format!("{:?}@{},{}", h.w, (x0 + h.r.left() + h.r.width() / 2.0).round(), (h.r.top() + h.r.height() / 2.0).round())).collect();
+            log(&format!("drawer: {}", list.join(" ")));
+            let order: Vec<String> = self.pl.items.iter().map(|e| e.title.clone()).collect();
+            log(&format!("order: {} | sel {:?} | queue {}", order.join(", "), self.pl.sel, self.pl.queue.len()));
+        }
+        self.dhits = hits;
+        self.ddirty = false;
+    }
+
+    fn place_tip(&mut self) {
+        let s = self.bar.scale;
+        let tip = if let Some((m, t)) = &self.toast {
+            if t.elapsed() < Duration::from_millis(1800) { Some((m.clone(), None)) } else { None }
+        } else {
+            None
+        };
+        if tip.is_none() {
+            self.toast = None;
+        }
+        let tip = tip.or_else(|| match self.tip_act {
+            Some((a, t)) if t.elapsed() >= TIP_DELAY && self.show && self.open.is_none() => {
+                let name = match a {
+                    Act::Marker(i) => self.side.markers.get(i).map(|m| {
+                        let n = if m.name.is_empty() { "Marker".to_string() } else { m.name.clone() };
+                        format!("{n} \u{00B7} {}", gfx::fmt_time(m.t))
+                    }).unwrap_or_default(),
+                    _ => a.name().to_string(),
+                };
+                Some((name, self.bar.rect_of(a)))
+            }
+            _ => None,
+        });
+        let key = tip.as_ref().map(|t| t.0.clone());
+        if key == self.tip_shown {
+            return;
+        }
+        self.tip_shown = key;
+        let o = &mut self.ov[TIP as usize];
+        match tip {
+            None => o.set_visible(false),
+            Some((text, anchor)) => {
+                let pm = panel::pill(&text, s, &mut self.bar.fonts);
+                let (pw, ph) = (pm.width() as f32, pm.height() as f32);
+                let (x, y) = match anchor {
+                    Some(r) => {
+                        let top = self.size.1 as f32 - self.bar.height_px() as f32 + r.top();
+                        (r.left() + r.width() / 2.0 - pw / 2.0, top - ph - 8.0 * s)
+                    }
+                    None => (self.size.0 as f32 / 2.0 - pw / 2.0, 24.0 * s),
+                };
+                let x = x.clamp(8.0 * s, (self.size.0 as f32 - pw - 8.0 * s).max(0.0));
+                o.set_visible(true);
+                o.present(pm.data(), pw as i32, ph as i32, x.round() as i32, y.round() as i32, 255);
+            }
+        }
+    }
+
+    // --------------------------------------------------------------- input
+
+    fn overlay_events(&mut self) {
+        for OvEvent { id, kind } in overlay_win::take_events() {
+            if !matches!(kind, Kind::Move(..)) {
+                log(&format!("ui event {id} {kind:?}"));
+            }
+            match id {
+                BAR => self.bar_event(kind),
+                PANEL => self.panel_event(kind),
+                DRAWER => self.drawer_event(kind),
+                _ => {}
+            }
+        }
+    }
+
+    fn bar_event(&mut self, k: Kind) {
+        match k {
+            Kind::Move(x, y) => {
+                self.hovering_bar = true;
+                self.poke();
+                if let Some(d @ (Act::Seek | Act::Vol)) = self.drag {
+                    self.act(d, false, x);
+                }
+                let h = self.drag.or(self.bar.hit(x, y));
+                if h != self.view.hover {
+                    self.tip_act = h.map(|a| (a, Instant::now()));
+                }
+                self.view.hover = h;
+            }
+            Kind::Down(x, y, right) => {
+                self.tip_act = None;
+                if let Some(a) = self.bar.hit(x, y) {
+                    if !a.has_panel() && !matches!(a, Act::Marker(_)) && !(a == Act::Seek && right) && self.open.is_some() {
+                        self.open_panel(None);
+                    }
+                    self.drag = Some(a);
+                    self.act(a, right, x);
+                } else {
+                    self.open_panel(None);
+                }
+            }
+            Kind::Up(x, _) => {
+                if self.drag == Some(Act::Seek) && self.view.drag_seek.is_some() {
+                    let t = self.bar.track_frac(Act::Seek, x) * self.view.dur;
+                    self.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
+                    self.view.drag_seek = None;
+                }
+                self.drag = None;
+            }
+            Kind::Wheel(d) => {
+                // over the bar: volume
+                self.cmd(&["add", "volume", &format!("{}", (d * 5.0).round())]);
+            }
+            Kind::Leave => {
+                if self.drag.is_none() {
+                    self.hovering_bar = false;
+                    self.view.hover = None;
+                    self.tip_act = None;
+                }
+                self.left_window();
+            }
+        }
+    }
+
+    fn panel_event(&mut self, k: Kind) {
+        let ox = self.ov[PANEL as usize].x as f32;
+        let oy = self.ov[PANEL as usize].y as f32;
+        self.poke();
+        match k {
+            Kind::Move(x, y) => {
+                if let Some(w) = self.pdrag {
+                    self.panel_slide(w, x + ox);
+                }
+                let h = panel::hit(&self.phits, x, y).map(|h| h.w);
+                if h != self.phover {
+                    self.phover = h;
+                    self.pdirty = true;
+                }
+                self.hovering_bar = true;
+            }
+            Kind::Down(x, y, _) => {
+                if let Some(h) = panel::hit(&self.phits, x, y) {
+                    if h.slide.is_some() {
+                        self.pdrag = Some(h.w);
+                    }
+                    self.panel_click(h.w, x + ox);
+                }
+                let _ = oy;
+            }
+            Kind::Up(..) => {
+                if self.pdrag.take().is_some() {
+                    self.save_side();
+                }
+            }
+            Kind::Wheel(_) => {}
+            Kind::Leave => {
+                if self.pdrag.is_none() {
+                    self.phover = None;
+                    self.pdirty = true;
+                    self.hovering_bar = false;
+                }
+            }
+        }
+    }
+
+    fn drawer_event(&mut self, k: Kind) {
+        self.poke();
+        let ctrl = self.mods.control_key();
+        let shift = self.mods.shift_key();
+        let hit = |hits: &[DHit], x: f32, y: f32| hits.iter().find(|h| gfx::inside(&h.r, x, y)).map(|h| h.w);
+        match k {
+            Kind::Move(x, y) => {
+                if let Some((row, y0, dragging)) = self.dpress {
+                    if dragging || (y - y0).abs() > 6.0 * self.bar.scale {
+                        if !dragging {
+                            if !self.pl.sel.contains(&row) {
+                                self.pl.click(row, false, false);
+                            }
+                            self.dpress = Some((row, y0, true));
+                        }
+                        let over_queue = matches!(hit(&self.dhits, x, y), Some(Dw::QueueZone | Dw::QueueRow(_) | Dw::QueueRemove(_)));
+                        self.dstate.drop_queue = over_queue;
+                        self.dstate.drop_at = if over_queue { None } else { Some(playlist::drop_index(&self.dhits, y, self.pl.items.len())) };
+                        self.ddirty = true;
+                        return;
+                    }
+                }
+                let h = hit(&self.dhits, x, y);
+                if h != self.dstate.hover {
+                    self.dstate.hover = h;
+                    self.ddirty = true;
+                }
+            }
+            Kind::Down(x, y, right) => {
+                let Some(w) = hit(&self.dhits, x, y) else { return };
+                match w {
+                    Dw::Add => self.open_files_dialog(false),
+                    Dw::Shuffle => {
+                        let seed = START.get().map(|t| t.elapsed().as_nanos() as u64).unwrap_or(7);
+                        self.pl.shuffle(seed);
+                        self.sync_next();
+                    }
+                    Dw::Resume => {
+                        self.cfg.resume_playback = !self.cfg.resume_playback;
+                        self.cfg.save();
+                        self.dstate.resume = self.cfg.resume_playback;
+                        self.ddirty = true;
+                        self.toast(if self.cfg.resume_playback { "Videos resume where you left them" } else { "Videos start from the beginning" });
+                    }
+                    Dw::Repeat => {
+                        self.pl.repeat = !self.pl.repeat;
+                        self.cfg.repeat_playlist = self.pl.repeat;
+                        self.cfg.save();
+                        self.sync_next();
+                    }
+                    Dw::Clear => {
+                        self.pl.items.clear();
+                        self.pl.queue.clear();
+                        self.pl.sel.clear();
+                        self.pl.cursor = None;
+                        if matches!(self.pl.now, Some(playlist::Now::Item(_))) {
+                            self.pl.now = Some(playlist::Now::None);
+                        }
+                        self.sync_next();
+                    }
+                    Dw::Close => self.toggle_drawer(),
+                    Dw::Header(c) => {
+                        self.pl.sort_by(c);
+                        self.sync_next();
+                    }
+                    Dw::QueueRemove(i) => {
+                        if i < self.pl.queue.len() {
+                            self.pl.queue.remove(i);
+                            self.sync_next();
+                        }
+                    }
+                    Dw::QueueRow(_) | Dw::QueueZone => {}
+                    Dw::Row(i) => {
+                        if right {
+                            if !self.pl.sel.contains(&i) {
+                                self.pl.click(i, false, false);
+                            }
+                            self.pl.queue_selected();
+                            self.sync_next();
+                            self.toast("Added to Up next");
+                        } else {
+                            let dbl = matches!(self.dlast, Some((r, t)) if r == i && t.elapsed() < Duration::from_millis(400));
+                            if dbl {
+                                let e = self.pl.play_index(i);
+                                self.play_entry(e);
+                                self.dlast = None;
+                            } else {
+                                if !(self.pl.sel.contains(&i) && !ctrl && !shift) {
+                                    self.pl.click(i, ctrl, shift);
+                                }
+                                self.dlast = Some((i, Instant::now()));
+                                self.dpress = Some((i, y, false));
+                            }
+                        }
+                    }
+                }
+                self.ddirty = true;
+            }
+            Kind::Up(_, _) => {
+                if let Some((row, _, dragging)) = self.dpress.take() {
+                    if dragging {
+                        if self.dstate.drop_queue {
+                            self.pl.queue_selected();
+                            self.toast("Added to Up next");
+                        } else if let Some(at) = self.dstate.drop_at {
+                            self.pl.move_selected(at);
+                        }
+                        self.sync_next();
+                    } else if !ctrl && !shift {
+                        self.pl.click(row, false, false);
+                    }
+                }
+                self.dstate.drop_at = None;
+                self.dstate.drop_queue = false;
+                self.ddirty = true;
+            }
+            Kind::Wheel(d) => {
+                self.pl.scroll = (self.pl.scroll - d * 3.0 * 28.0 * self.bar.scale).max(0.0);
+                self.ddirty = true;
+            }
+            Kind::Leave => {
+                self.dstate.hover = None;
+                self.ddirty = true;
+            }
+        }
+    }
+
+    /// The wheel over the video: Ctrl/Cmd steps frames, otherwise volume.
+    fn wheel(&mut self, dy: f32) {
+        self.hold_cancel();
+        if self.mods.control_key() || self.mods.super_key() {
+            // one wheel click is one frame (SPEC: Frame step)
+            let n = dy.abs().round().max(1.0) as i32;
+            let a = if dy > 0.0 { Act::FPrev } else { Act::FNext };
+            for _ in 0..n {
+                self.act(a, false, 0.0);
+            }
+        } else {
+            self.cmd(&["add", "volume", &format!("{}", (dy * 5.0).round())]);
+        }
+    }
+
+    fn key(&mut self, key: &Key) {
+        self.hold_cancel();
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        // text field first
+        if self.edit.is_some() {
+            match key {
+                Key::Named(NamedKey::Enter) => self.marker_save(),
+                Key::Named(NamedKey::Escape) => {
+                    self.edit = None;
+                    self.open_panel(None);
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(e) = &mut self.edit {
+                        e.pop();
+                    }
+                }
+                Key::Named(NamedKey::Space) => {
+                    if let Some(e) = &mut self.edit {
+                        e.push(' ');
+                    }
+                }
+                Key::Character(c) if !ctrl => {
+                    if let Some(e) = &mut self.edit {
+                        if e.chars().count() < 48 {
+                            e.push_str(c.as_str());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.pdirty = true;
+            return;
+        }
+        let drawer_keys = self.drawer && !self.pl.sel.is_empty();
+        match key {
+            Key::Named(NamedKey::Space) => self.act(Act::Play, false, 0.0),
+            Key::Named(NamedKey::ArrowLeft) => self.cmd(&["seek", "-5"]),
+            Key::Named(NamedKey::ArrowRight) => self.cmd(&["seek", "5"]),
+            Key::Named(NamedKey::ArrowUp) => self.cmd(&["add", "volume", "5"]),
+            Key::Named(NamedKey::ArrowDown) => self.cmd(&["add", "volume", "-5"]),
+            Key::Named(NamedKey::PageUp) => self.act(Act::Prev, false, 0.0),
+            Key::Named(NamedKey::PageDown) => self.act(Act::Next, false, 0.0),
+            Key::Named(NamedKey::Enter) if drawer_keys => {
+                if let Some(&i) = self.pl.sel.iter().next() {
+                    let e = self.pl.play_index(i);
+                    self.play_entry(e);
+                }
+            }
+            Key::Named(NamedKey::Enter) => self.toggle_fullscreen(),
+            Key::Named(NamedKey::Delete) if drawer_keys => {
+                self.pl.remove_selected();
+                self.sync_next();
+                self.ddirty = true;
+            }
+            Key::Named(NamedKey::Escape) => {
+                if self.open.is_some() {
+                    self.open_panel(None);
+                } else if self.is_fullscreen() {
+                    self.toggle_fullscreen();
+                }
+            }
+            Key::Character(c) => match (c.to_lowercase().as_str(), ctrl) {
+                ("b", true) => {
+                    self.bar.style = self.bar.style.next();
+                    self.cfg.bar_style = self.bar.style.to_u8();
+                    self.cfg.save();
+                    self.place_bar(true);
+                }
+                ("o", true) => self.open_files_dialog(true),
+                ("a", true) if self.drawer => {
+                    self.pl.sel = (0..self.pl.items.len()).collect();
+                    self.ddirty = true;
+                }
+                ("f", false) => self.toggle_fullscreen(),
+                (",", false) => self.act(Act::FPrev, false, 0.0),
+                (".", false) => self.act(Act::FNext, false, 0.0),
+                ("m", false) => self.act(Act::Mute, false, 0.0),
+                ("l", false) => self.act(Act::Ab, false, 0.0),
+                ("s", false) => self.act(Act::Snap, false, 0.0),
+                ("k", false) => {
+                    let t = self.view.pos;
+                    self.add_marker(t, false);
+                }
+                ("p", false) => self.toggle_drawer(),
+                ("q", false) if drawer_keys => {
+                    self.pl.queue_selected();
+                    self.sync_next();
+                    self.ddirty = true;
+                    self.toast("Added to Up next");
+                }
+                ("[", false) => self.act(Act::Speed, true, 0.0),
+                ("]", false) => self.act(Act::Speed, false, 0.0),
+                _ => {}
+            },
+            _ => {}
+        }
+        self.poke();
+    }
+}
+
+const ZOOMS: [(&str, &str); 6] = [
+    ("fit", "Fit to screen"),
+    ("fill", "Fill screen (crop)"),
+    ("stretch", "Stretch"),
+    ("50", "50% (half size)"),
+    ("100", "100% (native pixels)"),
+    ("200", "200%"),
+];
+
+const COLOR_NAMES: [&str; 8] = ["Brightness", "Contrast", "Saturation", "Gamma", "Temperature", "Shadows", "Midtones", "Highlights"];
+
+impl ApplicationHandler<UserEv> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
+            .with_title("ArkVid")
+            .with_window_icon(icon::window_icon(32))
+            .with_inner_size(LogicalSize::new(1280.0, 720.0))
+            .with_min_inner_size(LogicalSize::new(980.0, 540.0)); // the Panel bar needs 980 px (ui::fit_tests)
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs = attrs.with_taskbar_icon(icon::window_icon(256));
+        }
+        let window = Arc::new(el.create_window(attrs).expect("window"));
+        let hwnd = match window.window_handle().expect("handle").as_raw() {
+            RawWindowHandle::Win32(h) => h.hwnd.get(),
+            _ => panic!("unsupported platform"),
+        };
+        self.hwnd = hwnd;
+        let wid = hwnd.to_string();
+        let mut opts = MPV_OPTS.to_vec();
+        opts.push(("wid", &wid));
+        let back = rewind_cache();
+        log(&format!("rewind cache {back}"));
+        opts.push(("demuxer-max-back-bytes", back));
+        let vol = format!("{}", self.cfg.volume);
+        opts.push(("volume", &vol));
+        let ipc = std::env::var("ARKVID_IPC").unwrap_or_default();
+        if !ipc.is_empty() {
+            opts.push(("input-ipc-server", &ipc));
+        }
+        let mpv = Arc::new(mpv::Mpv::new(self.dll.as_deref(), &opts).unwrap_or_else(|e| fatal(&e)));
+        let p = self.proxy.clone();
+        overlay_win::set_wake(Box::new(move || {
+            let _ = p.send_event(UserEv::Wake);
+        }));
+        self.ov = (0..4).map(|i| Overlay::new(hwnd, i)).collect();
+        spawn_events(mpv.clone(), self.proxy.clone());
+        let sz = window.inner_size();
+        self.size = (sz.width, sz.height);
+        self.bar.scale = window.scale_factor() as f32;
+        self.mpv = Some(mpv);
+        self.window = Some(window);
+        let (tx, rx) = spawn_prober(self.dll.clone(), self.proxy.clone());
+        self.dur_tx = Some(tx);
+        self.dur_rx = Some(rx);
+        let files = std::mem::take(&mut self.files);
+        if let Some(s) = self.restore.clone() {
+            self.restore_session(s);
+        } else if !files.is_empty() {
+            self.add_files(files, true);
+        }
+        self.poll_view();
+        self.poke();
+        self.place_bar(true);
+        self.maybe_offer_install();
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, e: UserEv) {
+        if let UserEv::Update(o) = &e {
+            log(&format!("update event: {o:?}"));
+        }
+        match e {
+            UserEv::Update(update::Outcome::Ready(v)) => {
+                // the new exe reopens this playlist and video at the exact position
+                log(&format!("updated to {v}: restarting"));
+                let s = self.backup_state();
+                update::restart(&s);
+                self.quit(el);
+                return;
+            }
+            UserEv::Update(_) => {}
+            UserEv::FileLoaded => self.on_file_loaded(),
+            UserEv::EndFile => self.save_side(),
+            UserEv::Message(a) => self.test_message(&a),
+            UserEv::Open(files) => {
+                if let Some(w) = &self.window {
+                    w.set_minimized(false);
+                    w.focus_window();
+                }
+                if !files.is_empty() {
+                    self.add_files(files, true);
+                }
+            }
+            UserEv::Wake => {}
+        }
+        self.raise_all();
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
+        match ev {
+            WindowEvent::CloseRequested => self.quit(el),
+            WindowEvent::Resized(s) => {
+                self.size = (s.width, s.height);
+                self.place_bar(true);
+                self.pdirty = true;
+                self.ddirty = true;
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.bar.scale = scale_factor as f32;
+                self.place_bar(true);
+            }
+            WindowEvent::CursorLeft { .. } => self.left_window(),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.hovering_bar = false;
+                if self.view.hover.is_some() && self.drag.is_none() {
+                    self.view.hover = None;
+                    self.tip_act = None;
+                }
+                self.last_move = Instant::now();
+                self.show_cursor(true);
+                // the bar shows only while the cursor is near it: the bar plus one bar height above
+                let zone = self.size.1 as f64 - 2.0 * self.bar.height_px() as f64;
+                if position.y >= zone {
+                    self.poke();
+                } else if self.open.is_none() && !self.drawer && self.drag.is_none() {
+                    if self.show {
+                        log(&format!("cursor at y={:.0} above the bar zone {zone:.0}", position.y));
+                    }
+                    self.set_show(false);
+                    self.show_cursor(true);
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                self.open_panel(None);
+                let now = Instant::now();
+                if self.last_click.is_some_and(|t| now - t < Duration::from_millis(400)) {
+                    self.toggle_fullscreen();
+                    self.last_click = None;
+                } else {
+                    self.last_click = Some(now);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
+                };
+                self.wheel(dy);
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                self.mods_changed();
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let modifier = matches!(
+                    event.logical_key,
+                    Key::Named(NamedKey::Control | NamedKey::Shift | NamedKey::Alt | NamedKey::Super | NamedKey::Meta | NamedKey::AltGraph)
+                );
+                if !modifier {
+                    self.key(&event.logical_key);
+                }
+            }
+            WindowEvent::DroppedFile(p) => {
+                let s = p.to_string_lossy().into_owned();
+                self.add_files(vec![s], false);
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        #[cfg(windows)]
+        stackdump::beat();
+        if self.guard.is_some() && self.restore.is_none() && self.mpv.is_some() {
+            let t = Instant::now();
+            let s = self.backup_state();
+            let t1 = t.elapsed();
+            let g = self.guard.as_mut().unwrap();
+            g.tick();
+            let t2 = t.elapsed();
+            g.state(s);
+            if t.elapsed() > Duration::from_millis(100) {
+                log(&format!("slow backup step: state {t1:?}, tick {t2:?}, send {:?}", t.elapsed()));
+            }
+        }
+        if self.mpv.is_none() {
+            return;
+        }
+        self.overlay_events();
+        self.poll_jobs();
+        self.hold_tick();
+        self.poll_view();
+        let now = Instant::now();
+        // the position is saved every 5 s while playing
+        if self.video.is_some() && now - self.last_save > Duration::from_secs(5) {
+            self.last_save = now;
+            self.side.position = self.view.pos;
+            self.save_side();
+        }
+        let busy = self.open.is_some() || self.drawer || self.hovering_bar || self.drag.is_some();
+        if self.show && !busy && now - self.last_move > IDLE_HIDE {
+            self.set_show(false);
+        }
+        if !self.show && !self.cursor_hidden && self.is_fullscreen() && now - self.last_move > IDLE_HIDE {
+            self.show_cursor(false);
+        }
+        let target = if self.show { 1.0 } else { 0.0 };
+        let (from, t0) = self.fade_from;
+        let k = ((now - t0).as_secs_f32() / ANIM.as_secs_f32()).min(1.0);
+        let e = 1.0 - (1.0 - k) * (1.0 - k);
+        self.alpha = from + (target - from) * e;
+        let fading = k < 1.0;
+        if !fading && self.was_fading {
+            log(&format!("fade to {target} done after {} ms", (now - t0).as_millis()));
+        }
+        self.was_fading = fading;
+        if self.alpha <= 0.0 && !self.show {
+            self.ov[BAR as usize].set_visible(false);
+        } else {
+            self.place_bar(false);
+        }
+        if self.open.is_some() && self.pdirty {
+            self.build_panel();
+        }
+        if self.drawer && self.ddirty {
+            self.place_drawer();
+        }
+        self.place_tip();
+        let next = if fading || self.drag.is_some() || self.pdrag.is_some() || self.hold.is_some() {
+            now + Duration::from_millis(16)
+        } else if self.show || self.toast.is_some() || self.tip_act.is_some() {
+            (now + Duration::from_millis(100)).min(self.last_move + IDLE_HIDE + Duration::from_millis(1))
+        } else {
+            // while a video plays, the backup gets the position 4 times a second
+            let playing = self.guard.is_some() && self.video.is_some() && !self.view.paused;
+            now + Duration::from_millis(if playing { 250 } else { 500 })
+        };
+        el.set_control_flow(ControlFlow::WaitUntil(next.max(now + Duration::from_millis(4))));
+    }
+}
+
+impl App {
+    /// Test hooks, only with ARKVID_IPC: `script-message arkvid-mods ctrl,shift`
+    /// sets the held modifiers as winit would report them; `arkvid-mods none`
+    /// releases them; `arkvid-wheel <notches>` sends a wheel turn.
+    fn test_message(&mut self, a: &[String]) {
+        if std::env::var_os("ARKVID_IPC").is_none() {
+            return;
+        }
+        match a.first().map(String::as_str) {
+            // arkvid-freeze <ms>: hold the main thread, to test the watchdog
+            Some("arkvid-freeze") => {
+                let ms = a.get(1).and_then(|v| v.parse().ok()).unwrap_or(4000);
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            // arkvid-crash: end the process as a crash would, to test the backup
+            Some("arkvid-crash") => std::process::abort(),
+            // arkvid-restart: act as if an update was swapped in
+            Some("arkvid-restart") => {
+                let _ = self.proxy.send_event(UserEv::Update(update::Outcome::Ready("test".into())));
+            }
+            Some("arkvid-mods") => {
+                let spec = a.get(1).map(String::as_str).unwrap_or("none");
+                let mut m = ModifiersState::empty();
+                for k in spec.split(',') {
+                    match k {
+                        "ctrl" => m |= ModifiersState::CONTROL,
+                        "shift" => m |= ModifiersState::SHIFT,
+                        "alt" => m |= ModifiersState::ALT,
+                        _ => {}
+                    }
+                }
+                self.mods = m;
+                self.mods_changed();
+            }
+            Some("arkvid-wheel") => {
+                let n: f32 = a.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                self.wheel(n);
+            }
+            _ => {}
+        }
+    }
+
+    fn maybe_offer_install(&mut self) {
+        #[cfg(windows)]
+        {
+            let ask = std::env::var_os("ARKVID_ASK_INSTALL").is_some() || !cfg!(debug_assertions);
+            if !ask || self.cfg.install_offered || install::is_installed() || install::running_installed() {
+                return;
+            }
+            self.cfg.install_offered = true;
+            self.cfg.save();
+            if install::ask_install(self.hwnd) {
+                match install::install() {
+                    Ok(_) => {
+                        install::open_default_apps();
+                        self.cfg = Config::load();
+                        self.toast("ArkVid is installed");
+                    }
+                    Err(e) => self.toast(e),
+                }
+            }
+        }
+    }
+}
+
+/// mpv events on their own thread; every event wakes the UI.
+fn spawn_events(mpv: Arc<mpv::Mpv>, proxy: EventLoopProxy<UserEv>) {
+    std::thread::spawn(move || loop {
+        let (ev, args) = mpv.wait_event_args(-1.0);
+        let u = match ev {
+            mpv::EVENT_SHUTDOWN => break,
+            mpv::EVENT_FILE_LOADED => UserEv::FileLoaded,
+            mpv::EVENT_END_FILE => UserEv::EndFile,
+            mpv::EVENT_CLIENT_MESSAGE => UserEv::Message(args),
+            _ => UserEv::Wake,
+        };
+        let _ = proxy.send_event(u);
+    });
+}
+
+/// A second, silent mpv that reads each playlist file's duration.
+fn spawn_prober(dll: Option<PathBuf>, proxy: EventLoopProxy<UserEv>) -> (Sender<String>, Receiver<(String, f64)>) {
+    let (tx, rx) = channel::<String>();
+    let (otx, orx) = channel::<(String, f64)>();
+    std::thread::spawn(move || {
+        let opts = [("vo", "null"), ("ao", "null"), ("idle", "yes"), ("pause", "yes"), ("msg-level", "all=no"), ("load-scripts", "no"), ("ytdl", "no")];
+        let Ok(m) = mpv::Mpv::new(dll.as_deref(), &opts) else { return };
+        for path in rx {
+            if m.command(&["loadfile", &path]).is_err() {
+                continue;
+            }
+            let t0 = Instant::now();
+            let mut dur = None;
+            while t0.elapsed() < Duration::from_secs(5) {
+                match m.wait_event(1.0) {
+                    mpv::EVENT_FILE_LOADED => {
+                        dur = m.get("duration").and_then(|s| s.parse::<f64>().ok());
+                        break;
+                    }
+                    mpv::EVENT_END_FILE => break,
+                    _ => {}
+                }
+            }
+            let _ = m.command(&["stop"]);
+            if let Some(d) = dur {
+                let _ = otx.send((path, d));
+                let _ = proxy.send_event(UserEv::Wake);
+            }
+        }
+    });
+    (tx, orx)
+}
+
+fn fatal(msg: &str) -> ! {
+    show_error(msg);
+    std::process::exit(1)
+}
+
+fn show_error(msg: &str) {
+    eprintln!("ArkVid: {msg}");
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+        let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        MessageBoxW(std::ptr::null_mut(), w(msg).as_ptr(), w("ArkVid").as_ptr(), MB_ICONERROR);
+    }
+}
+
+/// Write the shader files mpv reads, once per run.
+fn write_shaders() -> PathBuf {
+    let dir = config::local_dir().join("shaders");
+    let _ = std::fs::create_dir_all(&dir);
+    let px = include_str!("../assets/shaders/pixelart.glsl");
+    let files = [
+        ("color.glsl", include_str!("../assets/shaders/color.glsl").to_string()),
+        ("sharpen.glsl", include_str!("../assets/shaders/sharpen.glsl").to_string()),
+        ("easu.glsl", include_str!("../assets/shaders/easu.glsl").to_string()),
+        ("pixelart-20.glsl", px.replace("#define MODE 20", "#define MODE 20")),
+        ("pixelart-21.glsl", px.replace("#define MODE 20", "#define MODE 21")),
+    ];
+    for (n, body) in files {
+        let p = dir.join(n);
+        if std::fs::read_to_string(&p).ok().as_deref() != Some(body.as_str()) {
+            let _ = std::fs::write(&p, body);
+        }
+    }
+    dir
+}
+
+fn main() {
+    let _ = START.set(Instant::now());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    {
+        if args.iter().any(|a| a == "--uninstall") {
+            match install::uninstall() {
+                Ok(()) => std::process::exit(0),
+                Err(e) => fatal(&e),
+            }
+        }
+        if args.iter().any(|a| a == "--install") {
+            match install::install() {
+                Ok(p) => {
+                    println!("installed {}", p.display());
+                    std::process::exit(0)
+                }
+                Err(e) => fatal(&e),
+            }
+        }
+    }
+    // --backup <crashes>: wait as the crash backup; on a crash, become the window
+    let mut takeover = None;
+    if args.first().map(String::as_str) == Some("--backup") {
+        match backup::run_backup(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(0)) {
+            Some(t) => takeover = Some(t),
+            None => std::process::exit(0),
+        }
+    }
+    // --resume <pid> <state file>: started by an update; reopen what the old exe played
+    let mut updated = false;
+    if args.first().map(String::as_str) == Some("--resume") && args.len() >= 3 {
+        let pid = args[1].parse().unwrap_or(0);
+        if let Some(state) = update::take_resume(pid, Path::new(&args[2])) {
+            takeover = Some(backup::Takeover { crashes: 0, state });
+        }
+        updated = true;
+    }
+    update::cleanup();
+    let dll = libinit::prepare().unwrap_or_else(|e| fatal(&e));
+    // Test hook: --export <src> <a> <b> <lossless|smart> <scale> runs one export.
+    if args.first().map(String::as_str) == Some("--export") && args.len() >= 6 {
+        let (tx, rx) = channel();
+        let mode = if args[4] == "lossless" { export::Mode::Lossless } else { export::Mode::Smart };
+        export::export(PathBuf::from(&args[1]), args[2].parse().unwrap_or(0.0), args[3].parse().unwrap_or(0.0), mode, args[5].parse().unwrap_or(100), tx);
+        for m in rx.try_iter() {
+            println!("{m:?}");
+        }
+        std::process::exit(0);
+    }
+    #[cfg(windows)]
+    stackdump::start();
+    let cfg = Config::load();
+    let resume_on = cfg.resume_playback;
+    let files: Vec<String> = if takeover.is_some() { Vec::new() } else { args.into_iter().filter(|a| !a.starts_with("--")).collect() };
+    // one ArkVid per user: a running one takes the files and this launch ends
+    let listener = match ipc::listen() {
+        Some(l) => Some(l),
+        None if ipc::forward(&files) => std::process::exit(0),
+        None => None,
+    };
+    let el = EventLoop::<UserEv>::with_user_event().build().expect("event loop");
+    let mut bar = Bar::new();
+    bar.style = Style::from_u8(cfg.bar_style);
+    let mut pl = Playlist::default();
+    pl.repeat = cfg.repeat_playlist;
+    let mut app = App {
+        files,
+        proxy: el.create_proxy(),
+        window: None,
+        hwnd: 0,
+        mpv: None,
+        ov: Vec::new(),
+        bar,
+        view: View::default(),
+        drawn: None,
+        alpha: 0.0,
+        show: false,
+        fade_from: (0.0, Instant::now()),
+        was_fading: false,
+        last_move: Instant::now(),
+        cursor_hidden: false,
+        hovering_bar: false,
+        drag: None,
+        mods: ModifiersState::empty(),
+        last_click: None,
+        size: (1280, 720),
+        open: None,
+        phits: Vec::new(),
+        phover: None,
+        pdrag: None,
+        pdirty: false,
+        pl,
+        drawer: false,
+        dhits: Vec::new(),
+        dstate: DrawState { hover: None, drop_at: None, drop_queue: false, resume: resume_on },
+        dpress: None,
+        dlast: None,
+        ddirty: false,
+        expected_next: None,
+        tip_act: None,
+        toast: None,
+        tip_shown: None,
+        video: None,
+        guard: None,
+        restore: takeover.as_ref().map(|t| t.state.clone()),
+        side_path: PathBuf::new(),
+        side: Sidecar::default(),
+        side_saved: None,
+        last_save: Instant::now(),
+        hold: None,
+        cutter: Cutter::default(),
+        bars_rx: None,
+        subs: SubState::default(),
+        edit: None,
+        shader_dir: write_shaders(),
+        dur_tx: None,
+        dur_rx: None,
+        dump: std::env::var("ARKVID_DUMP_BAR").ok(),
+        dll,
+        cfg,
+    };
+    if let Some(l) = listener {
+        ipc::serve(l, el.create_proxy());
+    }
+    if update::enabled() && !updated {
+        update::spawn_check(el.create_proxy());
+    }
+    if updated {
+        app.toast(format!("Updated to {}", env!("CARGO_PKG_VERSION")));
+    }
+    app.guard = backup::Guard::start(takeover.as_ref().map(|t| t.crashes).unwrap_or(0));
+    el.run_app(&mut app).expect("run");
+}

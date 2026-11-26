@@ -1,0 +1,235 @@
+//! Drawing primitives shared by the bar, the panels and the drawer.
+//! Sizes are physical px; callers multiply design px by the scale.
+
+use resvg::tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Rect, Transform};
+use std::collections::HashMap;
+
+// Tokens, from ArkImage's dark palette.
+pub const PANEL: u32 = 0x141925;
+pub const PANEL2: u32 = 0x1C2230;
+pub const LINE: u32 = 0x2A3142;
+pub const S100: u32 = 0xF1F5F9;
+pub const S300: u32 = 0xCBD5E1;
+pub const S400: u32 = 0x94A3B8;
+pub const S500: u32 = 0x64748B;
+pub const S600: u32 = 0x475569;
+pub const ACCENT: u32 = 0x00B2EB;
+pub const ACCENT_FILL: u32 = 0x0080C5;
+pub const ROSE: u32 = 0xFB7185;
+
+pub fn rgb(c: u32, a: f32) -> Color {
+    Color::from_rgba8((c >> 16) as u8, (c >> 8) as u8, c as u8, (a * 255.0).round() as u8)
+}
+
+pub fn paint(c: u32, a: f32) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color(rgb(c, a));
+    p.anti_alias = true;
+    p
+}
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_xywh(x, y, w.max(0.01), h.max(0.01)).unwrap()
+}
+
+pub fn inside(r: &Rect, x: f32, y: f32) -> bool {
+    x >= r.left() && x < r.right() && y >= r.top() && y < r.bottom()
+}
+
+/// Fill `r` snapped to whole pixels, without anti-aliasing: crisp edges, and
+/// tiny-skia's anti-aliased hairline path asserts on thin rects.
+pub fn fill(pm: &mut Pixmap, r: Rect, p: &Paint) {
+    let (l, t) = (r.left().round(), r.top().round());
+    let (rr, b) = (r.right().round().max(l + 1.0), r.bottom().round().max(t + 1.0));
+    if let Some(snapped) = Rect::from_ltrb(l, t, rr, b) {
+        let mut p = p.clone();
+        p.anti_alias = false;
+        pm.fill_rect(snapped, &p, Transform::identity(), None);
+    }
+}
+
+pub fn rrect(pm: &mut Pixmap, r: Rect, rad: f32, p: &Paint) {
+    if r.width() < 0.5 || r.height() < 0.5 {
+        return;
+    }
+    let rad = rad.min(r.width() / 2.0).min(r.height() / 2.0);
+    let (l, t, rt, b) = (r.left(), r.top(), r.right(), r.bottom());
+    let k = 0.4477 * rad; // cubic circle approximation: (1 - 0.5523) * rad
+    let mut pb = PathBuilder::new();
+    pb.move_to(l + rad, t);
+    pb.line_to(rt - rad, t);
+    pb.cubic_to(rt - k, t, rt, t + k, rt, t + rad);
+    pb.line_to(rt, b - rad);
+    pb.cubic_to(rt, b - k, rt - k, b, rt - rad, b);
+    pb.line_to(l + rad, b);
+    pb.cubic_to(l + k, b, l, b - k, l, b - rad);
+    pb.line_to(l, t + rad);
+    pb.cubic_to(l, t + k, l + k, t, l + rad, t);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        pm.fill_path(&path, p, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// A rounded outline of width `w`.
+pub fn rstroke(pm: &mut Pixmap, r: Rect, rad: f32, w: f32, c: u32, bg: u32) {
+    rrect(pm, r, rad, &paint(c, 1.0));
+    let inner = rect(r.left() + w, r.top() + w, r.width() - 2.0 * w, r.height() - 2.0 * w);
+    rrect(pm, inner, (rad - w).max(0.0), &paint(bg, 1.0));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Face {
+    Ui,
+    Medium,
+    Mono,
+}
+
+pub struct Fonts {
+    ui: fontdue::Font,
+    medium: fontdue::Font,
+    mono: fontdue::Font,
+    cache: HashMap<(char, u32, Face), (fontdue::Metrics, Vec<u8>)>,
+}
+
+impl Fonts {
+    pub fn new() -> Self {
+        let load = |b: &[u8]| fontdue::Font::from_bytes(b, fontdue::FontSettings::default()).unwrap();
+        Fonts {
+            ui: load(include_bytes!("../assets/fonts/Geist-Regular.ttf")),
+            medium: load(include_bytes!("../assets/fonts/Geist-Medium.ttf")),
+            mono: load(include_bytes!("../assets/fonts/GeistMono-Regular.ttf")),
+            cache: HashMap::new(),
+        }
+    }
+
+    fn font(&self, f: Face) -> &fontdue::Font {
+        match f {
+            Face::Ui => &self.ui,
+            Face::Medium => &self.medium,
+            Face::Mono => &self.mono,
+        }
+    }
+
+    pub fn width(&self, s: &str, px: f32, f: Face) -> f32 {
+        s.chars().map(|c| self.font(f).metrics(c, px).advance_width).sum()
+    }
+
+    /// Cut `s` with an ellipsis so it fits in `max` px.
+    pub fn fit(&self, s: &str, px: f32, f: Face, max: f32) -> String {
+        if self.width(s, px, f) <= max {
+            return s.to_string();
+        }
+        let ell = self.width("\u{2026}", px, f);
+        let mut out = String::new();
+        let mut w = 0.0;
+        for c in s.chars() {
+            let cw = self.font(f).metrics(c, px).advance_width;
+            if w + cw + ell > max {
+                break;
+            }
+            w += cw;
+            out.push(c);
+        }
+        out.push('\u{2026}');
+        out
+    }
+
+    /// Draw `s` with its baseline at `base`. Returns the advance.
+    pub fn draw(&mut self, pm: &mut Pixmap, s: &str, px: f32, f: Face, x: f32, base: f32, color: u32) -> f32 {
+        let mut pen = x.round();
+        let base = base.round();
+        let w = pm.width() as i32;
+        let h = pm.height() as i32;
+        let (cr, cg, cb) = ((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
+        for c in s.chars() {
+            let key = (c, (px * 64.0) as u32, f);
+            if !self.cache.contains_key(&key) {
+                let g = self.font(f).rasterize(c, px);
+                self.cache.insert(key, g);
+            }
+            let (m, cov) = &self.cache[&key];
+            let gx = (pen + m.xmin as f32).round() as i32;
+            let gy = (base - m.height as f32 - m.ymin as f32).round() as i32;
+            let pixels = pm.pixels_mut();
+            for yy in 0..m.height as i32 {
+                for xx in 0..m.width as i32 {
+                    let (px_, py_) = (gx + xx, gy + yy);
+                    if px_ < 0 || py_ < 0 || px_ >= w || py_ >= h {
+                        continue;
+                    }
+                    let a = cov[(yy * m.width as i32 + xx) as usize] as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    let d = &mut pixels[(py_ * w + px_) as usize];
+                    let inv = 255 - a;
+                    let blend = |s: u32, dv: u8| ((s * a + dv as u32 * inv) / 255) as u8;
+                    *d = PremultipliedColorU8::from_rgba(
+                        blend(cr, d.red()),
+                        blend(cg, d.green()),
+                        blend(cb, d.blue()),
+                        ((a * 255 + d.alpha() as u32 * inv) / 255) as u8,
+                    )
+                    .unwrap_or(*d);
+                }
+            }
+            pen += m.advance_width;
+        }
+        pen - x
+    }
+}
+
+/// SVG icons in a 24 px box, coloured on demand and cached.
+pub struct Icons {
+    cache: HashMap<(String, u32, u32), Pixmap>,
+    opt: resvg::usvg::Options<'static>,
+}
+
+impl Icons {
+    pub fn new() -> Self {
+        let mut opt = resvg::usvg::Options::default();
+        opt.fontdb_mut().load_system_fonts();
+        Icons { cache: HashMap::new(), opt }
+    }
+
+    /// `body` uses the literal colour "C".
+    pub fn get(&mut self, body: &str, color: u32, size: f32) -> Pixmap {
+        let key = (body.to_string(), color, (size * 16.0) as u32);
+        if let Some(p) = self.cache.get(&key) {
+            return p.clone();
+        }
+        let body = body.replace("\"C\"", &format!("\"#{color:06X}\""));
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">{body}</svg>"#);
+        let n = size.round().max(1.0) as u32;
+        let mut pm = Pixmap::new(n, n).unwrap();
+        if let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &self.opt) {
+            let s = size / 24.0;
+            resvg::render(&tree, Transform::from_scale(s, s), &mut pm.as_mut());
+        }
+        self.cache.insert(key, pm.clone());
+        pm
+    }
+
+    pub fn draw(&mut self, pm: &mut Pixmap, body: &str, color: u32, size: f32, cx: f32, cy: f32) {
+        let ic = self.get(body, color, size);
+        let x = (cx - ic.width() as f32 / 2.0).round() as i32;
+        let y = (cy - ic.height() as f32 / 2.0).round() as i32;
+        pm.draw_pixmap(x, y, ic.as_ref(), &Default::default(), Transform::identity(), None);
+    }
+}
+
+pub fn fmt_time(t: f64) -> String {
+    let s = t.max(0.0) as u64;
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// Short time for lists: m:ss or h:mm:ss.
+pub fn fmt_short(t: f64) -> String {
+    let s = t.max(0.0).round() as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}

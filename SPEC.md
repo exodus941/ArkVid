@@ -1,0 +1,165 @@
+# ArkVid spec
+
+A Rust video and music player for Windows and macOS, built on libmpv.
+The layout follows IINA. The UI is minimal and fully dark.
+
+Status: agreed on 2026-11-26. Built on Windows on 2026-11-26; open items are at the end.
+
+## Platform and packaging
+
+- One exe. ArkVid embeds libmpv (with ffmpeg) and unpacks it to the app folder on first run.
+  - The embedded build is shinchiro's x86_64-v3 (AVX2). On a CPU without AVX2, ArkVid silently downloads the plain x86_64 build instead.
+  - Dev setup: unpack `mpv-dev-x86_64-v3-*.7z` from shinchiro/mpv-winbuild-cmake into `vendor/mpv/`, and the `bin` files plus LICENSE of BtbN's `ffmpeg-master-latest-win64-gpl-shared.zip` into `vendor/ffmpeg/`. Neither is committed.
+  - Release builds zstd-pack both into the exe (120.0 MB); the first run unpacks them to the local app folder in about 3 s.
+- Portable or installed, as in ArkImage:
+  - A portable copy keeps `ArkVid.ini` next to the exe.
+  - On first run, ArkVid offers a per-user install with no admin rights, to `AppData\Local\Programs\ArkVid`.
+  - After an install, settings move to `AppData\Roaming\ArkVid`. Every copy then uses them.
+  - A folder that ArkVid cannot write to falls back to AppData.
+- License: GPL-3, because libmpv is GPL.
+
+## Interface
+
+- IINA layout: a control bar along the bottom edge, over the video.
+- The playlist is in a side drawer.
+- No large settings window. Most behaviour is fixed.
+- Every UI animation takes 250 ms.
+- All buttons sit in the bottom bar for now. We sort them later.
+- Three bar styles, switched with Ctrl / Cmd + B:
+  1. Panel: a dark panel, 88 px.
+  2. Glass: no panel, white icons over a fade from black, 112 px.
+  3. Compact: one 56 px row, the seek bar between the two button groups.
+- The bar shows while the cursor is near the bottom (the bar plus one bar height above) and hides at once when it moves above. It also hides 2 s after the mouse stops, unless the cursor is on the bar.
+
+### Bottom bar buttons
+
+IINA's standard controls, plus:
+
+1. Stop: stops playback and unloads the file.
+2. Previous frame / Next frame.
+3. Previous video / Next video.
+4. Loop toggle.
+5. Snapshot.
+6. Filters.
+7. HDR Fixer.
+8. Colour Correction.
+9. A-B Looper.
+10. Loop Cutter, with a small settings menu.
+11. Zoom selector.
+12. Smart Black Bar Removal.
+13. Subtitle selector.
+14. Playback speed: 0.25x to 4x in 0.25x steps, with no pitch change.
+
+## Playback
+- A 256 MB rewind cache keeps backward seeks instant (128 MB below 8 GB of installed RAM). Read-ahead follows the drive the file is on: 64 MB from an SSD (no seek penalty and TRIM support); 256 MB from a spinning disk, USB stick, card reader, network share or unknown drive.
+- Volume goes up to 200%.
+- At the end of a file, playback stops on the last frame. The file stays open.
+- With loop on, the file loops with no gap and no dropped frame. A frame-counter test proves it.
+- Gapless playback between tracks in a playlist.
+
+### Speed hold
+
+| Hold | Speed |
+|---|---|
+| Ctrl / Cmd | 2x |
+| Ctrl / Cmd + Shift | 4x |
+| Ctrl / Cmd + Alt / Option + Shift | 8x |
+
+- The speed-up starts after the keys are held alone for 250 ms.
+- A scroll or key press within those 250 ms cancels it, so Ctrl shortcuts and Ctrl+scroll still work.
+- Audio mutes above 4x.
+- The speed hold is off in text fields (Ctrl+Alt is AltGr on many Windows layouts).
+
+### Frame step
+
+- Buttons step one frame forward or back.
+- Ctrl / Cmd + scroll wheel or touchpad: one wheel click is one frame.
+- Back steps on long-GOP files decode from a keyframe. A frame cache keeps them smooth.
+
+## Zoom
+
+- Ready options, including Fit to screen.
+- Smart Black Bar Removal: a button. It detects the bars once and crops them. It does not adapt later in the film.
+
+## Markers
+
+- Add markers at timestamps. A name is optional.
+- Markers are private. They do not export as chapters.
+
+## Per-video file
+
+- Name: `movie.mkv.arkvid` next to the video. Dot prefix on macOS, hidden flag on Windows.
+- It holds: last position, markers, colour correction, zoom.
+- It is created the first time the video opens.
+- A read-only folder (network share, USB stick) moves the file to ArkVid's local app folder.
+
+## Image processing (playback only)
+
+All three run as GPU shaders in one chain. Each one has a toggle to show the original at once. None of them apply to exported clips.
+
+- **HDR Fixer:** mpv tone mapping with per-scene peak detection. Aim: HDR looks right on an SDR screen. It cannot match a hand-graded SDR release.
+- **Colour Correction:** brightness, contrast, saturation, gamma, temperature, curves, LUT files. Saved per video.
+- **Filters:** ArkImage's full filter library, rewritten as GPU shaders. ArkImage draws on the CPU, so its code does not carry over. Names and settings stay the same.
+
+## A-B loop and clip export
+
+- Set A and B. The section between them loops.
+- Export the section to a new file. Two modes:
+  1. **Lossless:** stream copy, cut at the nearest keyframes.
+  2. **Smart cut:** exact cut points. Only the frames at each edge are re-encoded.
+     - The re-encode copies the source codec, profile, level, pixel format and colour tags, at a very high quality.
+     - The joins must play without a stutter. Tested on H.264, HEVC and AV1: every frame matches the source.
+     - Open-GOP HEVC (CRA keyframes, x265's default) does not join behind a re-encoded piece. For such files smart cut encodes the whole A-B range at the same settings.
+- Scaled export at 25%, 33%, 50% or 66% resolution. This always re-encodes.
+- Exports use the bundled ffmpeg: BtbN's master GPL shared build (ffmpeg, ffprobe, DLLs). The release cuts need its `trim` bitstream filter, which release 9.0 lacks.
+
+## Playlist and queue
+
+- Holds music and video together.
+- A list in the style of foobar2000: sortable columns, drag to reorder, multi-select.
+- An "Up next" queue above it, in the style of Spotify. Queued files play next and leave the playlist as it is.
+- No album art. No tag editor.
+
+## Subtitles
+
+- Automatic finder: match the file by hash on OpenSubtitles, then by file name. This is the same method as Stremio's.
+- The user supplies the OpenSubtitles API key.
+- Stremio code may be reused if its license allows. Some of Stremio's matching runs on its server. Check which parts are public before relying on them.
+
+## Keys
+
+| Key | Action |
+|---|---|
+| Space | Play / pause |
+| Left / Right | Seek 5 s |
+| Up / Down, wheel | Volume 5% |
+| , and . | Previous / next frame |
+| Ctrl + wheel | One frame per wheel click |
+| PageUp / PageDown | Previous / next file |
+| [ and ] | Speed down / up 0.25x |
+| L | A-B loop: set A, set B, clear |
+| K | Marker at the current time |
+| Right-click the seek bar | Marker there, with a name field |
+| M | Mute |
+| S | Snapshot to Pictures\ArkVid |
+| P | Playlist drawer |
+| Q, Delete, Enter (drawer) | Queue, remove, play the selected rows |
+| Ctrl + O | Add files |
+| Ctrl + B | Next bar style |
+| F, Enter, double-click | Fullscreen |
+| Esc | Close a panel, leave fullscreen |
+
+## Like ArkImage
+
+- One window: a second launch hands its files to the running ArkVid, which plays them in place of the current video.
+- A bar button opens files (Ctrl+O); the drawer's Add button adds them to the playlist.
+- Resume (playlist drawer, `resume_playback` in the ini): each video reopens where it was left. On by default.
+- Crash recovery: a hidden backup process gets the playlist, file, position, pause and window place 4 times a second. A crash, or 15 s without answering, reopens them at that position. Three crashes in a row stop the chain.
+- A watchdog writes the main thread's stack to `freeze.log` (local app folder) after 3 s without a beat. A modal dialog does not count.
+- Updates: at launch, the newest GitHub release with `arkvid.exe` downloads, is checked, replaces the exe and restarts it at the same position.
+- The window is at least 980 px wide: the Panel bar needs 980 px with every button.
+
+## Open items
+
+- macOS: the interface windows are Windows code (layered child windows). The Mac needs its own overlay; see `mac-handoff.md`.
+- Open-GOP HEVC smart cut copies nothing yet (see above).

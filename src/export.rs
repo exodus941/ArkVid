@@ -1,0 +1,502 @@
+//! A-B clip export with ffmpeg (SPEC: A-B loop and clip export), and black bar
+//! detection. Runs ffmpeg as a child process; nothing here touches playback.
+//!
+//! Smart cut: the frames from A to the first keyframe, and from the last keyframe
+//! to B, are re-encoded with the source's codec, profile, pixel format and colour
+//! tags at a very high quality; the middle is copied. The pieces join as MPEG-TS
+//! with in-band parameter sets, then remux into the source's container.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::Sender;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const NO_WINDOW: u32 = 0x0800_0000;
+
+/// ffmpeg / ffprobe: beside the exe, then the unpacked copy, then PATH.
+pub fn tool(name: &str) -> PathBuf {
+    let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        let p = d.join(&exe);
+        if p.exists() {
+            return p;
+        }
+    }
+    let p = crate::config::local_dir().join("bin").join(&exe);
+    if p.exists() {
+        return p;
+    }
+    PathBuf::from(exe)
+}
+
+fn cmd(name: &str) -> Command {
+    let mut c = Command::new(tool(name));
+    #[cfg(windows)]
+    c.creation_flags(NO_WINDOW);
+    c.stdin(Stdio::null());
+    c
+}
+
+fn run(mut c: Command) -> Result<String, String> {
+    let out = c.output().map_err(|e| format!("cannot run {:?}: {e}", c.get_program()))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
+        return Err(format!("{:?} failed: {last}", c.get_program()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stream {
+    pub codec: String,
+    pub profile: String,
+    pub pix_fmt: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub primaries: String,
+    pub trc: String,
+    pub space: String,
+    pub range: String,
+    pub level: i32,
+}
+
+/// The first video stream's facts.
+pub fn probe(src: &Path) -> Result<Stream, String> {
+    let mut c = cmd("ffprobe");
+    c.args(["-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=codec_name,profile,pix_fmt,width,height,avg_frame_rate,r_frame_rate,color_primaries,color_transfer,color_space,color_range,level",
+        "-of", "default=nw=0"]);
+    c.arg(src);
+    let out = run(c)?;
+    let mut s = Stream::default();
+    for l in out.lines() {
+        let Some((k, v)) = l.split_once('=') else { continue };
+        match k {
+            "codec_name" => s.codec = v.into(),
+            "profile" => s.profile = v.into(),
+            "pix_fmt" => s.pix_fmt = v.into(),
+            "width" => s.width = v.parse().unwrap_or(0),
+            "height" => s.height = v.parse().unwrap_or(0),
+            "avg_frame_rate" | "r_frame_rate" if s.fps == 0.0 => {
+                let (a, b) = v.split_once('/').unwrap_or((v, "1"));
+                let (a, b): (f64, f64) = (a.parse().unwrap_or(0.0), b.parse().unwrap_or(1.0));
+                if b > 0.0 && a > 0.0 {
+                    s.fps = a / b;
+                }
+            }
+            "color_primaries" => s.primaries = v.into(),
+            "color_transfer" => s.trc = v.into(),
+            "color_space" => s.space = v.into(),
+            "color_range" => s.range = v.into(),
+            "level" => s.level = v.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    if s.codec.is_empty() {
+        return Err("no video stream".into());
+    }
+    Ok(s)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    Lossless,
+    Smart,
+}
+
+#[derive(Debug)]
+pub enum Progress {
+    Step(String),
+    Done(PathBuf),
+    Failed(String),
+}
+
+fn stamp(t: f64) -> String {
+    let s = t.max(0.0);
+    format!("{:02}-{:02}-{:02}", (s / 3600.0) as u64, (s / 60.0) as u64 % 60, s as u64 % 60)
+}
+
+/// Where the clip goes: beside the source, or Videos when that folder is read-only.
+pub fn out_path(src: &Path, a: f64, b: f64, scale: u8, ext: &str) -> PathBuf {
+    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
+    let tag = if scale == 100 { String::new() } else { format!(" {scale}%") };
+    let name = format!("{stem} [{} to {}]{tag}.{ext}", stamp(a), stamp(b));
+    let dir = src.parent().map(Path::to_path_buf).unwrap_or_default();
+    let probe = dir.join(".arkvid-write-test");
+    if std::fs::write(&probe, b"").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        return unique(dir.join(name));
+    }
+    let videos = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default().join("Videos");
+    let _ = std::fs::create_dir_all(&videos);
+    unique(videos.join(name))
+}
+
+fn unique(p: PathBuf) -> PathBuf {
+    if !p.exists() {
+        return p;
+    }
+    let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+    let ext = p.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    for n in 2.. {
+        let q = p.with_file_name(format!("{stem} ({n}).{ext}"));
+        if !q.exists() {
+            return q;
+        }
+    }
+    unreachable!()
+}
+
+fn container(src: &Path) -> String {
+    let e = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match e.as_str() {
+        "mkv" | "webm" | "mp4" | "mov" | "m4v" => e,
+        _ => "mkv".into(),
+    }
+}
+
+/// Whether the ffmpeg in use has this encoder (asked once per run).
+fn has_encoder(name: &str) -> bool {
+    static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let mut c = cmd("ffmpeg");
+        c.args(["-hide_banner", "-encoders"]);
+        run(c).unwrap_or_default()
+    });
+    list.split_whitespace().any(|w| w == name)
+}
+
+/// Encoder arguments that match the source stream at very high quality.
+fn encoder(s: &Stream) -> Option<Vec<String>> {
+    let mut v: Vec<String> = Vec::new();
+    match s.codec.as_str() {
+        "h264" => {
+            v.extend(["-c:v", "libx264", "-preset", "slow", "-crf", "10"].map(String::from));
+            let p = s.profile.to_lowercase();
+            let prof = if p.contains("high 4:4:4") { "high444" } else if p.contains("high 10") { "high10" } else if p.contains("high 4:2:2") { "high422" } else if p.contains("high") { "high" } else if p.contains("main") { "main" } else { "baseline" };
+            v.extend(["-profile:v".into(), prof.into()]);
+            if s.level > 0 {
+                v.extend(["-level:v".into(), format!("{:.1}", s.level as f64 / 10.0)]);
+            }
+            v.extend(["-x264-params".into(), "repeat-headers=1".into()]);
+        }
+        "hevc" => {
+            v.extend(["-c:v", "libx265", "-preset", "slow", "-crf", "12"].map(String::from));
+            v.extend(["-x265-params".into(), "repeat-headers=1:log-level=error".into()]);
+            if s.profile.to_lowercase().contains("10") {
+                v.extend(["-profile:v".into(), "main10".into()]);
+            }
+        }
+        "av1" if has_encoder("libsvtav1") => v.extend(["-c:v", "libsvtav1", "-preset", "6", "-crf", "16"].map(String::from)),
+        "av1" => v.extend(["-c:v", "libaom-av1", "-crf", "16", "-cpu-used", "6", "-row-mt", "1"].map(String::from)),
+        "vp9" => v.extend(["-c:v", "libvpx-vp9", "-crf", "12", "-b:v", "0", "-row-mt", "1"].map(String::from)),
+        "mpeg2video" => v.extend(["-c:v", "mpeg2video", "-q:v", "2"].map(String::from)),
+        _ => return None,
+    }
+    if !s.pix_fmt.is_empty() {
+        v.extend(["-pix_fmt".into(), s.pix_fmt.clone()]);
+    }
+    for (flag, val) in [("-color_primaries", &s.primaries), ("-color_trc", &s.trc), ("-colorspace", &s.space), ("-color_range", &s.range)] {
+        if !val.is_empty() && val != "unknown" {
+            v.extend([flag.to_string(), val.clone()]);
+        }
+    }
+    Some(v)
+}
+
+fn annexb(codec: &str) -> Option<&'static str> {
+    match codec {
+        "h264" => Some("h264_mp4toannexb"),
+        "hevc" => Some("hevc_mp4toannexb"),
+        _ => None,
+    }
+}
+
+fn secs(t: f64) -> String {
+    format!("{t:.6}")
+}
+
+/// Export [a, b] of `src`. Sends progress on `tx`; returns when done.
+pub fn export(src: PathBuf, a: f64, b: f64, mode: Mode, scale: u8, tx: Sender<Progress>) {
+    let r = export_inner(&src, a, b, mode, scale, &tx);
+    let _ = tx.send(match r {
+        Ok(p) => Progress::Done(p),
+        Err(e) => Progress::Failed(e),
+    });
+}
+
+fn export_inner(src: &Path, a: f64, b: f64, mode: Mode, scale: u8, tx: &Sender<Progress>) -> Result<PathBuf, String> {
+    if b <= a {
+        return Err("B must come after A".into());
+    }
+    let ext = container(src);
+    let out = out_path(src, a, b, scale, &ext);
+    let st = probe(src)?;
+
+    if scale != 100 {
+        let _ = tx.send(Progress::Step(format!("Encoding at {scale}%")));
+        let f = scale as f64 / 100.0;
+        let enc = encoder(&st).unwrap_or_else(|| ["-c:v", "libx264", "-crf", "16"].map(String::from).to_vec());
+        let enc: Vec<String> = enc.into_iter().filter(|x| !x.starts_with("repeat-headers") && x != "-x264-params" && x != "-x265-params").collect();
+        let mut c = cmd("ffmpeg");
+        c.args(["-v", "error", "-y", "-ss", &secs(a), "-to", &secs(b), "-i"]).arg(src);
+        c.args(["-map", "0:v:0", "-map", "0:a?", "-vf", &format!("scale=trunc(iw*{f}/2)*2:-2:flags=lanczos")]);
+        c.args(&enc);
+        c.args(["-c:a", "copy"]).arg(&out);
+        run(c)?;
+        return Ok(out);
+    }
+
+    let tmp = std::env::temp_dir().join(format!("arkvid-cut-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let r = cut(src, a, b, mode, &st, &ext, &out, &tmp, tx);
+    if r.is_err() {
+        let _ = std::fs::remove_file(&out); // no half-written clip
+    }
+    if std::env::var_os("ARKVID_KEEP_CUT").is_none() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    r?;
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pkt {
+    pts: f64,
+    dts: f64,
+    key: bool,
+}
+
+/// Video packets in decode order around [from, to].
+fn packets(src: &Path, from: f64, to: f64) -> Result<Vec<Pkt>, String> {
+    let mut c = cmd("ffprobe");
+    c.args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,dts_time,flags", "-of", "csv=p=0"]);
+    c.args(["-read_intervals", &format!("{:.3}%{:.3}", from.max(0.0), to)]);
+    c.arg(src);
+    let out = run(c)?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split(',');
+            let pts = it.next()?.trim().parse().ok()?;
+            let dts = it.next()?.trim().parse().ok()?;
+            let key = it.next().map(|f| f.contains('K')).unwrap_or(false);
+            Some(Pkt { pts, dts, key })
+        })
+        .collect())
+}
+
+/// Lossless and smart cut share one plan: copy whole groups of packets, and
+/// (smart only) re-encode the frames before the first copied keyframe and after
+/// the last copied frame. Open-GOP HEVC keyframes (CRA) carry leading frames
+/// that reference the group before. A copied run that starts the file drops
+/// them; behind a re-encoded head they break the join, so smart cut encodes
+/// the whole range for such files.
+#[allow(clippy::too_many_arguments)]
+fn cut(src: &Path, a: f64, b: f64, mode: Mode, st: &Stream, ext: &str, out: &Path, tmp: &Path, tx: &Sender<Progress>) -> Result<(), String> {
+    let fps = if st.fps > 0.0 { st.fps } else { 25.0 };
+    let eps = 0.5 / fps;
+    let pk = packets(src, a - 30.0, b + 30.0)?;
+    let keys: Vec<usize> = (0..pk.len()).filter(|&i| pk[i].key).collect();
+    let enc = if mode == Mode::Smart {
+        Some(encoder(st).ok_or_else(|| format!("smart cut does not support {}; use Lossless", st.codec))?)
+    } else {
+        None
+    };
+    // copied packets [i1, i2) in decode order
+    let (i1, i2) = match mode {
+        Mode::Smart => {
+            let i1 = keys.iter().copied().find(|&i| pk[i].pts >= a - eps);
+            let i2 = keys.iter().copied().rev().find(|&i| pk[i].pts <= b + eps);
+            match (i1, i2) {
+                (Some(x), Some(y)) if y > x => (Some(x), y),
+                _ => (None, 0),
+            }
+        }
+        Mode::Lossless => {
+            let i0 = keys.iter().copied().rev().find(|&i| pk[i].pts <= a + eps).or(keys.first().copied());
+            let iend = keys.iter().copied().find(|&i| pk[i].pts > b - eps).unwrap_or(pk.len());
+            (i0, iend)
+        }
+    };
+    let frames = |from: f64, to: f64| ((to - from) * fps).round().max(1.0) as u64;
+    // TS carries in-band parameter sets for the Annex B codecs; AV1 and VP9 go in MKV
+    let fmt = if matches!(st.codec.as_str(), "h264" | "hevc" | "mpeg2video") { "mpegts" } else { "matroska" };
+    let encode = |from: f64, to: f64, name: &str| -> Result<PathBuf, String> {
+        let p = tmp.join(name);
+        let mut c = cmd("ffmpeg");
+        c.args(["-v", "error", "-y", "-ss", &secs(from), "-i"]).arg(src);
+        c.args(["-frames:v", &frames(from, to).to_string(), "-map", "0:v:0", "-an", "-sn"]);
+        c.args(enc.as_ref().unwrap());
+        c.args(["-f", fmt]).arg(&p);
+        run(c)?;
+        Ok(p)
+    };
+    // Copy packets [from, to) in decode order. A seek may land on any earlier
+    // keyframe, so it aims early, keeps the source timestamps, and the trim
+    // filter keeps exactly the packets by decode time.
+    let copy = |from: usize, to: usize, name: &str| -> Result<PathBuf, String> {
+        let p = tmp.join(name);
+        let ms = |i: usize| (pk[i].dts * 1000.0).round() as i64;
+        let start = ms(from);
+        let end = if to < pk.len() { ms(to) - 1 } else { i64::MAX };
+        let mut c = cmd("ffmpeg");
+        let mut bsf: Vec<String> = Vec::new();
+        if st.codec == "hevc" {
+            // HEVC CRA keyframes are often missing from the seek index
+            c.args(["-v", "error", "-y", "-copyts", "-ss", &secs((pk[from].pts - 10.0).max(0.0)), "-i"]).arg(src);
+            c.args(["-map", "0:v:0", "-an", "-sn", "-c:v", "copy"]);
+            bsf.push(format!("trim=start={start}:start_type=msec_dt:end={end}:end_type=msec_dt"));
+            // then drop the keyframe's leading frames: the only packets shown
+            // before it, and their references were cut off
+            bsf.push(format!("trim=start={}:start_type=msec_pt", (pk[from].pts * 1000.0).round() as i64));
+        } else {
+            // the seek lands on this keyframe: aim half a frame past it
+            c.args(["-v", "error", "-y", "-ss", &secs(pk[from].pts + eps), "-i"]).arg(src);
+            c.args(["-frames:v", &(to - from).to_string(), "-map", "0:v:0", "-an", "-sn", "-c:v", "copy"]);
+        }
+        if let Some(f) = annexb(&st.codec) {
+            bsf.push(f.to_string());
+        }
+        if !bsf.is_empty() {
+            c.args(["-bsf:v", &bsf.join(",")]);
+        }
+        c.args(["-f", fmt]).arg(&p);
+        run(c)?;
+        Ok(p)
+    };
+
+    let mut parts: Vec<PathBuf> = Vec::new();
+    let (v_from, v_to);
+    match i1 {
+        None => {
+            if mode == Mode::Lossless {
+                return Err("no keyframe found".into());
+            }
+            let _ = tx.send(Progress::Step("Encoding (no keyframe inside A-B)".into()));
+            parts.push(encode(a, b, "all.ts")?);
+            (v_from, v_to) = (a, b);
+        }
+        Some(i1) => {
+            let k1 = pk[i1].pts;
+            let j = keys.iter().copied().find(|&i| i > i1).unwrap_or(pk.len()).min(i2);
+            // leading frames of the first copied keyframe: shown before it, decoded after
+            let leading: Vec<usize> = (i1 + 1..j).filter(|&i| pk[i].pts < k1 - eps).collect();
+            let open = !leading.is_empty() && st.codec == "hevc";
+            // Open-GOP HEVC (CRA keyframes): a copied run that follows a
+            // re-encoded piece does not join cleanly yet, so smart cut encodes
+            // the whole range. Lossless copies one run that starts the file,
+            // where decoders skip the cut-off leading frames on their own.
+            if open && mode == Mode::Smart {
+                let _ = tx.send(Progress::Step("Encoding (open-GOP HEVC)".into()));
+                parts.push(encode(a, b, "all.ts")?);
+                return finish(src, &parts, a, b, st, ext, out, tmp, tx);
+            }
+
+            if mode == Mode::Smart && k1 > a + eps {
+                let _ = tx.send(Progress::Step("Encoding the start".into()));
+                parts.push(encode(a, k1, "head.ts")?);
+            }
+            let _ = tx.send(Progress::Step("Copying".into()));
+            parts.push(copy(i1, i2, "mid.ts")?);
+            // the last frame the copy shows
+            let last = (i1..i2).map(|i| pk[i].pts).fold(k1, f64::max);
+            let tail_from = last + 1.0 / fps;
+            match mode {
+                Mode::Smart => {
+                    if b > tail_from + eps {
+                        let _ = tx.send(Progress::Step("Encoding the end".into()));
+                        parts.push(encode(tail_from, b, "tail.ts")?);
+                    }
+                    (v_from, v_to) = (a, b);
+                }
+                Mode::Lossless => (v_from, v_to) = (k1, tail_from),
+            }
+        }
+    }
+
+    finish(src, &parts, v_from, v_to, st, ext, out, tmp, tx)
+}
+
+/// Join the pieces and mux them with the source audio from `v_from` to `v_to`.
+#[allow(clippy::too_many_arguments)]
+fn finish(src: &Path, parts: &[PathBuf], v_from: f64, v_to: f64, st: &Stream, ext: &str, out: &Path, tmp: &Path, tx: &Sender<Progress>) -> Result<(), String> {
+    let _ = tx.send(Progress::Step("Joining".into()));
+    let joined = tmp.join("video.mkv");
+    {
+        // The concat demuxer chains the pieces' timestamps end to start.
+        let list_path = tmp.join("list.txt");
+        let list: String = parts.iter().map(|p| format!("file '{}'\n", p.to_string_lossy().replace('\\', "/"))).collect();
+        std::fs::write(&list_path, list).map_err(|e| e.to_string())?;
+        let mut c = cmd("ffmpeg");
+        c.args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"]).arg(&list_path);
+        c.args(["-c", "copy"]).arg(&joined);
+        run(c)?;
+    }
+
+    // Video and audio both start at 0: the video's own start is subtracted,
+    // and the audio is cut to the span the video shows.
+    let vstart = start_time(&joined)?;
+    let mut c = cmd("ffmpeg");
+    c.args(["-v", "error", "-y", "-itsoffset", &secs(-vstart), "-i"]).arg(&joined);
+    c.args(["-ss", &secs(v_from), "-to", &secs(v_to), "-i"]).arg(src);
+    // audio packets before A (codec pre-roll) would shift every stream: drop them
+    c.args(["-map", "0:v:0", "-map", "1:a?", "-c", "copy", "-bsf:a", "trim=start=0"]);
+    if ext == "mp4" || ext == "mov" || ext == "m4v" {
+        c.args(["-movflags", "+faststart"]);
+        if st.codec == "hevc" {
+            c.args(["-tag:v", "hvc1"]);
+        }
+    }
+    c.arg(out);
+    run(c)?;
+    Ok(())
+}
+
+/// The first video frame's presentation time.
+fn start_time(p: &Path) -> Result<f64, String> {
+    let mut c = cmd("ffprobe");
+    c.args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=start_time", "-of", "csv=p=0"]).arg(p);
+    Ok(run(c)?.trim().parse().unwrap_or(0.0))
+}
+
+/// Black bars: run cropdetect at three points and keep the union of the boxes,
+/// so one dark scene cannot over-crop. Returns mpv's video-crop "WxH+X+Y".
+pub fn detect_bars(src: &Path, pos: f64, dur: f64) -> Result<Option<String>, String> {
+    let st = probe(src)?;
+    let mut pts = vec![pos, dur * 0.25, dur * 0.5, dur * 0.75];
+    pts.retain(|t| *t >= 0.0 && (dur <= 0.0 || *t < dur - 2.0));
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    let mut found = false;
+    for t in pts {
+        let mut c = cmd("ffmpeg");
+        c.args(["-v", "info", "-hide_banner", "-nostats", "-ss", &secs(t), "-i"]).arg(src);
+        c.args(["-t", "2", "-an", "-sn", "-vf", "cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"]);
+        let out = c.output().map_err(|e| format!("cannot run ffmpeg: {e}"))?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        if let Some(l) = err.lines().rev().find(|l| l.contains("crop=")) {
+            let spec = l.rsplit("crop=").next().unwrap_or("");
+            let n: Vec<u32> = spec.split(':').filter_map(|v| v.trim().parse().ok()).collect();
+            if n.len() == 4 && n[0] > 0 && n[1] > 0 {
+                found = true;
+                x0 = x0.min(n[2]);
+                y0 = y0.min(n[3]);
+                x1 = x1.max(n[2] + n[0]);
+                y1 = y1.max(n[3] + n[1]);
+            }
+        }
+    }
+    if !found {
+        return Ok(None);
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    // ignore crops under 1% of the frame: no real bars
+    if w as f64 >= st.width as f64 * 0.99 && h as f64 >= st.height as f64 * 0.99 {
+        return Ok(None);
+    }
+    Ok(Some(format!("{w}x{h}+{x0}+{y0}")))
+}

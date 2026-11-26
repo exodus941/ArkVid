@@ -1,0 +1,4 @@
+/target
+/vendor/mpv/
+node_modules/
+/vendor/ffmpeg/

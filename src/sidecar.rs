@@ -1,0 +1,281 @@
+//! The per-video file (SPEC: Per-video file). `movie.mkv.arkvid` beside the video:
+//! hidden flag on Windows, dot prefix on macOS. A folder ArkVid cannot write to
+//! moves it to the local app folder, named by a hash of the video's path.
+
+use crate::config;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Marker {
+    pub t: f64,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Color {
+    pub on: bool,
+    pub brightness: i32,
+    pub contrast: i32,
+    pub saturation: i32,
+    pub gamma: i32,
+    pub temperature: i32,
+    pub shadows: i32,
+    pub mids: i32,
+    pub highlights: i32,
+    pub lut: String,
+}
+
+impl Default for Color {
+    fn default() -> Self {
+        Color {
+            on: true,
+            brightness: 0,
+            contrast: 0,
+            saturation: 0,
+            gamma: 0,
+            temperature: 0,
+            shadows: 0,
+            mids: 0,
+            highlights: 0,
+            lut: String::new(),
+        }
+    }
+}
+
+impl Color {
+    pub fn is_neutral(&self) -> bool {
+        Color { on: self.on, ..Default::default() } == *self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Filter {
+    pub on: bool,
+    pub kernel: u8,
+    pub amount: u16,
+    pub radius: u16,
+    pub threshold: u8,
+    pub clamp: bool,
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        // "Soften": Lanczos3, no sharpening (ArkImage's first real preset).
+        Filter { on: false, kernel: 4, amount: 0, radius: 100, threshold: 0, clamp: false }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sidecar {
+    pub position: f64,
+    pub zoom: String,
+    pub crop: String,
+    pub hdr: bool,
+    pub markers: Vec<Marker>,
+    pub color: Color,
+    pub filter: Filter,
+}
+
+impl Default for Sidecar {
+    fn default() -> Self {
+        Sidecar {
+            position: 0.0,
+            zoom: "fit".into(),
+            crop: String::new(),
+            hdr: true,
+            markers: Vec::new(),
+            color: Color::default(),
+            filter: Filter::default(),
+        }
+    }
+}
+
+/// The file beside the video.
+pub fn beside(video: &Path) -> PathBuf {
+    let name = video.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = video.parent().unwrap_or(Path::new("."));
+    if cfg!(windows) {
+        dir.join(format!("{name}.arkvid"))
+    } else {
+        dir.join(format!(".{name}.arkvid"))
+    }
+}
+
+/// The fallback in the local app folder.
+pub fn fallback(video: &Path) -> PathBuf {
+    let full = video.canonicalize().unwrap_or_else(|_| video.to_path_buf());
+    let mut h: u64 = 0xcbf29ce484222325; // FNV-1a
+    for b in full.to_string_lossy().to_lowercase().bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    config::local_dir().join("sidecars").join(format!("{h:016x}.arkvid"))
+}
+
+fn fmt_f(v: f64) -> String {
+    format!("{v:.3}")
+}
+
+impl Sidecar {
+    pub fn to_text(&self) -> String {
+        let c = &self.color;
+        let f = &self.filter;
+        let mut s = String::from("; ArkVid per-video settings\n");
+        s += &format!("position = {}\nzoom = {}\ncrop = {}\nhdr = {}\n", fmt_f(self.position), self.zoom, self.crop, self.hdr as u8);
+        s += &format!(
+            "color_on = {}\nbrightness = {}\ncontrast = {}\nsaturation = {}\ngamma = {}\ntemperature = {}\nshadows = {}\nmids = {}\nhighlights = {}\nlut = {}\n",
+            c.on as u8, c.brightness, c.contrast, c.saturation, c.gamma, c.temperature, c.shadows, c.mids, c.highlights, c.lut
+        );
+        s += &format!(
+            "filter_on = {}\nkernel = {}\namount = {}\nradius = {}\nthreshold = {}\nclamp = {}\n",
+            f.on as u8, f.kernel, f.amount, f.radius, f.threshold, f.clamp as u8
+        );
+        for m in &self.markers {
+            s += &format!("marker = {}|{}\n", fmt_f(m.t), m.name.replace('\n', " "));
+        }
+        s
+    }
+
+    pub fn from_text(text: &str) -> Self {
+        let mut s = Sidecar::default();
+        for line in text.lines() {
+            let l = line.trim();
+            if l.starts_with(';') {
+                continue;
+            }
+            let Some((k, v)) = l.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            let i = || v.parse::<i32>().unwrap_or(0).clamp(-100, 100);
+            let b = || v == "1";
+            match k {
+                "position" => s.position = v.parse().unwrap_or(0.0),
+                "zoom" => s.zoom = v.to_string(),
+                "crop" => s.crop = v.to_string(),
+                "hdr" => s.hdr = b(),
+                "color_on" => s.color.on = b(),
+                "brightness" => s.color.brightness = i(),
+                "contrast" => s.color.contrast = i(),
+                "saturation" => s.color.saturation = i(),
+                "gamma" => s.color.gamma = i(),
+                "temperature" => s.color.temperature = i(),
+                "shadows" => s.color.shadows = i(),
+                "mids" => s.color.mids = i(),
+                "highlights" => s.color.highlights = i(),
+                "lut" => s.color.lut = v.to_string(),
+                "filter_on" => s.filter.on = b(),
+                "kernel" => s.filter.kernel = v.parse().unwrap_or(4).clamp(1, 21),
+                "amount" => s.filter.amount = v.parse().unwrap_or(0).min(400),
+                "radius" => s.filter.radius = v.parse().unwrap_or(100).clamp(30, 300),
+                "threshold" => s.filter.threshold = v.parse().unwrap_or(0).min(64),
+                "clamp" => s.filter.clamp = b(),
+                "marker" => {
+                    let (t, name) = v.split_once('|').unwrap_or((v, ""));
+                    if let Ok(t) = t.trim().parse() {
+                        s.markers.push(Marker { t, name: name.to_string() });
+                    }
+                }
+                _ => {}
+            }
+        }
+        s.markers.sort_by(|a, b| a.t.total_cmp(&b.t));
+        s
+    }
+}
+
+/// Where this video's file lives now: beside it if one is there, else the fallback
+/// if one is there, else beside it (created on first save).
+pub fn locate(video: &Path) -> PathBuf {
+    let b = beside(video);
+    if b.exists() {
+        return b;
+    }
+    let f = fallback(video);
+    if f.exists() {
+        return f;
+    }
+    b
+}
+
+pub fn load(video: &Path) -> (Sidecar, PathBuf) {
+    let p = locate(video);
+    let s = fs::read_to_string(&p).map(|t| Sidecar::from_text(&t)).unwrap_or_default();
+    (s, p)
+}
+
+/// Write `s` to `path`; on failure write the fallback. Returns where it landed.
+pub fn save(video: &Path, path: &Path, s: &Sidecar) -> PathBuf {
+    let text = s.to_text();
+    if write_hidden(path, text.as_bytes()).is_ok() {
+        return path.to_path_buf();
+    }
+    let f = fallback(video);
+    if let Some(d) = f.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    let _ = fs::write(&f, text.as_bytes());
+    f
+}
+
+/// Windows refuses CREATE_ALWAYS on a hidden file, so an existing file is
+/// truncated in place; a new one is created, then marked hidden.
+fn write_hidden(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if path.exists() {
+        let mut f = fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+        f.write_all(bytes)?;
+        return Ok(());
+    }
+    fs::write(path, bytes)?;
+    #[cfg(windows)]
+    hide(path);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn hide(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+    let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        SetFileAttributesW(w.as_ptr(), FILE_ATTRIBUTE_HIDDEN);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let mut s = Sidecar::default();
+        s.position = 12.5;
+        s.zoom = "fill".into();
+        s.crop = "1920x800+0+140".into();
+        s.color.temperature = -30;
+        s.color.lut = "C:/x y/a.cube".into();
+        s.filter.kernel = 18;
+        s.markers = vec![Marker { t: 3.0, name: "intro".into() }, Marker { t: 1.0, name: String::new() }];
+        let back = Sidecar::from_text(&s.to_text());
+        let mut want = s.clone();
+        want.markers.sort_by(|a, b| a.t.total_cmp(&b.t));
+        assert_eq!(back, want);
+    }
+
+    #[test]
+    fn hidden_file_rewrites() {
+        let d = std::env::temp_dir().join(format!("arkvid-side-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let v = d.join("clip.mp4");
+        fs::write(&v, b"x").unwrap();
+        let p = beside(&v);
+        let _ = fs::remove_file(&p);
+        let mut s = Sidecar::default();
+        assert_eq!(save(&v, &p, &s), p);
+        s.position = 42.0;
+        // second write hits the hidden file
+        assert_eq!(save(&v, &p, &s), p);
+        assert_eq!(load(&v).0.position, 42.0);
+        let _ = fs::remove_dir_all(&d);
+    }
+}
