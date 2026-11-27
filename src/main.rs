@@ -93,7 +93,7 @@ const ANIM: Duration = Duration::from_millis(250);
 const IDLE_HIDE: Duration = Duration::from_millis(2000);
 /// The speed hold starts after the keys are held alone this long.
 const HOLD_DELAY: Duration = Duration::from_millis(250);
-const TIP_DELAY: Duration = Duration::from_millis(600);
+const TIP_DELAY: Duration = Duration::ZERO;
 
 const BAR: u8 = 0;
 const PANEL: u8 = 1;
@@ -419,6 +419,7 @@ impl App {
         let b = |n: &str| m.get(n).as_deref() == Some("yes");
         let idle = b("idle-active");
         let mut v = View {
+            remaining: self.cfg.show_remaining,
             paused: b("pause") || idle,
             pos: if idle { 0.0 } else { f("time-pos").unwrap_or(0.0) },
             dur: if idle { 0.0 } else { f("duration").unwrap_or(0.0) },
@@ -849,6 +850,12 @@ impl App {
             Act::Mute => self.cmd(&["cycle", "mute"]),
             Act::Full => self.toggle_fullscreen(),
             Act::Open => self.open_files_dialog(true),
+            Act::Time => {
+                self.cfg.show_remaining = !self.cfg.show_remaining;
+                self.cfg.save();
+                self.view.remaining = self.cfg.show_remaining;
+                self.place_bar(true);
+            }
             Act::List => self.toggle_drawer(),
             Act::Seek => {
                 let t = self.bar.track_frac(Act::Seek, x) * self.view.dur;
@@ -2218,7 +2225,10 @@ impl ApplicationHandler<UserEv> for App {
             }
             UserEv::Wake => {}
         }
-        self.raise_all();
+        // No raise here: this ran on every event (400 a second with the mouse over a
+        // panel), and each re-stack under the cursor made Windows send a mouse-leave, so
+        // hover highlights blinked. mpv's video window is re-created when a file loads,
+        // and on_file_loaded raises the overlays then.
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {

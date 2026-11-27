@@ -45,7 +45,14 @@ fn xy(lp: LPARAM) -> (f32, f32) {
     ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32)
 }
 
+/// The tooltip's window id: it lets the mouse through, so a pointer moving over it does
+/// not leave the bar (the bar then hid the tip, and the tip came back: a blink).
+const TIP_ID: isize = 3;
+
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST && GetWindowLongPtrW(h, GWLP_USERDATA) == TIP_ID {
+        return HTTRANSPARENT as LRESULT;
+    }
     match msg {
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT, // keys stay with the main window
         WM_MOUSEMOVE => {
@@ -120,7 +127,7 @@ impl Overlay {
             };
             RegisterClassW(&wc); // fails harmlessly after the first window
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED,
+                if id as isize == TIP_ID { WS_EX_LAYERED | WS_EX_TRANSPARENT } else { WS_EX_LAYERED },
                 class.as_ptr(),
                 std::ptr::null(),
                 WS_CHILD,

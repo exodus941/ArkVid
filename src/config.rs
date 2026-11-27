@@ -21,6 +21,7 @@ pub struct Config {
     pub export_scale: u8, // percent: 100, 66, 50, 33, 25
     pub repeat_playlist: bool,
     pub resume_playback: bool,
+    pub show_remaining: bool,
     pub install_offered: bool,
     pub dir: PathBuf,
 }
@@ -37,6 +38,7 @@ impl Default for Config {
             export_scale: 100,
             repeat_playlist: false,
             resume_playback: true,
+            show_remaining: false,
             install_offered: false,
             dir: PathBuf::new(),
         }
@@ -203,6 +205,7 @@ impl Config {
             }
             "repeat_playlist" => self.repeat_playlist = b(v),
             "resume_playback" => self.resume_playback = b(v),
+            "show_remaining" => self.show_remaining = b(v),
             "install_offered" => self.install_offered = b(v),
             _ => {}
         }
@@ -227,6 +230,8 @@ impl Config {
              repeat_playlist = {}\n\
              ; reopen each video where it was left (playlist drawer: Resume)\n\
              resume_playback = {}\n\
+             ; the bar's right-hand time: 0 total, 1 remaining (click it to switch)\n\
+             show_remaining = {}\n\
              install_offered = {}\n",
             self.bar_style,
             self.volume,
@@ -236,6 +241,7 @@ impl Config {
             self.export_scale,
             self.repeat_playlist as u8,
             self.resume_playback as u8,
+            self.show_remaining as u8,
             self.install_offered as u8,
         );
         let path = self.dir.join(INI);

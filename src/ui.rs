@@ -43,7 +43,7 @@ impl Style {
 pub enum Act {
     Stop, Prev, Play, Next, FPrev, FNext, Loop, Ab, Cut,
     Speed, Sub, Zoom, Bars, Hdr, Color, Filter, Snap,
-    Mute, Vol, Seek, Open, Style, List, Full,
+    Mute, Vol, Seek, Time, Open, Style, List, Full,
     Marker(usize),
 }
 
@@ -57,7 +57,7 @@ impl Act {
             Act::Bars => "Smart Black Bar Removal", Act::Hdr => "HDR Fixer",
             Act::Color => "Colour Correction", Act::Filter => "Filters", Act::Snap => "Snapshot",
             Act::Mute => "Mute", Act::Vol => "Volume", Act::Seek => "Seek (right-click: add marker)",
-            Act::Open => "Open files (Ctrl+O)", Act::Style => "Settings: bar style, updates", Act::List => "Playlist", Act::Full => "Fullscreen", Act::Marker(_) => "Marker",
+            Act::Open => "Open files (Ctrl+O)", Act::Time => "Total or remaining time", Act::Style => "Settings: bar style, updates", Act::List => "Playlist", Act::Full => "Fullscreen", Act::Marker(_) => "Marker",
         }
     }
     /// Buttons that open a panel above the bar.
@@ -70,6 +70,8 @@ impl Act {
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct View {
     pub paused: bool,
+    /// the right-hand time shows what is left, not the total
+    pub remaining: bool,
     pub pos: f64,
     pub dur: f64,
     pub cached: f64,
@@ -144,7 +146,7 @@ pub fn icon_svg(a: Act, alt: bool) -> &'static str {
         Act::Style => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z"/><circle cx="12" cy="12" r="3"/></g>"#,
         Act::List => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></g>"#,
         Act::Full => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></g>"#,
-        Act::Speed | Act::Vol | Act::Seek | Act::Marker(_) => "",
+        Act::Speed | Act::Vol | Act::Seek | Act::Time | Act::Marker(_) => "",
     }
 }
 
@@ -268,8 +270,30 @@ impl Bar {
             Style::Compact => (left_end + gap + 8.0 * s, right_start - gap - 8.0 * s),
             _ => (pad, w - pad),
         };
-        self.draw_seek(&mut pm, sx0, sx1, seek_cy * s, v);
+        // The track reflows into the room between the controls (draw_seek drops the times
+        // when they do not fit). Compact at a narrow window has no room at all between
+        // its button groups (negative at 1048 px), so there the track becomes a line
+        // across the bar's top edge, clear of every button.
+        if self.style == Style::Compact && sx1 - sx0 < 48.0 * s {
+            self.draw_seek_line(&mut pm, pad, w - pad, v);
+        } else {
+            self.draw_seek(&mut pm, sx0, sx1, seek_cy * s, v);
+        }
         pm
+    }
+
+    /// The seek track as a thin line along the top edge, without times (Compact, narrow).
+    fn draw_seek_line(&mut self, pm: &mut Pixmap, x0: f32, x1: f32, v: &View) {
+        let s = self.scale;
+        let th = 4.0 * s;
+        let tr = rect(x0, 4.0 * s, x1 - x0, th);
+        self.seek_track = tr;
+        // the hit band stays above the buttons (they start 12 px down)
+        self.hits.push(Hit { act: Act::Seek, r: rect(x0, 0.0, x1 - x0, 10.0 * s) });
+        let pos = v.drag_seek.unwrap_or(v.pos);
+        let f = if v.dur > 0.0 { (pos / v.dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        rrect(pm, tr, th, &paint(S600, 1.0));
+        rrect(pm, rect(x0, tr.top(), (x1 - x0) * f, th), th, &paint(ACCENT_FILL, 1.0));
     }
 
     fn draw_seek(&mut self, pm: &mut Pixmap, x0: f32, x1: f32, cy: f32, v: &View) {
@@ -278,13 +302,25 @@ impl Bar {
         let base = cy + 4.0 * s;
         let pos = v.drag_seek.unwrap_or(v.pos);
         let lt = fmt_time(pos);
-        let rt = fmt_time(v.dur);
+        let rt = if v.remaining { format!("-{}", fmt_time((v.dur - pos).max(0.0))) } else { fmt_time(v.dur) };
         let lw = self.fonts.width(&lt, fpx, Face::Mono);
-        let rw = self.fonts.width(&rt, fpx, Face::Mono);
-        self.fonts.draw(pm, &lt, fpx, Face::Mono, x0, base, S300);
-        self.fonts.draw(pm, &rt, fpx, Face::Mono, x1 - rw, base, S300);
-        let tx0 = x0 + lw + 12.0 * s;
-        let tx1 = x1 - rw - 12.0 * s;
+        // the slot fits the remaining form ("-" and the total), so the track keeps its
+        // length when a click switches between the two
+        let rw = self.fonts.width(&format!("-{}", fmt_time(v.dur)), fpx, Face::Mono);
+        // the times show only with room for them and a 48 px track: in Compact at the
+        // smallest window the row between the button groups is shorter, and the right
+        // time ran into the A-B button
+        let room = x1 - x0 >= lw + rw + 24.0 * s + 48.0 * s;
+        let (tx0, tx1) = if room {
+            self.fonts.draw(pm, &lt, fpx, Face::Mono, x0, base, S300);
+            // from the slot's left edge: 12 px from the track in both forms
+            self.fonts.draw(pm, &rt, fpx, Face::Mono, x1 - rw, base, S300);
+            // a click on the right-hand time switches it between total and remaining
+            self.hits.push(Hit { act: Act::Time, r: rect(x1 - rw, cy - 12.0 * s, rw, 24.0 * s) });
+            (x0 + lw + 12.0 * s, x1 - rw - 12.0 * s)
+        } else {
+            (x0, x1.max(x0 + 1.0))
+        };
         let th = 4.0 * s;
         let tr = rect(tx0, cy - th / 2.0, tx1 - tx0, th);
         self.seek_track = tr;
@@ -428,7 +464,8 @@ mod fit_tests {
                 b.width = w;
                 let v = View { dur: 100.0, pos: 10.0, speed: 1.0, volume: 100.0, ..Default::default() };
                 b.draw(&v);
-                let hits: Vec<&Hit> = b.hits.iter().filter(|h| !matches!(h.act, Act::Seek | Act::Marker(_))).collect();
+                // the seek track counts too: it must not run into a button either
+                let hits: Vec<&Hit> = b.hits.iter().filter(|h| !matches!(h.act, Act::Marker(_))).collect();
                 assert!(hits.iter().any(|h| h.act == Act::Open), "style {style}: no Open button");
                 let mut min_gap = f32::MAX;
                 for (i, a) in hits.iter().enumerate() {
@@ -446,6 +483,7 @@ mod fit_tests {
         }
     }
 }
+
 
 
 
