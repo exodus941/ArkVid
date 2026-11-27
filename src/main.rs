@@ -47,6 +47,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
+/// The window title: the name and the version, "ArkVid 0.6.9".
+const APP_TITLE: &str = concat!("ArkVid ", env!("CARGO_PKG_VERSION"));
+
 /// Fixed playback behaviour from SPEC.md.
 const MPV_OPTS: &[(&str, &str)] = &[
     ("vo", "gpu-next"),
@@ -622,7 +625,7 @@ impl App {
         }
         let title = self.mpv().get("media-title").unwrap_or_default();
         if let Some(w) = &self.window {
-            w.set_title(&format!("{title} - ArkVid"));
+            w.set_title(&format!("{title} - {APP_TITLE}"));
         }
         log(&format!(
             "loaded: {title} | vo={} hwdec={}",
@@ -787,7 +790,7 @@ impl App {
                 self.side_saved = None;
                 self.ddirty = true;
                 if let Some(w) = &self.window {
-                    w.set_title("ArkVid");
+                    w.set_title(APP_TITLE);
                 }
             }
             Act::Prev => {
@@ -2030,7 +2033,7 @@ impl ApplicationHandler<UserEv> for App {
         }
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
-            .with_title("ArkVid")
+            .with_title(APP_TITLE)
             .with_window_icon(icon::window_icon(32))
             .with_inner_size(LogicalSize::new(1280.0, 720.0))
             .with_min_inner_size(LogicalSize::new(1048.0, 540.0)); // the Panel bar needs 1048 px (ui::fit_tests)
