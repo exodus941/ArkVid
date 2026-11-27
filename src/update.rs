@@ -21,6 +21,8 @@ const ASSET: &str = "arkvid.exe";
 
 #[derive(Debug, Clone)]
 pub enum Outcome {
+    /// A newer version exists and is downloading (sent before Ready).
+    Found(String),
     /// Downloaded and swapped in; restart to run it.
     Ready(String),
     UpToDate,
@@ -104,14 +106,14 @@ fn agent() -> ureq::Agent {
 }
 
 /// Check, and when newer, download and swap. Blocking: run it on a worker thread.
-pub fn check_and_install() -> Outcome {
-    match run() {
+pub fn check_and_install(on_found: &dyn Fn(&str)) -> Outcome {
+    match run(on_found) {
         Ok(o) => o,
         Err(e) => Outcome::Failed(e),
     }
 }
 
-fn run() -> Result<Outcome, String> {
+fn run(on_found: &dyn Fn(&str)) -> Result<Outcome, String> {
     let current = env!("CARGO_PKG_VERSION");
     let a = agent();
     let list: serde_json::Value = a
@@ -127,6 +129,7 @@ fn run() -> Result<Outcome, String> {
     if !is_newer(tag, current) {
         return Ok(Outcome::UpToDate);
     }
+    on_found(tag.trim_start_matches('v'));
     let asset = rel["assets"].as_array().and_then(|v| v.iter().find(|a| a["name"].as_str() == Some(ASSET))).ok_or("The release has no arkvid.exe.")?;
     let url = asset["browser_download_url"].as_str().ok_or("No download link.")?;
     let size = asset["size"].as_u64().unwrap_or(0);
@@ -216,7 +219,10 @@ pub fn take_resume(pid: u32, file: &Path) -> Option<crate::backup::State> {
 /// Background check at launch; the outcome arrives as an event.
 pub fn spawn_check(proxy: winit::event_loop::EventLoopProxy<crate::UserEv>, manual: bool) {
     std::thread::spawn(move || {
-        let o = check_and_install();
+        let p2 = proxy.clone();
+        let o = check_and_install(&|v| {
+            let _ = p2.send_event(crate::UserEv::Update(Outcome::Found(v.to_string()), manual));
+        });
         crate::log(&format!("update check: {o:?}"));
         let _ = proxy.send_event(crate::UserEv::Update(o, manual));
     });

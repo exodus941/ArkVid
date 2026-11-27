@@ -238,6 +238,8 @@ struct App {
     #[cfg(windows)]
     osd: Option<osd::Osd>,
     osd_msg: Option<(String, bool, Instant)>,
+    /// an update downloading: the OSD says so until it ends
+    updating: Option<String>,
     /// what the OSD last drew and when: a redraw makes Windows send messages that wake the
     /// loop again, so redraws are capped (90 wakes a second when they were not)
     osd_last: Option<(String, i32, i32, u8, Instant)>,
@@ -387,7 +389,9 @@ impl App {
             }
             _ => None,
         };
-        let msg = msg.or_else(|| idle.then(|| ("Click anywhere or drop files to open them".to_string(), false, 1.0)));
+        let msg = msg
+            .or_else(|| self.updating.as_ref().map(|v| (format!("Downloading ArkVid {v}\u{2026}"), false, 1.0)))
+            .or_else(|| idle.then(|| ("Click anywhere or drop files to open them".to_string(), false, 1.0)));
         let minimized = self.window.as_ref().map(|w| w.is_minimized().unwrap_or(false)).unwrap_or(true);
         if self.osd.is_none() {
             return;
@@ -405,7 +409,7 @@ impl App {
         let fa = (fade * 255.0).round() as u8;
         if let Some((t, x, y, a, at)) = &self.osd_last {
             let same = *t == text && *x == p.x && *y == p.y && *a == fa;
-            let live = self.osd_msg.is_some();
+            let live = self.osd_msg.is_some() || self.updating.is_some();
             if same && (!live || at.elapsed() < Duration::from_millis(33)) {
                 return;
             }
@@ -1157,9 +1161,9 @@ impl App {
             hdr: self.side.hdr,
             style: self.bar.style.to_u8(),
             #[cfg(windows)]
-            can_install: !install::is_installed() && !install::running_installed(),
+            installed: install::is_installed() || install::running_installed(),
             #[cfg(not(windows))]
-            can_install: false,
+            installed: false,
             markers: self.side.markers.iter().map(|m| (gfx::fmt_time(m.t), m.name.clone())).collect(),
         }
     }
@@ -2727,7 +2731,16 @@ impl ApplicationHandler<UserEv> for App {
             log(&format!("update event: {o:?}"));
         }
         match e {
+            UserEv::Update(update::Outcome::Found(v), _) => {
+                log(&format!("update found: {v}"));
+                self.updating = Some(v);
+            }
+            UserEv::Update(update::Outcome::Failed(e), manual) if manual || self.updating.is_some() => {
+                self.updating = None;
+                self.osd(format!("Update failed: {e}"), false);
+            }
             UserEv::Update(update::Outcome::Ready(v), _) => {
+                self.updating = None;
                 // the new exe reopens this playlist and video at the exact position
                 log(&format!("updated to {v}: restarting"));
                 let s = self.backup_state();
@@ -2737,7 +2750,6 @@ impl ApplicationHandler<UserEv> for App {
             }
             // a check the user asked for says how it went; the launch check stays quiet
             UserEv::Update(update::Outcome::UpToDate, true) => self.osd(format!("ArkVid {} is up to date", env!("CARGO_PKG_VERSION")), false),
-            UserEv::Update(update::Outcome::Failed(e), true) => self.osd(format!("Update check failed: {e}"), false),
             UserEv::Update(..) => {}
             UserEv::InstallAnswer(yes) => self.on_install_answer(yes),
             UserEv::FileLoaded => self.on_file_loaded(),
@@ -2977,7 +2989,8 @@ impl ApplicationHandler<UserEv> for App {
             self.osd_msg = None;
         }
         // the frosted video under a showing OSD moves: 30 frames a second
-        let osd_live = self.osd_msg.is_some() || self.menu_scrolling.is_some() || self.back_expect.is_some() || self.play_until.is_some();
+        // the OSD's frosted video moves under it while it shows
+        let osd_live = self.osd_msg.is_some() || self.updating.is_some() || self.menu_scrolling.is_some() || self.back_expect.is_some() || self.play_until.is_some();
         let next = if osd_live {
             now + Duration::from_millis(33)
         } else if fading || self.drag.is_some() || self.pdrag.is_some() || self.hold.is_some() {
@@ -3306,6 +3319,7 @@ fn main() {
         #[cfg(windows)]
         osd: None,
         osd_msg: None,
+        updating: None,
         osd_last: None,
         last_pos: (0.0, Instant::now()),
         tip_shown: None,

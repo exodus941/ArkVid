@@ -113,7 +113,8 @@ pub struct State {
     pub zoom: usize,
     pub hdr: bool,
     pub style: u8,
-    pub can_install: bool,
+    /// an installed copy exists (or this is it): the first row reinstalls
+    pub installed: bool,
     /// the video's markers: time label and name
     pub markers: Vec<(String, String)>,
 }
@@ -130,7 +131,10 @@ fn row(i: Item, label: &str, right: &str, on: bool) -> Row {
 pub fn rows(level: Level, s: &State) -> Vec<Row> {
     match level {
         Level::Main => {
+            // install first, then everything else
             let mut v = vec![
+                row(Item::Install, if s.installed { "Reinstall ArkVid" } else { "Install ArkVid" }, "", false),
+                None,
                 row(Item::Open, "Open files\u{2026}", "Ctrl+O", false),
                 None,
                 row(Item::Play, "Play / Pause", "Space", false),
@@ -152,9 +156,6 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
                 row(Item::StyleSub, "Bar style", SUB, false),
                 None,
             ];
-            if s.can_install {
-                v.push(row(Item::Install, "Install ArkVid", "", false));
-            }
             v.push(row(Item::Updates, "Check for updates", concat!("v", env!("CARGO_PKG_VERSION")), false));
             v
         }
