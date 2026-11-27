@@ -8,6 +8,9 @@ use resvg::tiny_skia::{Pixmap, Rect};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Pw {
     Speed(u8),
+    BarStyle(u8),
+    CheckUpdates,
+    Install,
     Zoom(u8),
     SubOff,
     SubTrack(i64),

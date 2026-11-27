@@ -43,7 +43,7 @@ impl Style {
 pub enum Act {
     Stop, Prev, Play, Next, FPrev, FNext, Loop, Ab, Cut,
     Speed, Sub, Zoom, Bars, Hdr, Color, Filter, Snap,
-    Mute, Vol, Seek, Open, List, Full,
+    Mute, Vol, Seek, Open, Style, List, Full,
     Marker(usize),
 }
 
@@ -57,12 +57,12 @@ impl Act {
             Act::Bars => "Smart Black Bar Removal", Act::Hdr => "HDR Fixer",
             Act::Color => "Colour Correction", Act::Filter => "Filters", Act::Snap => "Snapshot",
             Act::Mute => "Mute", Act::Vol => "Volume", Act::Seek => "Seek (right-click: add marker)",
-            Act::Open => "Open files (Ctrl+O)", Act::List => "Playlist", Act::Full => "Fullscreen", Act::Marker(_) => "Marker",
+            Act::Open => "Open files (Ctrl+O)", Act::Style => "Settings: bar style, updates", Act::List => "Playlist", Act::Full => "Fullscreen", Act::Marker(_) => "Marker",
         }
     }
     /// Buttons that open a panel above the bar.
     pub fn has_panel(self) -> bool {
-        matches!(self, Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter)
+        matches!(self, Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter | Act::Style)
     }
 }
 
@@ -114,7 +114,7 @@ const LEFT: &[Item] = &[
 const RIGHT: &[Item] = &[
     Item::Speed, Item::Btn(Act::Sub), Item::Btn(Act::Zoom), Item::Btn(Act::Bars), Item::Sep,
     Item::Btn(Act::Hdr), Item::Btn(Act::Color), Item::Btn(Act::Filter), Item::Btn(Act::Snap), Item::Sep,
-    Item::Vol, Item::Sep, Item::Btn(Act::List), Item::Btn(Act::Full),
+    Item::Vol, Item::Sep, Item::Btn(Act::Style), Item::Btn(Act::List), Item::Btn(Act::Full),
 ];
 
 pub fn icon_svg(a: Act, alt: bool) -> &'static str {
@@ -140,6 +140,8 @@ pub fn icon_svg(a: Act, alt: bool) -> &'static str {
         Act::Mute => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z" fill="C"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></g>"#,
         // Tabler "folder-open"
         Act::Open => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19l2.757 -7.351a1 1 0 0 1 .936 -.649h12.307a1 1 0 0 1 .986 1.164l-.996 5.211a2 2 0 0 1 -1.964 1.625h-14.026a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2h4l3 3h7a2 2 0 0 1 2 2v2"/></g>"#,
+        // Tabler "settings"
+        Act::Style => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z"/><circle cx="12" cy="12" r="3"/></g>"#,
         Act::List => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></g>"#,
         Act::Full => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></g>"#,
         Act::Speed | Act::Vol | Act::Seek | Act::Marker(_) => "",
@@ -414,12 +416,12 @@ impl Bar {
 mod fit_tests {
     use super::*;
 
-    /// At the smallest window (980 px) and at 1280 px, in every bar style and at 100% and
+    /// At the smallest window (1048 px) and at 1280 px, in every bar style and at 100% and
     /// 150% scale, no two controls overlap and every control lies inside the bar.
     #[test]
     fn bar_fits_smallest_window() {
         for style in 0..3u8 {
-            for (w, s) in [(980.0, 1.0), (1470.0, 1.5), (1280.0, 1.0)] {
+            for (w, s) in [(1048.0, 1.0), (1572.0, 1.5), (1280.0, 1.0)] {
                 let mut b = Bar::new();
                 b.style = Style::from_u8(style);
                 b.scale = s;
@@ -444,4 +446,6 @@ mod fit_tests {
         }
     }
 }
+
+
 

@@ -214,11 +214,11 @@ pub fn take_resume(pid: u32, file: &Path) -> Option<crate::backup::State> {
 }
 
 /// Background check at launch; the outcome arrives as an event.
-pub fn spawn_check(proxy: winit::event_loop::EventLoopProxy<crate::UserEv>) {
+pub fn spawn_check(proxy: winit::event_loop::EventLoopProxy<crate::UserEv>, manual: bool) {
     std::thread::spawn(move || {
         let o = check_and_install();
         crate::log(&format!("update check: {o:?}"));
-        let _ = proxy.send_event(crate::UserEv::Update(o));
+        let _ = proxy.send_event(crate::UserEv::Update(o, manual));
     });
 }
 

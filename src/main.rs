@@ -63,6 +63,10 @@ const MPV_OPTS: &[(&str, &str)] = &[
     ("input-vo-keyboard", "no"),
     ("input-cursor-passthrough", "yes"), // the mouse reaches our window, not mpv's
     ("osc", "no"),
+    // the system's media controls (Windows: the media overlay and the keyboard's media
+    // keys, also while ArkVid is in the background); the keys arrive as the key names
+    // bound in MEDIA_KEYS
+    ("media-controls", "yes"),
     ("osd-level", "0"),
     ("terminal", "yes"),
     ("msg-level", "all=warn"),
@@ -104,7 +108,8 @@ pub enum UserEv {
     Message(Vec<String>),
     /// files from a second launch (ipc.rs): they replace what plays
     Open(Vec<String>),
-    Update(update::Outcome),
+    /// an update check's outcome; true when the user asked for it
+    Update(update::Outcome, bool),
     /// the answer to the install question (asked on its own thread)
     InstallAnswer(bool),
 }
@@ -278,7 +283,12 @@ impl App {
 
     /// Show `text` in the OSD; `mono` sets it in Geist Mono (times).
     fn osd(&mut self, text: impl Into<String>, mono: bool) {
-        self.osd_msg = Some((text.into(), mono, Instant::now()));
+        // a message over one that still shows takes its place at full strength: a fresh
+        // fade-in on each volume notch made the OSD blink
+        let now = Instant::now();
+        let showing = self.osd_msg.as_ref().is_some_and(|m| m.2.elapsed() < Duration::from_millis(1500));
+        let start = if showing { now.checked_sub(Duration::from_millis(250)).unwrap_or(now) } else { now };
+        self.osd_msg = Some((text.into(), mono, start));
     }
 
     /// The OSD for what changed since the last poll: volume, mute, speed, pause, seeks.
@@ -385,6 +395,9 @@ impl App {
         // test hook: the exact picture shown (the OSD is excluded from screen capture)
         if let Some(f) = std::env::var_os("ARKVID_DUMP_OSD") {
             let _ = pm.save_png(f);
+        }
+        if std::env::var_os("ARKVID_LOG_EVENTS").is_some() {
+            log(&format!("osd {text} alpha {fa}"));
         }
         let osd = self.osd.as_mut().unwrap();
         osd.present(pm.data(), w as i32, h as i32, p.x, p.y, fa);
@@ -852,7 +865,7 @@ impl App {
                 self.set("volume", &format!("{v}"));
                 self.set("mute", "no");
             }
-            Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter => {
+            Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter | Act::Style => {
                 let o = Some(Open::Act(a));
                 self.open_panel(if self.open == o { None } else { o });
             }
@@ -936,6 +949,17 @@ impl App {
 
     // --------------------------------------------------------------- panels
 
+    fn set_bar_style(&mut self, v: u8) {
+        self.bar.style = Style::from_u8(v);
+        self.cfg.bar_style = v;
+        self.cfg.save();
+        self.place_bar(true);
+        // the bar's height changes: the open panel moves with it
+        self.pdirty = true;
+        let name = ["Panel", "Glass", "Compact"][v.min(2) as usize];
+        self.osd(format!("Bar style: {name}"), false);
+    }
+
     fn build_panel(&mut self) {
         let Some(open) = self.open else { return };
         let s = self.bar.scale;
@@ -951,6 +975,12 @@ impl App {
         let subs_results: Vec<(String, String)> = self.subs.results.iter().map(|f| (f.name.clone(), f.lang.clone())).collect();
         let subs_status = self.subs.status.clone();
         let edit = self.edit.clone();
+        let style = self.bar.style.to_u8();
+        // a portable copy can still be installed later, from Settings
+        #[cfg(windows)]
+        let can_install = !install::is_installed() && !install::running_installed();
+        #[cfg(not(windows))]
+        let can_install = false;
         let (width, build): (f32, Box<dyn Fn(&mut Ui)>) = match open {
             Open::Act(Act::Speed) => (208.0, Box::new(move |ui: &mut Ui| {
                 ui.header("Playback speed", None);
@@ -962,6 +992,18 @@ impl App {
                     ui.chips(&ids, &ls, sel);
                 }
                 ui.note("Hold Ctrl 2\u{00D7} \u{00B7} +Shift 4\u{00D7} \u{00B7} +Alt 8\u{00D7}", gfx::S500);
+            })),
+            Open::Act(Act::Style) => (264.0, Box::new(move |ui: &mut Ui| {
+                ui.header("Bar style", None);
+                ui.item(Pw::BarStyle(0), "Panel", "dark panel", style == 0);
+                ui.item(Pw::BarStyle(1), "Glass", "fade over the video", style == 1);
+                ui.item(Pw::BarStyle(2), "Compact", "one row", style == 2);
+                ui.note("Ctrl+B switches styles too", gfx::S500);
+                ui.sep();
+                ui.item(Pw::CheckUpdates, "Check for updates", concat!("v", env!("CARGO_PKG_VERSION")), false);
+                if can_install {
+                    ui.item(Pw::Install, "Install ArkVid", "for your user", false);
+                }
             })),
             Open::Act(Act::Zoom) => (232.0, Box::new(move |ui: &mut Ui| {
                 ui.header("Zoom", None);
@@ -1102,6 +1144,21 @@ impl App {
             Pw::Speed(i) => {
                 let sp = (i as f64 + 1.0) * 0.25;
                 self.set("speed", &format!("{sp:.2}"));
+            }
+            Pw::BarStyle(i) => self.set_bar_style(i),
+            Pw::Install => {
+                self.open_panel(None);
+                self.on_install_answer(true);
+            }
+            Pw::CheckUpdates => {
+                self.open_panel(None);
+                if update::enabled() {
+                    self.osd("Checking for updates\u{2026}", false);
+                    update::spawn_check(self.proxy.clone(), true);
+                } else {
+                    // a development build never replaces itself
+                    self.osd("Updates are off in a development build", false);
+                }
             }
             Pw::Zoom(99) => {
                 let (w, h) = (self.getf("dwidth").unwrap_or(0.0), self.getf("dheight").unwrap_or(0.0));
@@ -1905,19 +1962,23 @@ impl App {
                 self.sync_next();
                 self.ddirty = true;
             }
+            // Esc closes what is open first (a panel, the drawer, fullscreen); with nothing
+            // open, it opens files
             Key::Named(NamedKey::Escape) => {
                 if self.open.is_some() {
                     self.open_panel(None);
+                } else if self.drawer {
+                    self.toggle_drawer();
                 } else if self.is_fullscreen() {
                     self.toggle_fullscreen();
+                } else {
+                    self.open_files_dialog(true);
                 }
             }
             Key::Character(c) => match (c.to_lowercase().as_str(), ctrl) {
                 ("b", true) => {
-                    self.bar.style = self.bar.style.next();
-                    self.cfg.bar_style = self.bar.style.to_u8();
-                    self.cfg.save();
-                    self.place_bar(true);
+                    let next = self.bar.style.next().to_u8();
+                    self.set_bar_style(next);
                 }
                 ("o", true) => self.open_files_dialog(true),
                 ("a", true) if self.drawer => {
@@ -1972,7 +2033,7 @@ impl ApplicationHandler<UserEv> for App {
             .with_title("ArkVid")
             .with_window_icon(icon::window_icon(32))
             .with_inner_size(LogicalSize::new(1280.0, 720.0))
-            .with_min_inner_size(LogicalSize::new(980.0, 540.0)); // the Panel bar needs 980 px (ui::fit_tests)
+            .with_min_inner_size(LogicalSize::new(1048.0, 540.0)); // the Panel bar needs 1048 px (ui::fit_tests)
         #[cfg(windows)]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -2002,6 +2063,9 @@ impl ApplicationHandler<UserEv> for App {
             let _ = p.send_event(UserEv::Wake);
         }));
         self.ov = (0..4).map(|i| Overlay::new(hwnd, i)).collect();
+        for (key, cmd) in MEDIA_KEYS {
+            let _ = mpv.command(&["keybind", key, cmd]);
+        }
         spawn_events(mpv.clone(), self.proxy.clone());
         let sz = window.inner_size();
         self.size = (sz.width, sz.height);
@@ -2031,11 +2095,11 @@ impl ApplicationHandler<UserEv> for App {
         if std::env::var_os("ARKVID_LOG_EVENTS").is_some() {
             log(&format!("user event {:?}", std::mem::discriminant(&e)));
         }
-        if let UserEv::Update(o) = &e {
+        if let UserEv::Update(o, _) = &e {
             log(&format!("update event: {o:?}"));
         }
         match e {
-            UserEv::Update(update::Outcome::Ready(v)) => {
+            UserEv::Update(update::Outcome::Ready(v), _) => {
                 // the new exe reopens this playlist and video at the exact position
                 log(&format!("updated to {v}: restarting"));
                 let s = self.backup_state();
@@ -2043,10 +2107,19 @@ impl ApplicationHandler<UserEv> for App {
                 self.quit(el);
                 return;
             }
-            UserEv::Update(_) => {}
+            // a check the user asked for says how it went; the launch check stays quiet
+            UserEv::Update(update::Outcome::UpToDate, true) => self.osd(format!("ArkVid {} is up to date", env!("CARGO_PKG_VERSION")), false),
+            UserEv::Update(update::Outcome::Failed(e), true) => self.osd(format!("Update check failed: {e}"), false),
+            UserEv::Update(..) => {}
             UserEv::InstallAnswer(yes) => self.on_install_answer(yes),
             UserEv::FileLoaded => self.on_file_loaded(),
             UserEv::EndFile => self.save_side(),
+            UserEv::Message(a) if a.first().map(String::as_str) == Some("arkvid-media") => match a.get(1).map(String::as_str) {
+                Some("next") => self.act(Act::Next, false, 0.0),
+                Some("prev") => self.act(Act::Prev, false, 0.0),
+                Some("stop") => self.act(Act::Stop, false, 0.0),
+                _ => {}
+            },
             UserEv::Message(a) => self.test_message(&a),
             UserEv::Open(files) => {
                 if let Some(w) = &self.window {
@@ -2116,11 +2189,21 @@ impl ApplicationHandler<UserEv> for App {
                     self.open_files_dialog(true);
                     return;
                 }
+                // a click pauses or plays at once; a double click goes fullscreen and
+                // undoes its first click's pause, as MPC-HC (waiting to tell them apart would
+                // delay every pause by the double-click time). A click that closes a panel
+                // only closes it.
                 let now = Instant::now();
                 if self.last_click.is_some_and(|t| now - t < Duration::from_millis(400)) {
                     self.toggle_fullscreen();
+                    if !idle {
+                        self.cmd(&["cycle", "pause"]);
+                    }
                     self.last_click = None;
                 } else {
+                    if !idle && !closing {
+                        self.cmd(&["cycle", "pause"]);
+                    }
                     self.last_click = Some(now);
                 }
             }
@@ -2129,7 +2212,11 @@ impl ApplicationHandler<UserEv> for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
                 };
-                self.wheel(dy);
+                // sideways scrolls (two-finger swipes) do nothing: no scrubbing, and with
+                // Ctrl held they must not step a frame either
+                if dy != 0.0 {
+                    self.wheel(dy);
+                }
             }
             WindowEvent::ModifiersChanged(m) => {
                 self.mods = m.state();
@@ -2268,7 +2355,7 @@ impl App {
             Some("arkvid-crash") => std::process::abort(),
             // arkvid-restart: act as if an update was swapped in
             Some("arkvid-restart") => {
-                let _ = self.proxy.send_event(UserEv::Update(update::Outcome::Ready("test".into())));
+                let _ = self.proxy.send_event(UserEv::Update(update::Outcome::Ready("test".into()), false));
             }
             Some("arkvid-mods") => {
                 let spec = a.get(1).map(String::as_str).unwrap_or("none");
@@ -2330,6 +2417,20 @@ impl App {
         let _ = yes;
     }
 }
+
+/// Media keys, as mpv names them, and what they do. Play and pause go to mpv directly;
+/// next, previous and stop go through ArkVid's own playlist (`media_key`). mpv's default
+/// bindings are off (input-default-bindings), so nothing else answers them.
+const MEDIA_KEYS: &[(&str, &str)] = &[
+    ("PLAYPAUSE", "cycle pause"),
+    ("PLAY", "set pause no"),
+    ("PAUSE", "set pause yes"),
+    ("STOP", "script-message arkvid-media stop"),
+    ("NEXT", "script-message arkvid-media next"),
+    ("PREV", "script-message arkvid-media prev"),
+    ("FORWARD", "seek 10"),
+    ("REWIND", "seek -10"),
+];
 
 /// mpv events on their own thread; every event wakes the UI.
 fn spawn_events(mpv: Arc<mpv::Mpv>, proxy: EventLoopProxy<UserEv>) {
@@ -2546,7 +2647,7 @@ fn main() {
         ipc::serve(l, el.create_proxy());
     }
     if update::enabled() && !updated {
-        update::spawn_check(el.create_proxy());
+        update::spawn_check(el.create_proxy(), false);
     }
     if updated {
         app.toast(format!("Updated to {}", env!("CARGO_PKG_VERSION")));
