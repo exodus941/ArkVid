@@ -8,6 +8,7 @@ mod config;
 mod export;
 mod filters;
 mod icon;
+mod menu;
 #[cfg(windows)]
 mod osd;
 mod update;
@@ -46,6 +47,26 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
+
+/// One open menu window. `area` is what shows on screen; a menu taller than the screen's
+/// work area shows part of itself, `scroll` px down its full height.
+struct MenuWin {
+    level: menu::Level,
+    area: menu::Area,
+    full_h: i32,
+    scroll: i32,
+    /// the rows' hits in full-menu coordinates
+    hits: Vec<PHit>,
+    hover: Option<Pw>,
+}
+
+/// The speed slider's stops: 0.25x steps up to 2x, then 0.5x steps up to 4x.
+const SPEED_STOPS: [f64; 12] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0];
+
+/// The stop nearest to `speed` (a held 8x shows at the top stop).
+fn speed_stop(speed: f64) -> usize {
+    (0..SPEED_STOPS.len()).min_by(|&a, &b| (SPEED_STOPS[a] - speed).abs().total_cmp(&(SPEED_STOPS[b] - speed).abs())).unwrap_or(3)
+}
 
 /// The window title: the name and the version, "ArkVid 0.6.9".
 const APP_TITLE: &str = concat!("ArkVid ", env!("CARGO_PKG_VERSION"));
@@ -99,6 +120,9 @@ const BAR: u8 = 0;
 const PANEL: u8 = 1;
 const DRAWER: u8 = 2;
 const TIP: u8 = 3;
+/// the right-click menu's windows: the menu, a submenu, and Zoom inside Video
+const MENU0: u8 = 4;
+const MENU_LEVELS: usize = 3;
 
 static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
@@ -166,6 +190,13 @@ struct App {
     was_fading: bool,
     last_move: Instant,
     cursor_hidden: bool,
+    /// the cursor in the video window, client pixels (where a right-click opens the menu)
+    cursor_at: (f64, f64),
+    /// the open right-click menus, outermost first: which menu, its screen area, its rows' hits
+    menus: Vec<MenuWin>,
+    /// a scroll strip the cursor rests on: (menu, -1 up or 1 down)
+    menu_scrolling: Option<(usize, i32)>,
+    menu_hover: Option<(usize, Pw)>,
     hovering_bar: bool,
     drag: Option<Act>,
     mods: ModifiersState,
@@ -975,6 +1006,321 @@ impl App {
         self.osd(format!("Bar style: {name}"), false);
     }
 
+    // --------------------------------------------------------------- menu
+
+    fn menu_state(&self) -> menu::State {
+        menu::State {
+            looping: self.view.looping,
+            speed_stop: speed_stop(self.view.speed),
+            speed: self.view.speed,
+            muted: self.view.mute,
+            zoom: ZOOMS.iter().position(|(k, _)| *k == self.side.zoom).unwrap_or(0),
+            hdr: self.side.hdr,
+            style: self.bar.style.to_u8(),
+            #[cfg(windows)]
+            can_install: !install::is_installed() && !install::running_installed(),
+            #[cfg(not(windows))]
+            can_install: false,
+        }
+    }
+
+    /// The monitor's work area (screen pixels) around screen point (x, y).
+    #[cfg(windows)]
+    fn work_area(x: i32, y: i32) -> menu::Area {
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        unsafe {
+            let m = MonitorFromPoint(windows_sys::Win32::Foundation::POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(m, &mut mi);
+            let r = mi.rcWork;
+            menu::Area { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top }
+        }
+    }
+
+    /// Draw menu `level` whole with its hover: (pixels, width, height, hits).
+    fn draw_menu(&mut self, level: menu::Level, hover: Option<Pw>) -> (Vec<u8>, i32, i32, Vec<PHit>) {
+        let rows = menu::rows(level, &self.menu_state());
+        let width = if level == menu::Level::Speed { 160.0 } else { 232.0 };
+        // submenus of choices keep a tick column; the main menu has none
+        let ticks = level != menu::Level::Main;
+        let (pm, hits) = panel::render(width, self.bar.scale, hover, &mut self.bar.fonts, &mut self.bar.icons, |ui| {
+            for r in &rows {
+                match r {
+                    None => ui.sep(),
+                    Some((item, label, right, on)) => ui.menu_row(Pw::Menu(item.code()), label, right, *on, ticks),
+                }
+            }
+        });
+        (pm.data().to_vec(), pm.width() as i32, pm.height() as i32, hits)
+    }
+
+    /// The height of a scroll strip, in pixels.
+    fn strip_h(&self) -> i32 {
+        (24.0 * self.bar.scale).round() as i32
+    }
+
+    /// Which scroll strips menu `i` shows: (top, bottom). Only a menu taller than its
+    /// window has them, and each only while there is more to see on its side.
+    fn strips(&self, i: usize) -> (bool, bool) {
+        let m = &self.menus[i];
+        if m.full_h <= m.area.h {
+            return (false, false);
+        }
+        (m.scroll > 0, m.scroll + m.area.h < m.full_h)
+    }
+
+    /// Draw menu `i` into its window: the whole menu, or the part that shows with its
+    /// frame redrawn around it and the scroll strips at the ends that have more.
+    fn show_menu(&mut self, i: usize) {
+        let (level, hover, area, scroll) = {
+            let m = &self.menus[i];
+            (m.level, m.hover, m.area, m.scroll)
+        };
+        let (px, w, full_h, hits) = self.draw_menu(level, hover);
+        self.menus[i].full_h = full_h;
+        self.menus[i].hits = hits;
+        // test hook: each menu's picture as shown (menu-<i>.png in the folder named)
+        let dump = std::env::var_os("ARKVID_DUMP_MENU").map(std::path::PathBuf::from);
+        if full_h <= area.h {
+            if let Some(d) = &dump {
+                if let Some(p) = resvg::tiny_skia::Pixmap::from_vec(px.clone(), resvg::tiny_skia::IntSize::from_wh(w as u32, full_h as u32).unwrap()) {
+                    let _ = p.save_png(d.join(format!("menu-{i}.png")));
+                }
+            }
+            self.ov[MENU0 as usize + i].present(&px, w, full_h, area.x, area.y, 255);
+            return;
+        }
+        let s = self.bar.scale;
+        let (vh, wu) = (area.h, w as usize);
+        let mut pm = resvg::tiny_skia::Pixmap::new(w as u32, vh as u32).unwrap();
+        gfx::rrect(&mut pm, gfx::rect(0.0, 0.0, w as f32, vh as f32), s * 12.0, &gfx::paint(gfx::LINE, 1.0));
+        gfx::rrect(&mut pm, gfx::rect(s, s, w as f32 - 2.0 * s, vh as f32 - 2.0 * s), s * 11.0, &gfx::paint(gfx::PANEL, 0.97));
+        // the rows, inside the frame: the corners keep the new frame's rounding
+        let corner = (12.0 * s).ceil() as usize;
+        let edge = s.ceil() as usize;
+        {
+            let out = pm.data_mut();
+            for y in edge..(vh as usize).saturating_sub(edge) {
+                let sy = y + scroll as usize;
+                let near_end = y < corner || y + corner >= vh as usize;
+                let (x0, x1) = if near_end { (corner, wu.saturating_sub(corner)) } else { (edge, wu.saturating_sub(edge)) };
+                if x1 > x0 && sy < full_h as usize {
+                    let a = (y * wu + x0) * 4;
+                    let b = (sy * wu + x0) * 4;
+                    out[a..a + (x1 - x0) * 4].copy_from_slice(&px[b..b + (x1 - x0) * 4]);
+                }
+            }
+        }
+        let (top, bottom) = self.strips(i);
+        let sh = self.strip_h() as f32;
+        let chevron = |up: bool| if up { r#"<path d="M6 15l6 -6l6 6" fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"# } else { r#"<path d="M6 9l6 6l6 -6" fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"# };
+        for (on, y0, up) in [(top, s, true), (bottom, vh as f32 - s - sh, false)] {
+            if !on {
+                continue;
+            }
+            let band = gfx::rect(s, y0, w as f32 - 2.0 * s, sh);
+            gfx::rrect(&mut pm, band, s * 11.0, &gfx::paint(gfx::PANEL, 1.0));
+            gfx::fill(&mut pm, gfx::rect(s * 8.0, if up { y0 + sh - s } else { y0 }, w as f32 - 16.0 * s, s.max(1.0)), &gfx::paint(gfx::LINE, 1.0));
+            self.bar.icons.draw(&mut pm, chevron(up), gfx::S300, 16.0 * s, w as f32 / 2.0, y0 + sh / 2.0);
+        }
+        if let Some(d) = &dump {
+            let _ = pm.save_png(d.join(format!("menu-{i}.png")));
+        }
+        log(&format!("menu {i}: {}x{vh} of {full_h}, scroll {scroll}, strips {:?}", w, self.strips(i)));
+        self.ov[MENU0 as usize + i].present(pm.data(), w, vh, area.x, area.y, 255);
+    }
+
+    /// The work area menus must stay inside. ARKVID_TEST_WORK_H shrinks its height (tests
+    /// of a small screen).
+    #[cfg(windows)]
+    fn menu_work(x: i32, y: i32) -> menu::Area {
+        let mut a = Self::work_area(x, y);
+        if let Some(h) = std::env::var("ARKVID_TEST_WORK_H").ok().and_then(|v| v.parse::<i32>().ok()) {
+            a.h = a.h.min(h);
+        }
+        a
+    }
+
+    /// Right-click: the menu opens down and right of the cursor, inside the screen.
+    #[cfg(windows)]
+    fn open_menu(&mut self) {
+        self.close_menu();
+        self.open_panel(None);
+        let mut p = windows_sys::Win32::Foundation::POINT { x: self.cursor_at.0 as i32, y: self.cursor_at.1 as i32 };
+        unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(self.hwnd as _, &mut p) };
+        let work = Self::menu_work(p.x, p.y);
+        let (_, w, full_h, hits) = self.draw_menu(menu::Level::Main, None);
+        // taller than the screen: as tall as the work area, and it scrolls
+        let h = full_h.min(work.h);
+        let (x, y) = menu::place_at_cursor(p.x, p.y, w, h, work);
+        self.menus.push(MenuWin { level: menu::Level::Main, area: menu::Area { x, y, w, h }, full_h, scroll: 0, hits, hover: None });
+        self.show_menu(0);
+        self.ov[MENU0 as usize].set_visible(true);
+        log(&format!("menu at {x},{y} {w}x{h} of {full_h} for a click at {},{}; work area {:?}", p.x, p.y, work));
+    }
+
+    #[cfg(not(windows))]
+    fn open_menu(&mut self) {}
+
+    fn close_menu(&mut self) {
+        for i in 0..MENU_LEVELS {
+            if let Some(o) = self.ov.get_mut(MENU0 as usize + i) {
+                o.set_visible(false);
+            }
+        }
+        self.menus.clear();
+        self.menu_hover = None;
+        self.menu_scrolling = None;
+    }
+
+    /// Redraw menu `i` for a new hover, and open or close the submenus it leads to.
+    #[cfg(windows)]
+    fn menu_hover_to(&mut self, i: usize, hover: Option<Pw>) {
+        if i >= self.menus.len() {
+            return;
+        }
+        self.menus[i].hover = hover;
+        self.show_menu(i);
+        let opens = match hover {
+            Some(Pw::Menu(c)) => menu::Item::from_code(c).and_then(|it| it.opens()),
+            _ => None,
+        };
+        // a hover on a plain row closes deeper menus; on a submenu row, opens its own
+        let keep = i + 1;
+        let already = self.menus.get(keep).map(|m| Some(m.level) == opens).unwrap_or(false);
+        if hover.is_none() || already {
+            return;
+        }
+        for j in keep..MENU_LEVELS {
+            self.ov[MENU0 as usize + j].set_visible(false);
+        }
+        self.menus.truncate(keep);
+        let (Some(level2), Some(Pw::Menu(c))) = (opens, hover) else { return };
+        if keep >= MENU_LEVELS {
+            return;
+        }
+        let (area, scroll) = (self.menus[i].area, self.menus[i].scroll);
+        let row_y = self.menus[i].hits.iter().find(|ht| ht.w == Pw::Menu(c)).map(|ht| area.y + ht.r.top() as i32 - scroll).unwrap_or(area.y);
+        let work = Self::menu_work(area.x, area.y);
+        let (_, w2, full2, hits2) = self.draw_menu(level2, None);
+        let h2 = full2.min(work.h);
+        let pad = (8.0 * self.bar.scale).round() as i32;
+        let (x, y) = menu::place_beside(area, row_y, w2, h2, pad, work);
+        self.menus.push(MenuWin { level: level2, area: menu::Area { x, y, w: w2, h: h2 }, full_h: full2, scroll: 0, hits: hits2, hover: None });
+        self.show_menu(keep);
+        self.ov[MENU0 as usize + keep].set_visible(true);
+    }
+
+    #[cfg(not(windows))]
+    fn menu_hover_to(&mut self, _i: usize, _hover: Option<Pw>) {}
+
+    /// The row under window point (x, y) of menu `i`, or the scroll strip there.
+    fn menu_hit(&self, i: usize, x: f32, y: f32) -> (Option<Pw>, i32) {
+        let m = &self.menus[i];
+        let (top, bottom) = self.strips(i);
+        let sh = self.strip_h() as f32;
+        if top && y < sh {
+            return (None, -1);
+        }
+        if bottom && y >= m.area.h as f32 - sh {
+            return (None, 1);
+        }
+        (panel::hit(&m.hits, x, y + m.scroll as f32).map(|h| h.w), 0)
+    }
+
+    /// Scroll a menu that rests under the cursor on a strip: 6 px a frame, 360 px a second.
+    fn menu_scroll_tick(&mut self) {
+        let Some((i, dir)) = self.menu_scrolling else { return };
+        if i >= self.menus.len() {
+            self.menu_scrolling = None;
+            return;
+        }
+        let step = (6.0 * self.bar.scale).round() as i32;
+        let m = &mut self.menus[i];
+        let max = (m.full_h - m.area.h).max(0);
+        let next = (m.scroll + dir * step).clamp(0, max);
+        if next == m.scroll {
+            self.menu_scrolling = None;
+            return;
+        }
+        m.scroll = next;
+        // submenus belong to rows that moved: close them
+        for j in i + 1..MENU_LEVELS {
+            self.ov[MENU0 as usize + j].set_visible(false);
+        }
+        self.menus.truncate(i + 1);
+        self.show_menu(i);
+    }
+
+    fn menu_event(&mut self, i: usize, k: Kind) {
+        if i >= self.menus.len() {
+            return;
+        }
+        match k {
+            Kind::Move(x, y) => {
+                let (h, strip) = self.menu_hit(i, x, y);
+                self.menu_scrolling = (strip != 0).then_some((i, strip));
+                if self.menu_hover != h.map(|w| (i, w)) {
+                    self.menu_hover = h.map(|w| (i, w));
+                    self.menu_hover_to(i, h);
+                }
+            }
+            Kind::Leave => self.menu_scrolling = None,
+            Kind::Up(x, y) => {
+                if let (Some(Pw::Menu(c)), _) = self.menu_hit(i, x, y) {
+                    if let Some(item) = menu::Item::from_code(c) {
+                        if item.opens().is_none() {
+                            self.close_menu();
+                            self.menu_act(item);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn menu_act(&mut self, item: menu::Item) {
+        use menu::Item as I;
+        log(&format!("menu: {item:?}"));
+        match item {
+            I::Open => self.open_files_dialog(true),
+            I::Play => self.act(Act::Play, false, 0.0),
+            I::Stop => self.act(Act::Stop, false, 0.0),
+            I::Prev => self.act(Act::Prev, false, 0.0),
+            I::Next => self.act(Act::Next, false, 0.0),
+            I::Subtitles => self.menu_panel(Act::Sub),
+            I::Mute => self.act(Act::Mute, false, 0.0),
+            I::Snapshot => self.act(Act::Snap, false, 0.0),
+            I::Playlist => self.toggle_drawer(),
+            I::Fullscreen => self.toggle_fullscreen(),
+            I::Updates => self.panel_click(Pw::CheckUpdates, 0.0),
+            I::Install => self.panel_click(Pw::Install, 0.0),
+            I::LoopToggle => self.act(Act::Loop, false, 0.0),
+            I::AbLoop => self.act(Act::Ab, false, 0.0),
+            I::Cutter => self.menu_panel(Act::Cut),
+            I::Speed(i) => {
+                let sp = SPEED_STOPS[(i as usize).min(SPEED_STOPS.len() - 1)];
+                self.set("speed", &format!("{sp:.2}"));
+            }
+            I::Bars => self.act(Act::Bars, false, 0.0),
+            I::Hdr => self.act(Act::Hdr, false, 0.0),
+            I::Color => self.menu_panel(Act::Color),
+            I::Filters => self.menu_panel(Act::Filter),
+            I::Zoom(i) => self.panel_click(Pw::Zoom(i), 0.0),
+            I::FitWindow => self.panel_click(Pw::Zoom(99), 0.0),
+            I::Style(i) => self.set_bar_style(i),
+            I::LoopSub | I::SpeedSub | I::VideoSub | I::StyleSub | I::ZoomSub => {}
+        }
+    }
+
+    /// A menu row that opens a bar panel: the bar comes up, and the panel above its button.
+    fn menu_panel(&mut self, a: Act) {
+        self.poke();
+        self.open_panel(Some(Open::Act(a)));
+    }
+
     fn build_panel(&mut self) {
         let Some(open) = self.open else { return };
         let s = self.bar.scale;
@@ -1001,13 +1347,8 @@ impl App {
         let (width, build): (f32, Box<dyn Fn(&mut Ui)>) = match open {
             Open::Act(Act::Speed) => (208.0, Box::new(move |ui: &mut Ui| {
                 ui.header("Playback speed", None);
-                let labels: Vec<String> = (1..=16).map(|i| format!("{:.2}", i as f64 * 0.25)).collect();
-                for row in 0..4 {
-                    let ids: Vec<Pw> = (0..4).map(|c| Pw::Speed((row * 4 + c) as u8)).collect();
-                    let ls: Vec<&str> = (0..4).map(|c| labels[row * 4 + c].as_str()).collect();
-                    let sel = (0..4).position(|c| ((row * 4 + c + 1) as f64 * 0.25 - speed).abs() < 1e-6);
-                    ui.chips(&ids, &ls, sel);
-                }
+                let last = (SPEED_STOPS.len() - 1) as f32;
+                ui.slider(Pw::SpeedSlider, "Speed", speed_stop(speed) as f32, 0.0, last, &format!("{speed:.2}\u{00D7}"), false);
                 ui.note("Hold Ctrl 2\u{00D7} \u{00B7} +Shift 4\u{00D7} \u{00B7} +Alt 8\u{00D7}", gfx::S500);
             })),
             Open::SubKey => (360.0, Box::new(move |ui: &mut Ui| {
@@ -1179,10 +1520,8 @@ impl App {
 
     fn panel_click(&mut self, w: Pw, x: f32) {
         match w {
-            Pw::Speed(i) => {
-                let sp = (i as f64 + 1.0) * 0.25;
-                self.set("speed", &format!("{sp:.2}"));
-            }
+            Pw::SpeedSlider => self.panel_slide(w, x),
+            Pw::Menu(_) => {}
             Pw::BarStyle(i) => self.set_bar_style(i),
             Pw::SubKeyGet => {
                 #[cfg(windows)]
@@ -1360,6 +1699,12 @@ impl App {
         let px = x - self.ov[PANEL as usize].x as f32;
         let f = ((px - tr.left()) / tr.width()).clamp(0.0, 1.0);
         let v = (min + (max - min) * f).round() as i32;
+        if w == Pw::SpeedSlider {
+            let sp = SPEED_STOPS[(v.max(0) as usize).min(SPEED_STOPS.len() - 1)];
+            self.set("speed", &format!("{sp:.2}"));
+            self.pdirty = true;
+            return;
+        }
         match w {
             Pw::ColorSlider(i) => {
                 let c = &mut self.side.color;
@@ -1750,6 +2095,7 @@ impl App {
                 BAR => self.bar_event(kind),
                 PANEL => self.panel_event(kind),
                 DRAWER => self.drawer_event(kind),
+                i if i >= MENU0 => self.menu_event((i - MENU0) as usize, kind),
                 _ => {}
             }
         }
@@ -2058,7 +2404,9 @@ impl App {
             // Esc closes what is open first (a panel, the drawer, fullscreen); with nothing
             // open, it opens files
             Key::Named(NamedKey::Escape) => {
-                if self.open.is_some() {
+                if !self.menus.is_empty() {
+                    self.close_menu();
+                } else if self.open.is_some() {
                     self.open_panel(None);
                 } else if self.drawer {
                     self.toggle_drawer();
@@ -2124,6 +2472,9 @@ impl ApplicationHandler<UserEv> for App {
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
             .with_title(APP_TITLE)
+            // test copies open without taking the keyboard: a key the user typed elsewhere
+            // once reached a test window and took a snapshot
+            .with_active(std::env::var_os("ARKVID_TEST_NOACTIVATE").is_none())
             .with_window_icon(icon::window_icon(32))
             .with_inner_size(LogicalSize::new(1280.0, 720.0))
             .with_min_inner_size(LogicalSize::new(1048.0, 540.0)); // the Panel bar needs 1048 px (ui::fit_tests)
@@ -2156,6 +2507,10 @@ impl ApplicationHandler<UserEv> for App {
             let _ = p.send_event(UserEv::Wake);
         }));
         self.ov = (0..4).map(|i| Overlay::new(hwnd, i)).collect();
+        #[cfg(windows)]
+        for i in 0..MENU_LEVELS as u8 {
+            self.ov.push(Overlay::new_popup(hwnd, MENU0 + i));
+        }
         for (key, cmd) in MEDIA_KEYS {
             let _ = mpv.command(&["keybind", key, cmd]);
         }
@@ -2240,8 +2595,13 @@ impl ApplicationHandler<UserEv> for App {
             // Windows runs its own loop while the window is dragged: no tick comes until
             // it ends, so the OSD follows each move here
             #[cfg(windows)]
-            WindowEvent::Moved(_) => self.place_osd(),
+            WindowEvent::Moved(_) => {
+                // the menu belongs to where the window was: it closes when the window moves
+                self.close_menu();
+                self.place_osd();
+            }
             WindowEvent::Resized(s) => {
+                self.close_menu();
                 self.size = (s.width, s.height);
                 self.place_bar(true);
                 #[cfg(windows)]
@@ -2255,6 +2615,7 @@ impl ApplicationHandler<UserEv> for App {
             }
             WindowEvent::CursorLeft { .. } => self.left_window(),
             WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_at = (position.x, position.y);
                 self.hovering_bar = false;
                 if self.view.hover.is_some() && self.drag.is_none() {
                     self.view.hover = None;
@@ -2274,6 +2635,13 @@ impl ApplicationHandler<UserEv> for App {
                     self.show_cursor(true);
                 }
             }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+                self.open_menu();
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if !self.menus.is_empty() => {
+                self.close_menu();
+            }
+            WindowEvent::Focused(false) => self.close_menu(),
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 // with no file open, a click on the empty video opens files; a click that
                 // only closes a panel or the drawer does not
@@ -2409,11 +2777,12 @@ impl ApplicationHandler<UserEv> for App {
         self.place_tip();
         #[cfg(windows)]
         self.place_osd();
+        self.menu_scroll_tick();
         if self.osd_msg.as_ref().is_some_and(|m| m.2.elapsed() >= Duration::from_millis(1750)) {
             self.osd_msg = None;
         }
         // the frosted video under a showing OSD moves: 30 frames a second
-        let osd_live = self.osd_msg.is_some();
+        let osd_live = self.osd_msg.is_some() || self.menu_scrolling.is_some();
         let next = if osd_live {
             now + Duration::from_millis(33)
         } else if fading || self.drag.is_some() || self.pdrag.is_some() || self.hold.is_some() {
@@ -2449,6 +2818,12 @@ impl App {
             }
             // arkvid-crash: end the process as a crash would, to test the backup
             Some("arkvid-crash") => std::process::abort(),
+            // arkvid-menu-scroll <menu> <-1|1>: as if the cursor rested on a scroll strip
+            Some("arkvid-menu-scroll") => {
+                let i = a.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let d = a.get(2).and_then(|v| v.parse().ok()).unwrap_or(1);
+                self.menu_scrolling = Some((i, d));
+            }
             // arkvid-edit <text>: set the open text field; arkvid-enter: press Enter in it
             Some("arkvid-edit") => {
                 self.edit = Some(a.get(1).cloned().unwrap_or_default());
@@ -2701,6 +3076,10 @@ fn main() {
         was_fading: false,
         last_move: Instant::now(),
         cursor_hidden: false,
+        cursor_at: (0.0, 0.0),
+        menus: Vec::new(),
+        menu_scrolling: None,
+        menu_hover: None,
         hovering_bar: false,
         drag: None,
         mods: ModifiersState::empty(),

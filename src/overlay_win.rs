@@ -143,6 +143,29 @@ impl Overlay {
         }
     }
 
+    /// A menu window: a layered popup owned by `owner`, so it can reach past the video
+    /// window's edges; `present` takes screen coordinates for it. It never takes focus.
+    pub fn new_popup(owner: isize, id: u8) -> Self {
+        unsafe {
+            let inst = GetModuleHandleW(std::ptr::null());
+            let class = wide("ArkVidOverlay");
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                0, 0, 1, 1,
+                owner as HWND,
+                std::ptr::null_mut(),
+                inst,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "menu window: error {}", GetLastError());
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, id as isize);
+            Overlay { hwnd, shown: false, x: 0, y: 0, w: 0, h: 0, alpha: std::cell::Cell::new(0) }
+        }
+    }
+
     /// Put this window above every sibling (mpv's video window comes and goes).
     pub fn raise(&self) {
         unsafe {

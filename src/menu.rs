@@ -1,0 +1,274 @@
+//! The right-click menu: every bar action in one list, with submenus for Loop, Speed,
+//! Video (Zoom inside it) and Bar style. Menus are small popup windows of their own, so
+//! a menu taller than the video window still shows whole; placement keeps each one next
+//! to the cursor (or its row) and inside the monitor's work area.
+
+/// One menu row. `Sub` rows open a submenu; the rest act when clicked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Item {
+    Open,
+    Play,
+    Stop,
+    Prev,
+    Next,
+    LoopSub,
+    SpeedSub,
+    Subtitles,
+    Mute,
+    VideoSub,
+    Snapshot,
+    Playlist,
+    Fullscreen,
+    StyleSub,
+    Updates,
+    Install,
+    // Loop
+    LoopToggle,
+    AbLoop,
+    Cutter,
+    // Speed
+    Speed(u8),
+    // Video
+    ZoomSub,
+    Bars,
+    Hdr,
+    Color,
+    Filters,
+    // Zoom
+    Zoom(u8),
+    FitWindow,
+    // Bar style
+    Style(u8),
+}
+
+impl Item {
+    pub fn opens(self) -> Option<Level> {
+        match self {
+            Item::LoopSub => Some(Level::Loop),
+            Item::SpeedSub => Some(Level::Speed),
+            Item::VideoSub => Some(Level::Video),
+            Item::StyleSub => Some(Level::Style),
+            Item::ZoomSub => Some(Level::Zoom),
+            _ => None,
+        }
+    }
+
+    /// A stable number for the panel code's hit ids.
+    pub fn code(self) -> u16 {
+        match self {
+            Item::Speed(i) => 100 + i as u16,
+            Item::Zoom(i) => 200 + i as u16,
+            Item::Style(i) => 300 + i as u16,
+            other => ALL.iter().position(|x| *x == other).unwrap_or(0) as u16,
+        }
+    }
+
+    pub fn from_code(c: u16) -> Option<Item> {
+        match c {
+            100..=199 => Some(Item::Speed((c - 100) as u8)),
+            200..=299 => Some(Item::Zoom((c - 200) as u8)),
+            300..=399 => Some(Item::Style((c - 300) as u8)),
+            _ => ALL.get(c as usize).copied(),
+        }
+    }
+}
+
+const ALL: [Item; 25] = [
+    Item::Open, Item::Play, Item::Stop, Item::Prev, Item::Next, Item::LoopSub, Item::SpeedSub,
+    Item::Subtitles, Item::Mute, Item::VideoSub, Item::Snapshot, Item::Playlist, Item::Fullscreen,
+    Item::StyleSub, Item::Updates, Item::Install, Item::LoopToggle, Item::AbLoop, Item::Cutter,
+    Item::ZoomSub, Item::Bars, Item::Hdr, Item::Color, Item::Filters, Item::FitWindow,
+];
+
+/// Which menu a window shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Level {
+    Main,
+    Loop,
+    Speed,
+    Video,
+    Style,
+    Zoom,
+}
+
+/// A row as drawn: what it does, its label, the text at its right, ticked or not.
+/// `None` is a separator.
+pub type Row = Option<(Item, String, String, bool)>;
+
+/// What the menu shows as current.
+pub struct State {
+    pub looping: bool,
+    pub speed_stop: usize,
+    pub speed: f64,
+    pub muted: bool,
+    pub zoom: usize,
+    pub hdr: bool,
+    pub style: u8,
+    pub can_install: bool,
+}
+
+pub const SPEEDS: [&str; 12] = ["0.25\u{00D7}", "0.50\u{00D7}", "0.75\u{00D7}", "1.00\u{00D7}", "1.25\u{00D7}", "1.50\u{00D7}", "1.75\u{00D7}", "2.00\u{00D7}", "2.50\u{00D7}", "3.00\u{00D7}", "3.50\u{00D7}", "4.00\u{00D7}"];
+pub const ZOOM_NAMES: [&str; 6] = ["Fit to screen", "Fill screen (crop)", "Stretch", "50% (half size)", "100% (native pixels)", "200%"];
+const SUB: &str = "\u{203A}";
+
+fn row(i: Item, label: &str, right: &str, on: bool) -> Row {
+    Some((i, label.to_string(), right.to_string(), on))
+}
+
+/// The rows of one menu.
+pub fn rows(level: Level, s: &State) -> Vec<Row> {
+    match level {
+        Level::Main => {
+            let mut v = vec![
+                row(Item::Open, "Open files\u{2026}", "Ctrl+O", false),
+                None,
+                row(Item::Play, "Play / Pause", "Space", false),
+                row(Item::Stop, "Stop", "", false),
+                row(Item::Prev, "Previous video", "PgUp", false),
+                row(Item::Next, "Next video", "PgDn", false),
+                row(Item::LoopSub, "Loop", SUB, false),
+                None,
+                row(Item::SpeedSub, "Speed", &format!("{:.2}\u{00D7} {SUB}", s.speed), false),
+                row(Item::Subtitles, "Subtitles\u{2026}", "", false),
+                // no tick column in the main menu: the label says what a click does
+                row(Item::Mute, if s.muted { "Unmute" } else { "Mute" }, "M", false),
+                row(Item::VideoSub, "Video", SUB, false),
+                None,
+                row(Item::Snapshot, "Snapshot", "S", false),
+                row(Item::Playlist, "Playlist", "P", false),
+                row(Item::Fullscreen, "Fullscreen", "F", false),
+                row(Item::StyleSub, "Bar style", SUB, false),
+                None,
+            ];
+            if s.can_install {
+                v.push(row(Item::Install, "Install ArkVid", "", false));
+            }
+            v.push(row(Item::Updates, "Check for updates", concat!("v", env!("CARGO_PKG_VERSION")), false));
+            v
+        }
+        Level::Loop => vec![
+            row(Item::LoopToggle, "Loop", "", s.looping),
+            row(Item::AbLoop, "A-B Looper", "L", false),
+            row(Item::Cutter, "Loop Cutter\u{2026}", "", false),
+        ],
+        Level::Speed => SPEEDS.iter().enumerate().map(|(i, l)| row(Item::Speed(i as u8), l, "", i == s.speed_stop)).collect(),
+        Level::Video => vec![
+            row(Item::ZoomSub, "Zoom", &format!("{} {SUB}", ZOOM_NAMES.get(s.zoom).map(|z| z.split(' ').next().unwrap_or("")).unwrap_or("")), false),
+            row(Item::Bars, "Black Bar Removal", "", false),
+            row(Item::Hdr, "HDR Fixer", "", s.hdr),
+            row(Item::Color, "Colour Correction\u{2026}", "", false),
+            row(Item::Filters, "Filters\u{2026}", "", false),
+        ],
+        Level::Zoom => {
+            let mut v: Vec<Row> = Vec::new();
+            for (i, z) in ZOOM_NAMES.iter().enumerate() {
+                if i == 3 {
+                    v.push(None);
+                }
+                v.push(row(Item::Zoom(i as u8), z, "", i == s.zoom));
+            }
+            v.push(None);
+            v.push(row(Item::FitWindow, "Fit window to video", "", false));
+            v
+        }
+        Level::Style => vec![
+            row(Item::Style(0), "Panel", "Ctrl+B", s.style == 0),
+            row(Item::Style(1), "Glass", "", s.style == 1),
+            row(Item::Style(2), "Compact", "", s.style == 2),
+        ],
+    }
+}
+
+/// A rectangle in screen pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Where a menu of `w` x `h` opens for a click at screen (`cx`, `cy`): down and to the
+/// right of the cursor, flipped to the left or moved up where that would leave `work`
+/// (the monitor's work area), and never outside it.
+pub fn place_at_cursor(cx: i32, cy: i32, w: i32, h: i32, work: Area) -> (i32, i32) {
+    let gap = 2;
+    let mut x = cx + gap;
+    if x + w > work.x + work.w {
+        x = cx - gap - w;
+    }
+    let mut y = cy + gap;
+    if y + h > work.y + work.h {
+        y = work.y + work.h - h;
+    }
+    (x.clamp(work.x, (work.x + work.w - w).max(work.x)), y.clamp(work.y, (work.y + work.h - h).max(work.y)))
+}
+
+/// Where a submenu opens beside its parent menu (`parent`): to the right, its first row
+/// level with the row that opened it (top at `row_y`), else to the left; moved up when it
+/// would run past the bottom of `work`.
+pub fn place_beside(parent: Area, row_y: i32, w: i32, h: i32, pad: i32, work: Area) -> (i32, i32) {
+    let overlap = 4;
+    let mut x = parent.x + parent.w - overlap;
+    if x + w > work.x + work.w {
+        x = parent.x - w + overlap;
+    }
+    let mut y = row_y - pad;
+    if y + h > work.y + work.h {
+        y = work.y + work.h - h;
+    }
+    (x.clamp(work.x, (work.x + work.w - w).max(work.x)), y.clamp(work.y, (work.y + work.h - h).max(work.y)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORK: Area = Area { x: 0, y: 0, w: 1920, h: 1040 };
+
+    fn inside(x: i32, y: i32, w: i32, h: i32) -> bool {
+        x >= WORK.x && y >= WORK.y && x + w <= WORK.x + WORK.w && y + h <= WORK.y + WORK.h
+    }
+
+    #[test]
+    fn opens_at_the_cursor_and_stays_on_screen() {
+        let (w, h) = (232, 568);
+        // middle of the screen: right below the cursor
+        assert_eq!(place_at_cursor(500, 300, w, h, WORK), (502, 302));
+        // near the right edge: flips to the left of the cursor
+        let (x, y) = place_at_cursor(1900, 300, w, h, WORK);
+        assert_eq!((x, y), (1900 - 2 - w, 302));
+        // near the bottom: moves up, its bottom on the work area's bottom
+        let (x, y) = place_at_cursor(500, 1000, w, h, WORK);
+        assert_eq!((x, y), (502, 1040 - h));
+        // a corner, and a second monitor to the left (negative x): inside every time
+        for (cx, cy) in [(1919, 1039), (0, 0), (1919, 0), (0, 1039)] {
+            let (x, y) = place_at_cursor(cx, cy, w, h, WORK);
+            assert!(inside(x, y, w, h), "{cx},{cy} -> {x},{y}");
+        }
+        let left = Area { x: -1920, y: 0, w: 1920, h: 1040 };
+        let (x, y) = place_at_cursor(-5, 500, w, h, left);
+        assert!(x >= -1920 && x + w <= 0 && y + h <= 1040, "{x},{y}");
+    }
+
+    #[test]
+    fn submenus_open_beside_and_stay_on_screen() {
+        let parent = Area { x: 502, y: 302, w: 232, h: 568 };
+        // room at the right: beside it, first row level with the opener
+        assert_eq!(place_beside(parent, 600, 160, 400, 8, WORK), (502 + 232 - 4, 592));
+        // no room at the right: on the left side of the parent
+        let p = Area { x: 1680, y: 100, w: 232, h: 568 };
+        let (x, _) = place_beside(p, 300, 232, 300, 8, WORK);
+        assert_eq!(x, 1680 - 232 + 4);
+        // tall submenu low down: moved up to end on the work area's bottom
+        let (_, y) = place_beside(parent, 900, 160, 400, 8, WORK);
+        assert_eq!(y, 1040 - 400);
+    }
+
+    #[test]
+    fn codes_round_trip() {
+        for i in ALL.iter().copied().chain([Item::Speed(5), Item::Zoom(2), Item::Style(1)]) {
+            assert_eq!(Item::from_code(i.code()), Some(i), "{i:?}");
+        }
+    }
+}

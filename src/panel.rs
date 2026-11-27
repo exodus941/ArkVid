@@ -7,7 +7,9 @@ use resvg::tiny_skia::{Pixmap, Rect};
 /// Every clickable thing in every panel.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Pw {
-    Speed(u8),
+    SpeedSlider,
+    /// a right-click menu row (menu::Item::code)
+    Menu(u16),
     BarStyle(u8),
     CheckUpdates,
     Install,
@@ -132,6 +134,17 @@ impl<'a> Ui<'a> {
 
     /// A menu row: label, optional right text, check when selected.
     pub fn item(&mut self, id: Pw, label: &str, right: &str, selected: bool) {
+        self.item_at(id, label, right, selected, true);
+    }
+
+    /// A right-click menu row. `ticks`: the menu keeps a tick column (a submenu of
+    /// choices); without it the label starts at the side padding, level with the
+    /// separators and the right-hand text (16 px each side).
+    pub fn menu_row(&mut self, id: Pw, label: &str, right: &str, selected: bool, ticks: bool) {
+        self.item_at(id, label, right, selected, ticks);
+    }
+
+    fn item_at(&mut self, id: Pw, label: &str, right: &str, selected: bool, ticks: bool) {
         let h = self.d(ROW);
         let (x0, x1, y) = (self.d(4.0), self.w - self.d(4.0), self.y);
         let r = rect(x0, y, x1 - x0, h);
@@ -145,7 +158,7 @@ impl<'a> Ui<'a> {
         let c = if selected { ACCENT } else if hot { S100 } else { S300 };
         let base = y + self.d(21.0);
         let rw = if right.is_empty() { 0.0 } else { self.tw(right, 12.0, Face::Mono) + self.d(8.0) };
-        let lx = self.d(PAD + 20.0);
+        let lx = if ticks { self.d(PAD + 20.0) } else { self.d(PAD) };
         let label = self.fonts.fit(label, self.d(13.0), Face::Ui, self.x1() - lx - rw);
         if selected {
             let (sz, cx) = (self.s * 16.0, self.d(PAD + 8.0));

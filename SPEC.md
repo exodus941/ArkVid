@@ -53,7 +53,7 @@ IINA's standard controls, plus:
 ## Playback
 - A 256 MB rewind cache keeps backward seeks instant (128 MB below 8 GB of installed RAM). Read-ahead follows the drive the file is on: 64 MB from an SSD (no seek penalty and TRIM support); 256 MB from a spinning disk, USB stick, card reader, network share or unknown drive.
 - Volume goes up to 200%.
-- At the end of a file, playback stops on the last frame. The file stays open.
+- At the end of a file, the video pauses on its last frame and stays loaded. Stop is different: it closes the video and unloads it.
 - With loop on, the file loops with no gap and no dropped frame. A frame-counter test proves it.
 - Gapless playback between tracks in a playlist.
 
@@ -168,10 +168,13 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - OSD, upper left: a frosted pill after ArkImage's (32 px blur, #101010 at 150/255, round ends), 48 px tall, 20 px side padding, 16 px from the video's edges, Geist Medium 18 px (times in Geist Mono). It shows volume, mute, speed, pause, seeks, frame steps and messages for 1.5 s, fading over 250 ms. The OSD copies and blurs the screen under itself 30 times a second (2.6 ms a frame) and is excluded from screen capture, so it is not in screenshots or recordings.
 - With no file open, the bar stays up, the OSD says how to open files, and a click on the empty video opens the file dialog.
 - The Open button is the first button on the bar.
+- Playback speed is a slider with 12 stops: 0.25x steps to 2x, then 2.5x, 3x, 3.5x and 4x. A held speed (8x) shows at the top stop.
+- Right-click on the video opens a menu with every bar action: Open; Play/Pause, Stop, Previous and Next video; Loop (submenu: Loop, A-B Looper, Loop Cutter); Speed (submenu of the 12 stops); Subtitles; Mute; Video (submenu: Zoom with its own submenu, Black Bar Removal, HDR Fixer, Colour Correction, Filters); Snapshot; Playlist; Fullscreen; Bar style (submenu); Install ArkVid for a portable copy; Check for updates. Rows show shortcuts and current values; toggles show a tick.
+- Menus are popup windows of their own: they open down and right of the cursor, flip left or move up near an edge, and stay inside the monitor's work area even past the video window's edges. A submenu opens beside its row. Esc, a click elsewhere, leaving the app, or moving or resizing the window closes them. A menu taller than the work area is cut to it and scrolls: a strip at the top or bottom shows only where there is more, and resting the cursor on it scrolls 6 px a frame. The main menu has no tick column (Mute reads Unmute while muted); submenus of choices keep one.
 - Tooltips show at once (no delay) and let the mouse through.
 - A click on the right-hand time switches it between the total and the time left ("-00:40:00"), saved as `show_remaining`.
 - The seek track takes the room between the controls; the times drop out when it would be under 48 px. Compact at a narrow window (no room between its button groups) draws the track as a line along the bar's top edge.
-- The window title always names the app and its version: "ArkVid 0.7.5", or "<video> - ArkVid 0.7.5".
+- The window title always names the app and its version: "ArkVid 0.7.6", or "<video> - ArkVid 0.7.6".
 - A gear button opens Settings: the bar style (Panel, Glass, Compact; Ctrl+B too), Check for updates with the version, and Install ArkVid while the running copy is not installed. A check the user asks for reports its result in the OSD.
 - A click on the video pauses or plays at once; a double click goes fullscreen and undoes the first click's pause, as MPC-HC.
 - Media keys and the system media controls work, also with ArkVid in the background: play/pause, play, pause, stop, next and previous (through ArkVid's playlist), forward and rewind (10 s). Volume keys change the system volume, as in every player.
