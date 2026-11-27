@@ -98,7 +98,7 @@ IINA's standard controls, plus:
 
 All three run as GPU shaders in one chain. Each one has a toggle to show the original at once. None of them apply to exported clips.
 
-- **HDR Fixer:** mpv tone mapping with per-scene peak detection. Aim: HDR looks right on an SDR screen. It cannot match a hand-graded SDR release.
+- **HDR Fixer:** off by default. mpv tone mapping with per-scene peak detection. Aim: HDR looks right on an SDR screen. It cannot match a hand-graded SDR release.
 - **Colour Correction:** brightness, contrast, saturation, gamma, temperature, curves, LUT files. Saved per video.
 - **Filters:** ArkImage's full filter library, rewritten as GPU shaders. ArkImage draws on the CPU, so its code does not carry over. Names and settings stay the same.
 
@@ -159,7 +159,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 
 ## Like ArkImage
 
-- One window: a second launch hands its files to the running ArkVid, which plays them in place of the current video.
+- Windows: starting the same exe again opens a new window. Starting a different ArkVid exe hands its files to the open window, which plays them in place of the current video. A file opened from File Explorer always opens a new window: of the installed copy if there is one, else of the exe Explorer starts.
 - A bar button opens files (Ctrl+O); the drawer's Add button adds them to the playlist.
 - Resume (playlist drawer, `resume_playback` in the ini): each video reopens where it was left. On by default.
 - Crash recovery: a hidden backup process gets the playlist, file, position, pause and window place 4 times a second. A crash, or 15 s without answering, reopens them at that position. Three crashes in a row stop the chain.

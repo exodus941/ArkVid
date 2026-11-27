@@ -84,7 +84,7 @@ impl Default for Sidecar {
             position: 0.0,
             zoom: "fit".into(),
             crop: String::new(),
-            hdr: true,
+            hdr: false,
             markers: Vec::new(),
             color: Color::default(),
             filter: Filter::default(),
@@ -123,7 +123,7 @@ impl Sidecar {
         let c = &self.color;
         let f = &self.filter;
         let mut s = String::from("; ArkVid per-video settings\n");
-        s += &format!("position = {}\nzoom = {}\ncrop = {}\nhdr = {}\n", fmt_f(self.position), self.zoom, self.crop, self.hdr as u8);
+        s += &format!("position = {}\nzoom = {}\ncrop = {}\nhdr_fixer = {}\n", fmt_f(self.position), self.zoom, self.crop, self.hdr as u8);
         s += &format!(
             "color_on = {}\nbrightness = {}\ncontrast = {}\nsaturation = {}\ngamma = {}\ntemperature = {}\nshadows = {}\nmids = {}\nhighlights = {}\nlut = {}\n",
             c.on as u8, c.brightness, c.contrast, c.saturation, c.gamma, c.temperature, c.shadows, c.mids, c.highlights, c.lut
@@ -153,7 +153,9 @@ impl Sidecar {
                 "position" => s.position = v.parse().unwrap_or(0.0),
                 "zoom" => s.zoom = v.to_string(),
                 "crop" => s.crop = v.to_string(),
-                "hdr" => s.hdr = b(),
+                // "hdr" was saved as 1 for every file while the fixer was on by default
+                // (to 0.7.9): it is ignored, so those files start with the fixer off
+                "hdr_fixer" => s.hdr = b(),
                 "color_on" => s.color.on = b(),
                 "brightness" => s.color.brightness = i(),
                 "contrast" => s.color.contrast = i(),
@@ -245,6 +247,15 @@ fn hide(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_saved_under_the_old_default_is_ignored() {
+        assert!(!Sidecar::from_text("hdr = 1\n").hdr);
+        let mut s = Sidecar::default();
+        s.hdr = true;
+        assert!(Sidecar::from_text(&s.to_text()).hdr);
+        assert!(!Sidecar::default().hdr);
+    }
 
     #[test]
     fn round_trip() {

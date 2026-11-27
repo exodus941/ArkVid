@@ -44,6 +44,14 @@ fn desktop_lnk() -> Option<PathBuf> {
     })
 }
 
+/// The installed copy, when it runs: bring its file types up to date.
+#[cfg(windows)]
+pub fn refresh_registration() {
+    if running_installed() && reg::is_registered() {
+        reg::refresh(&installed_exe());
+    }
+}
+
 pub fn running_installed() -> bool {
     let a = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     let b = installed_exe().canonicalize().ok();
@@ -69,6 +77,17 @@ mod reg {
         software().and_then(|s| s.open_subkey(UNINSTALL)).is_ok()
     }
 
+    /// The installed copy rewrites its file types when their command is out of date
+    /// (installs before 0.8 opened files without --new).
+    pub fn refresh(exe: &std::path::Path) {
+        let want = format!("\"{}\" --new \"%1\"", exe.display());
+        let have: Option<String> = software().and_then(|s| s.open_subkey(format!("Classes\\{PROG_VIDEO}\\shell\\open\\command"))).and_then(|k| k.get_value("")).ok();
+        if have.as_deref() != Some(want.as_str()) {
+            let r = register(exe);
+            crate::log(&format!("file types refreshed: {}", r.is_ok()));
+        }
+    }
+
     fn exts() -> Vec<(&'static str, &'static str)> {
         VIDEO_EXT.iter().map(|e| (*e, PROG_VIDEO)).chain(AUDIO_EXT.iter().map(|e| (*e, PROG_AUDIO))).collect()
     }
@@ -76,7 +95,8 @@ mod reg {
     pub fn register(exe: &std::path::Path) -> std::io::Result<()> {
         let sw = software()?;
         let exe_s = exe.display().to_string();
-        let open = format!("\"{exe_s}\" \"%1\"");
+        // --new: a file opened from File Explorer always gets a window of its own
+        let open = format!("\"{exe_s}\" --new \"%1\"");
         let icon = format!("\"{exe_s}\",0");
         let (classes, _) = sw.create_subkey("Classes")?;
         for (prog, name) in [(PROG_VIDEO, "ArkVid video"), (PROG_AUDIO, "ArkVid audio")] {

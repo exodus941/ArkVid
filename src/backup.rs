@@ -26,12 +26,13 @@ pub const STABLE_AFTER: Duration = Duration::from_secs(60);
 /// "Not Responding" after 5 s).
 pub const HANG_AFTER: Duration = Duration::from_secs(15);
 
-fn name() -> io::Result<Name<'static>> {
+/// One backup per window: the socket carries the window's process ID.
+fn name(window_pid: u32) -> io::Result<Name<'static>> {
     let user = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default();
     let tag = std::env::var("ARKVID_APPDATA")
         .map(|d| format!("-{:x}", d.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))))
         .unwrap_or_default();
-    format!("arkvid-{user}{tag}-backup.sock").to_ns_name::<GenericNamespaced>()
+    format!("arkvid-{user}{tag}-backup-{window_pid}.sock").to_ns_name::<GenericNamespaced>()
 }
 
 /// What the window looks like and plays, as sent to the backup.
@@ -91,10 +92,10 @@ pub struct Takeover {
 
 /// Run as the backup: wait for the window to end. Some when it crashed or hung and
 /// this process should become the window; None when it exited normally.
-pub fn run_backup(mut crashes: u32) -> Option<Takeover> {
+pub fn run_backup(mut crashes: u32, window_pid: u32) -> Option<Takeover> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let conn = loop {
-        if let Ok(c) = name().and_then(Stream::connect) {
+        if let Ok(c) = name(window_pid).and_then(Stream::connect) {
             break c;
         }
         if Instant::now() > deadline {
@@ -272,7 +273,7 @@ pub struct Guard {
 impl Guard {
     /// Listen and spawn the first backup. `crashes` carries over from a takeover.
     pub fn start(crashes: u32) -> Option<Self> {
-        let listener = ListenerOptions::new().name(name().ok()?).try_overwrite(cfg!(unix)).create_sync().ok()?;
+        let listener = ListenerOptions::new().name(name(std::process::id()).ok()?).try_overwrite(cfg!(unix)).create_sync().ok()?;
         let conn: Arc<Mutex<Option<Stream>>> = Arc::new(Mutex::new(None));
         let c2 = conn.clone();
         std::thread::spawn(move || {
@@ -288,7 +289,7 @@ impl Guard {
 
     fn spawn(&mut self) {
         let Ok(exe) = std::env::current_exe() else { return };
-        self.child = Command::new(exe).args(["--backup", &self.crashes.to_string()]).spawn().ok();
+        self.child = Command::new(exe).args(["--backup", &self.crashes.to_string(), &std::process::id().to_string()]).spawn().ok();
         self.last_spawn = Instant::now();
     }
 

@@ -97,7 +97,7 @@ pub fn probe(src: &Path) -> Result<Stream, String> {
         }
     }
     if s.codec.is_empty() {
-        return Err("no video stream".into());
+        return Err("The file has no video.".into());
     }
     Ok(s)
 }
@@ -423,7 +423,7 @@ fn cut(src: &Path, a: f64, b: f64, mode: Mode, st: &Stream, ext: &str, out: &Pat
     let encs = std::cell::RefCell::new(if mode == Mode::Smart {
         let e = encoders(st);
         if e.is_empty() {
-            return Err(format!("smart cut does not support {}; use Lossless", st.codec));
+            return Err(format!("Smart cut cannot cut this kind of video ({}). Use Lossless.", st.codec));
         }
         e
     } else {
@@ -505,7 +505,7 @@ fn cut(src: &Path, a: f64, b: f64, mode: Mode, st: &Stream, ext: &str, out: &Pat
     match i1 {
         None => {
             if mode == Mode::Lossless {
-                return Err("no keyframe found".into());
+                return Err("Could not find a cut point here. Use Lossless.".into());
             }
             let _ = tx.send(Progress::Step("Encoding (no keyframe inside A-B)".into()));
             parts.push(encode(a, b, "all.ts")?);

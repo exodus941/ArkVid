@@ -61,16 +61,42 @@ fn test_error() -> Option<String> {
     }
 }
 
+/// What the user sees when the service answers with something that is not JSON (an
+/// empty reply or a web page from its front end). Seen once in 0.7.9 as the raw
+/// "json: expected value at line 1 column 1".
+const BAD_REPLY: &str = "OpenSubtitles did not answer properly. Try again in a minute.";
+
+/// The reply as JSON; a reply that is not JSON is asked for once more after 1 s.
+fn json_or_retry(mut send: impl FnMut() -> Result<String, String>) -> Result<serde_json::Value, String> {
+    for attempt in 0..2 {
+        let body = send()?;
+        match serde_json::from_str(&body) {
+            Ok(v) => return Ok(v),
+            Err(_) if attempt == 0 => {
+                crate::log(&format!("subs: not JSON ({} bytes), asking again", body.len()));
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            Err(_) => {}
+        }
+    }
+    Err(BAD_REPLY.into())
+}
+
 fn get(url: &str, key: &str) -> Result<serde_json::Value, String> {
     if let Some(e) = test_error() {
         return Err(e);
     }
-    let r = ureq::get(url)
-        .header("Api-Key", key)
-        .header("User-Agent", UA)
-        .call()
-        .map_err(|e| api_error("search", e))?;
-    r.into_body().read_json::<serde_json::Value>().map_err(|e| e.to_string())
+    json_or_retry(|| {
+        ureq::get(url)
+            .header("Api-Key", key)
+            .header("User-Agent", UA)
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|e| api_error("search", e))?
+            .into_body()
+            .read_to_string()
+            .map_err(|e| format!("search failed: {e}"))
+    })
 }
 
 fn parse(v: &serde_json::Value) -> Vec<Found> {
@@ -151,13 +177,18 @@ pub fn download(video: &Path, f: &Found, key: &str) -> Result<PathBuf, String> {
     if let Some(e) = test_error() {
         return Err(e);
     }
-    let r = ureq::post(&format!("{API}/download"))
-        .header("Api-Key", key)
-        .header("User-Agent", UA)
-        .header("Content-Type", "application/json")
-        .send(format!("{{\"file_id\":{}}}", f.file_id))
-        .map_err(|e| api_error("download", e))?;
-    let v: serde_json::Value = r.into_body().read_json().map_err(|e| e.to_string())?;
+    let v = json_or_retry(|| {
+        ureq::post(&format!("{API}/download"))
+            .header("Api-Key", key)
+            .header("User-Agent", UA)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .send(format!("{{\"file_id\":{}}}", f.file_id))
+            .map_err(|e| api_error("download", e))?
+            .into_body()
+            .read_to_string()
+            .map_err(|e| format!("download failed: {e}"))
+    })?;
     // a used-up quota can also come back as a 200 with no link and remaining below 0
     if v["link"].is_null() && v["remaining"].as_i64().is_some_and(|n| n < 0) {
         return Err(format!("{LIMIT_REACHED}The subtitle key reached its daily download limit"));
@@ -186,6 +217,19 @@ pub fn download(video: &Path, f: &Found, key: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_that_is_not_json_is_asked_again_then_named() {
+        let mut n = 0;
+        let v = json_or_retry(|| {
+            n += 1;
+            Ok(if n == 1 { "<html>".into() } else { "{\"a\":1}".into() })
+        });
+        assert_eq!(v.unwrap()["a"], 1);
+        assert_eq!(n, 2);
+        let e = json_or_retry(|| Ok(String::new())).unwrap_err();
+        assert_eq!(e, BAD_REPLY);
+    }
 
     #[test]
     fn hash_matches_the_published_example() {

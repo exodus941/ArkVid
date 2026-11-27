@@ -5,6 +5,7 @@
 //! playlist drawer and a tooltip.
 
 mod config;
+mod errors;
 mod export;
 mod filters;
 mod icon;
@@ -70,7 +71,12 @@ fn speed_stop(speed: f64) -> usize {
 }
 
 /// The window title: the name and the version, "ArkVid 0.6.9".
-const APP_TITLE: &str = concat!("ArkVid ", env!("CARGO_PKG_VERSION"));
+/// "ArkVid 0.8.0", or "ArkVid-Test 0.8.0" for a test copy (ArkVid-Test.exe): the
+/// user tells the two apart while test copies run beside their own.
+static APP_TITLE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let test = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().eq_ignore_ascii_case("arkvid-test"))).unwrap_or(false);
+    format!("{} {}", if test { "ArkVid-Test" } else { "ArkVid" }, env!("CARGO_PKG_VERSION"))
+});
 
 /// Fixed playback behaviour from SPEC.md.
 const MPV_OPTS: &[(&str, &str)] = &[
@@ -95,9 +101,9 @@ const MPV_OPTS: &[(&str, &str)] = &[
     ("osd-level", "0"),
     ("terminal", "yes"),
     ("msg-level", "all=warn"),
-    // HDR Fixer on by default: tone map with per-scene peak detection.
-    ("tone-mapping", "auto"),
-    ("hdr-compute-peak", "yes"),
+    // HDR Fixer off by default (the user's call); apply_hdr turns it on per file
+    ("tone-mapping", "clip"),
+    ("hdr-compute-peak", "no"),
     // perfect loops and gapless playlists
     ("gapless-audio", "yes"),
     ("prefetch-playlist", "yes"),
@@ -109,6 +115,18 @@ const MPV_OPTS: &[(&str, &str)] = &[
     ("screenshot-format", "png"),
     ("screenshot-template", "%F %wH-%wM-%wS"),
     ("sub-auto", "fuzzy"),
+    // Plain subtitles (SRT and the like; styled .ass files keep their own look): Plus
+    // Jakarta Sans Regular in pure white, a thin soft outline and a slight drop shadow.
+    // The user found mpv's default too grey with a harsh outline.
+    ("sub-font", "Plus Jakarta Sans"),
+    ("sub-color", "#FFFFFFFF"),
+    ("sub-border-size", "1.6"),
+    ("sub-border-color", "#E6000000"),
+    ("sub-blur", "0.4"),
+    ("sub-shadow-offset", "1.6"),
+    ("sub-back-color", "#73000000"),
+    // subtitles skip the video's colour, HDR and shader steps, so white stays white
+    ("blend-subtitles", "no"),
 ];
 
 /// Every UI animation takes 250 ms (SPEC).
@@ -683,7 +701,7 @@ impl App {
         }
         let title = self.mpv().get("media-title").unwrap_or_default();
         if let Some(w) = &self.window {
-            w.set_title(&format!("{title} - {APP_TITLE}"));
+            w.set_title(&format!("{title} - {}", *APP_TITLE));
         }
         log(&format!(
             "loaded: {title} | vo={} hwdec={}",
@@ -850,7 +868,7 @@ impl App {
                 self.side_saved = None;
                 self.ddirty = true;
                 if let Some(w) = &self.window {
-                    w.set_title(APP_TITLE);
+                    w.set_title(&APP_TITLE);
                 }
             }
             Act::Prev => {
@@ -2003,7 +2021,7 @@ impl App {
                         break;
                     }
                     Progress::Failed(e) => {
-                        self.cutter.status = e.clone();
+                        self.cutter.status = errors::plain("Export failed", &e);
                         self.cutter.rx = None;
                         log(&format!("export failed: {e}"));
                         break;
@@ -2024,7 +2042,7 @@ impl App {
                         self.save_side();
                     }
                     Ok(None) => self.toast("No black bars found"),
-                    Err(e) => self.toast(e),
+                    Err(e) => self.toast(errors::plain("Black bar check failed", &e)),
                 }
             }
         }
@@ -2049,7 +2067,7 @@ impl App {
                     }
                     Err(e) => {
                         log(&format!("subtitle search: {e}"));
-                        self.subs.status = e.trim_start_matches(subs::KEY_REFUSED).trim_start_matches(subs::LIMIT_REACHED).to_string();
+                        self.subs.status = errors::plain("Subtitle search failed", e.trim_start_matches(subs::KEY_REFUSED).trim_start_matches(subs::LIMIT_REACHED));
                         // the automatic search on each video load asks once a session;
                         // a search the user starts always asks
                         let key_fix = e.starts_with(subs::KEY_REFUSED) || e.starts_with(subs::LIMIT_REACHED);
@@ -2071,7 +2089,7 @@ impl App {
                         self.subs.status = "Loaded".into();
                         self.toast("Subtitles loaded");
                     }
-                    Err(e) => self.subs.status = e,
+                    Err(e) => self.subs.status = errors::plain("Subtitle download failed", e.trim_start_matches(subs::KEY_REFUSED).trim_start_matches(subs::LIMIT_REACHED)),
                 }
                 self.pdirty = true;
             }
@@ -2656,7 +2674,7 @@ impl ApplicationHandler<UserEv> for App {
         }
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
-            .with_title(APP_TITLE)
+            .with_title(APP_TITLE.as_str())
             // test copies open without taking the keyboard: a key the user typed elsewhere
             // once reached a test window and took a snapshot
             .with_active(std::env::var_os("ARKVID_TEST_NOACTIVATE").is_none())
@@ -2679,6 +2697,9 @@ impl ApplicationHandler<UserEv> for App {
         let wid = hwnd.to_string();
         let mut opts = MPV_OPTS.to_vec();
         opts.push(("wid", &wid));
+        let fonts = write_sub_fonts();
+        let fonts = fonts.to_string_lossy();
+        opts.push(("sub-fonts-dir", &fonts));
         let back = rewind_cache();
         log(&format!("rewind cache {back}"));
         opts.push(("demuxer-max-back-bytes", back));
@@ -2740,7 +2761,8 @@ impl ApplicationHandler<UserEv> for App {
             }
             UserEv::Update(update::Outcome::Failed(e), manual) if manual || self.updating.is_some() => {
                 self.updating = None;
-                self.osd(format!("Update failed: {e}"), false);
+                let m = errors::plain("Update failed", &e);
+                self.osd(if m.starts_with("Update failed") { m } else { format!("Update failed: {m}") }, false);
             }
             UserEv::Update(update::Outcome::Ready(v), _) => {
                 self.updating = None;
@@ -3102,7 +3124,7 @@ impl App {
                     self.cfg = Config::load();
                     self.toast("ArkVid is installed");
                 }
-                Err(e) => self.toast(e),
+                Err(e) => self.toast(errors::plain("Install failed", &e)),
             }
         }
         #[cfg(not(windows))]
@@ -3179,6 +3201,7 @@ fn fatal(msg: &str) -> ! {
 
 fn show_error(msg: &str) {
     eprintln!("ArkVid: {msg}");
+    let msg = &errors::plain("ArkVid could not start", msg);
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
@@ -3202,6 +3225,25 @@ fn write_shaders() -> PathBuf {
     for (n, body) in files {
         let p = dir.join(n);
         if std::fs::read_to_string(&p).ok().as_deref() != Some(body.as_str()) {
+            let _ = std::fs::write(&p, body);
+        }
+    }
+    dir
+}
+
+/// Write the subtitle font files mpv reads (Plus Jakarta Sans, OFL), once per change.
+fn write_sub_fonts() -> PathBuf {
+    let dir = config::local_dir().join("fonts");
+    let _ = std::fs::create_dir_all(&dir);
+    let files: [(&str, &[u8]); 4] = [
+        ("PlusJakartaSans-Regular.ttf", include_bytes!("../assets/fonts/subs/PlusJakartaSans-Regular.ttf")),
+        ("PlusJakartaSans-Italic.ttf", include_bytes!("../assets/fonts/subs/PlusJakartaSans-Italic.ttf")),
+        ("PlusJakartaSans-Bold.ttf", include_bytes!("../assets/fonts/subs/PlusJakartaSans-Bold.ttf")),
+        ("PlusJakartaSans-BoldItalic.ttf", include_bytes!("../assets/fonts/subs/PlusJakartaSans-BoldItalic.ttf")),
+    ];
+    for (n, body) in files {
+        let p = dir.join(n);
+        if std::fs::metadata(&p).map(|m| m.len()).ok() != Some(body.len() as u64) {
             let _ = std::fs::write(&p, body);
         }
     }
@@ -3247,7 +3289,8 @@ fn main() {
     // --backup <crashes>: wait as the crash backup; on a crash, become the window
     let mut takeover = None;
     if args.first().map(String::as_str) == Some("--backup") {
-        match backup::run_backup(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(0)) {
+        let n = |i: usize| args.get(i).and_then(|n| n.parse().ok()).unwrap_or(0);
+        match backup::run_backup(n(1), n(2)) {
             Some(t) => takeover = Some(t),
             None => std::process::exit(0),
         }
@@ -3279,12 +3322,16 @@ fn main() {
     let resume_on = cfg.resume_playback;
     // after an update with nothing open, the pid and state path are not files
     let files: Vec<String> = if takeover.is_some() || updated { Vec::new() } else { args.into_iter().filter(|a| !a.starts_with("--")).collect() };
-    // one ArkVid per user: a running one takes the files and this launch ends
+    // a running ArkVid of another exe takes the files and this launch ends; the same
+    // exe, or a file from File Explorer (--new), opens a window of its own (ipc.rs)
+    let from_explorer = std::env::args().any(|a| a == "--new");
     let listener = match ipc::listen() {
         Some(l) => Some(l),
-        None if ipc::forward(&files) => std::process::exit(0),
+        None if !from_explorer && takeover.is_none() && ipc::forward(&files) => std::process::exit(0),
         None => None,
     };
+    #[cfg(windows)]
+    std::thread::spawn(install::refresh_registration);
     let el = EventLoop::<UserEv>::with_user_event().build().expect("event loop");
     let mut bar = Bar::new();
     bar.style = Style::from_u8(cfg.bar_style);
@@ -3363,9 +3410,7 @@ fn main() {
         dll,
         cfg,
     };
-    if let Some(l) = listener {
-        ipc::serve(l, el.create_proxy());
-    }
+    ipc::serve(listener, el.create_proxy());
     if update::enabled() && !updated {
         update::spawn_check(el.create_proxy(), false);
     }
