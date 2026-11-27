@@ -40,6 +40,30 @@ impl Default for Config {
     }
 }
 
+mod oskey {
+    include!(concat!(env!("OUT_DIR"), "/oskey.rs"));
+}
+
+/// The OpenSubtitles key built into a release (build.rs); empty in other builds. A key
+/// in ArkVid.ini takes its place. The pad goes through black_box, so the optimiser
+/// cannot fold the two arrays back into the plain key at build time.
+pub fn builtin_opensubtitles_key() -> String {
+    let pad = std::hint::black_box(oskey::PAD);
+    let bytes: Vec<u8> = oskey::MIXED.iter().zip(pad).map(|(m, p)| m ^ p).collect();
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+impl Config {
+    /// The key to use: the user's own from ArkVid.ini, else the built-in one.
+    pub fn subtitle_key(&self) -> String {
+        if self.opensubtitles_api_key.is_empty() {
+            builtin_opensubtitles_key()
+        } else {
+            self.opensubtitles_api_key.clone()
+        }
+    }
+}
+
 /// Per-user settings folder: %APPDATA%\ArkVid, ~/Library/Application Support/ArkVid.
 pub fn roaming_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("ARKVID_APPDATA") {
@@ -125,7 +149,7 @@ impl Config {
              ; 0 panel, 1 glass, 2 compact (Ctrl+B)\n\
              bar_style = {}\n\
              volume = {}\n\
-             ; free key from opensubtitles.com (Consumers), for the subtitle finder\n\
+             ; your own key from opensubtitles.com (Consumers); empty uses the built-in one\n\
              opensubtitles_api_key = {}\n\
              ; preferred subtitle languages, comma separated ISO 639-1\n\
              sub_languages = {}\n\

@@ -54,7 +54,31 @@ fn make_ico(svg: &Path, out: &Path) {
     std::fs::write(out, o).unwrap();
 }
 
+/// The OpenSubtitles key for release builds, from ARKVID_OPENSUBTITLES_KEY (the publish
+/// script sets it from a file outside the repo). It goes in scrambled: XOR with a pad made
+/// fresh for each build, the pad stored apart, so neither the key nor any fixed transform
+/// of it is in the exe. The public source has no key; a build without the variable has none.
+fn os_key(out: &Path) {
+    println!("cargo:rerun-if-env-changed=ARKVID_OPENSUBTITLES_KEY");
+    let key = std::env::var("ARKVID_OPENSUBTITLES_KEY").unwrap_or_default();
+    let key = key.trim().as_bytes();
+    // pad bytes: splitmix64 seeded by the clock and the process
+    let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) ^ (std::process::id() as u64) << 32;
+    let mut next = || {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) as u8
+    };
+    let pad: Vec<u8> = (0..key.len()).map(|_| next()).collect();
+    let mixed: Vec<u8> = key.iter().zip(&pad).map(|(k, p)| k ^ p).collect();
+    let text = format!("pub static MIXED: &[u8] = &{mixed:?};\npub static PAD: &[u8] = &{pad:?};\n");
+    std::fs::write(out.join("oskey.rs"), text).unwrap();
+}
+
 fn main() {
+    os_key(&std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()));
     println!("cargo:rustc-check-cfg=cfg(arkvid_embed_mpv)");
     println!("cargo:rustc-check-cfg=cfg(arkvid_embed_ffmpeg)");
     println!("cargo:rerun-if-changed=build.rs");

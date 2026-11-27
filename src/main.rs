@@ -1357,7 +1357,7 @@ impl App {
     // ------------------------------------------------------------ subtitles
 
     fn auto_subs(&mut self) {
-        if self.cfg.opensubtitles_api_key.is_empty() || self.video.is_none() {
+        if self.cfg.subtitle_key().is_empty() || self.video.is_none() {
             return;
         }
         let audio = self.pl.now_entry().map(|e| e.is_audio()).unwrap_or(false);
@@ -1369,7 +1369,7 @@ impl App {
 
     fn search_subs(&mut self, auto: bool) {
         let Some(v) = self.video.clone() else { return };
-        let key = self.cfg.opensubtitles_api_key.clone();
+        let key = self.cfg.subtitle_key();
         let langs = self.cfg.sub_languages.clone();
         let (tx, rx) = channel();
         self.subs.rx = Some(rx);
@@ -1385,7 +1385,7 @@ impl App {
 
     fn download_sub(&mut self, i: usize) {
         let (Some(v), Some(f)) = (self.video.clone(), self.subs.results.get(i).cloned()) else { return };
-        let key = self.cfg.opensubtitles_api_key.clone();
+        let key = self.cfg.subtitle_key();
         let (tx, rx) = channel();
         self.subs.dl = Some(rx);
         self.subs.status = format!("Downloading {}", f.name);

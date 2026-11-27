@@ -103,6 +103,9 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 
 ## A-B loop and clip export
 
+- Encoding uses the graphics card first: NVIDIA NVENC, Intel Quick Sync, AMD AMF, then Windows' Media Foundation for any other card. Each is tested once with a tiny encode; the CPU encoder takes over when none works or a piece fails. Measured, HEVC 10-bit 4K smart cut: NVENC 13.0 s, Quick Sync 23.7 s, CPU 80.9 s; all frame-exact.
+- Re-encoded pieces hold the frames shown in [A, B) as the source's packet list counts them. A rounded duration once added a frame when A fell between two frames.
+
 - Set A and B. The section between them loops.
 - Export the section to a new file. Two modes:
   1. **Lossless:** stream copy, cut at the nearest keyframes.
@@ -121,6 +124,8 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - No album art. No tag editor.
 
 ## Subtitles
+
+- Releases carry ArkVid's own OpenSubtitles key, scrambled (XOR with a pad made at build time), so the finder works without setup. A key in ArkVid.ini takes its place. The public source has no key.
 
 - Automatic finder: match the file by hash on OpenSubtitles, then by file name. This is the same method as Stremio's.
 - The user supplies the OpenSubtitles API key.
@@ -160,7 +165,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - OSD, upper left: a frosted pill after ArkImage's (32 px blur, #101010 at 150/255, round ends), 48 px tall, 20 px side padding, 16 px from the video's edges, Geist Medium 18 px (times in Geist Mono). It shows volume, mute, speed, pause, seeks, frame steps and messages for 1.5 s, fading over 250 ms. The OSD copies and blurs the screen under itself 30 times a second (2.6 ms a frame) and is excluded from screen capture, so it is not in screenshots or recordings.
 - With no file open, the bar stays up, the OSD says how to open files, and a click on the empty video opens the file dialog.
 - The Open button is the first button on the bar.
-- The window title always names the app and its version: "ArkVid 0.7.0", or "<video> - ArkVid 0.7.0".
+- The window title always names the app and its version: "ArkVid 0.7.1", or "<video> - ArkVid 0.7.1".
 - A gear button opens Settings: the bar style (Panel, Glass, Compact; Ctrl+B too), Check for updates with the version, and Install ArkVid while the running copy is not installed. A check the user asks for reports its result in the OSD.
 - A click on the video pauses or plays at once; a double click goes fullscreen and undoes the first click's pause, as MPC-HC.
 - Media keys and the system media controls work, also with ArkVid in the background: play/pause, play, pause, stop, next and previous (through ArkVid's playlist), forward and rewind (10 s). Volume keys change the system volume, as in every player.

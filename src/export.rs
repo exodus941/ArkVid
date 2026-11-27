@@ -170,7 +170,119 @@ fn has_encoder(name: &str) -> bool {
     list.split_whitespace().any(|w| w == name)
 }
 
-/// Encoder arguments that match the source stream at very high quality.
+/// Whether a hardware encoder works here: one tiny real encode, asked once per encoder
+/// and pixel format. A listed encoder can still fail (no such card, an old driver).
+fn hw_works(name: &str, pix: &str) -> bool {
+    static SEEN: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+    let key = format!("{name}/{pix}");
+    if let Some((_, ok)) = SEEN.lock().unwrap().iter().find(|(k, _)| *k == key) {
+        return *ok;
+    }
+    let ok = has_encoder(name) && {
+        let mut c = cmd("ffmpeg");
+        c.args(["-v", "error", "-f", "lavfi", "-i", "nullsrc=s=256x256:d=0.1", "-pix_fmt", pix, "-c:v", name, "-f", "null", "-"]);
+        run(c).is_ok()
+    };
+    SEEN.lock().unwrap().push((key, ok));
+    ok
+}
+
+/// Graphics-card encoders for the source codec, best first (NVIDIA NVENC, Intel Quick
+/// Sync, AMD AMF, then Windows' Media Foundation for any other card), at near-lossless
+/// quality. None for formats they cannot keep (H.264 10-bit, 4:2:2, 4:4:4) or codecs
+/// they do not make here. ARKVID_NO_HW turns them off; ARKVID_HW=<encoder> keeps only
+/// that one (tests).
+fn hw_encoders(s: &Stream) -> Vec<Vec<String>> {
+    if std::env::var_os("ARKVID_NO_HW").is_some() {
+        return Vec::new();
+    }
+    let pf = s.pix_fmt.as_str();
+    let ten = pf.contains("10");
+    // the cards take 4:2:0 in NV12 or P010 only
+    if !(pf.starts_with("yuv420p") || pf == "nv12" || pf == "p010le") || pf.contains("12") {
+        return Vec::new();
+    }
+    let pix = if ten { "p010le" } else { "nv12" };
+    let p = s.profile.to_lowercase();
+    let list: Vec<(&str, Vec<&str>)> = match s.codec.as_str() {
+        "h264" if !ten && !p.contains("4:4") && !p.contains("4:2:2") => {
+            let prof = if p.contains("high") { "high" } else if p.contains("main") { "main" } else { "baseline" };
+            vec![
+                ("h264_nvenc", vec!["-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", "16", "-b:v", "0", "-profile:v", prof]),
+                ("h264_qsv", vec!["-preset", "veryslow", "-global_quality", "16", "-profile:v", prof]),
+                ("h264_amf", vec!["-quality", "quality", "-rc", "cqp", "-qp_i", "16", "-qp_p", "16", "-qp_b", "16"]),
+                // Windows' Media Foundation: the card's own encoder, whatever its maker
+                ("h264_mf", vec!["-hw_encoding", "1", "-rate_control", "quality", "-quality", "95"]),
+            ]
+        }
+        "hevc" => {
+            let prof = if ten { "main10" } else { "main" };
+            vec![
+                ("hevc_nvenc", vec!["-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-profile:v", prof]),
+                ("hevc_qsv", vec!["-preset", "veryslow", "-global_quality", "18", "-profile:v", prof]),
+                ("hevc_amf", vec!["-quality", "quality", "-rc", "cqp", "-qp_i", "18", "-qp_p", "18"]),
+                ("hevc_mf", vec!["-hw_encoding", "1", "-rate_control", "quality", "-quality", "95"]),
+            ]
+        }
+        "av1" => vec![
+            ("av1_nvenc", vec!["-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", "22", "-b:v", "0"]),
+            ("av1_qsv", vec!["-preset", "veryslow", "-global_quality", "22"]),
+            ("av1_amf", vec!["-quality", "quality", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"]),
+        ],
+        _ => Vec::new(),
+    };
+    let only = std::env::var("ARKVID_HW").ok();
+    list.into_iter()
+        .filter(|(name, _)| only.as_deref().is_none_or(|o| o == *name))
+        .filter(|(name, _)| hw_works(name, pix))
+        .map(|(name, args)| {
+            let mut v: Vec<String> = vec!["-c:v".into(), name.into()];
+            v.extend(args.iter().map(|a| a.to_string()));
+            v.extend(["-pix_fmt".into(), pix.into()]);
+            color_args(s, &mut v);
+            v
+        })
+        .collect()
+}
+
+fn color_args(s: &Stream, v: &mut Vec<String>) {
+    for (flag, val) in [("-color_primaries", &s.primaries), ("-color_trc", &s.trc), ("-colorspace", &s.space), ("-color_range", &s.range)] {
+        if !val.is_empty() && val != "unknown" {
+            v.extend([flag.to_string(), val.clone()]);
+        }
+    }
+}
+
+/// Encoders to try in order: the graphics card's first, then the CPU's.
+fn encoders(s: &Stream) -> Vec<Vec<String>> {
+    let mut v = hw_encoders(s);
+    if let Some(cpu) = encoder(s) {
+        v.push(cpu);
+    }
+    v
+}
+
+/// Run `make(args)` with each encoder in turn until one works; the one that worked
+/// moves to the front, so the next piece starts with it.
+fn run_with(encs: &mut Vec<Vec<String>>, make: impl Fn(&[String]) -> std::process::Command) -> Result<(), String> {
+    let mut last = String::from("no encoder for this video");
+    for i in 0..encs.len() {
+        match run(make(&encs[i])) {
+            Ok(_) => {
+                if i > 0 {
+                    let e = encs.remove(i);
+                    encs.insert(0, e);
+                }
+                crate::log(&format!("export encoder: {}", encs[0].get(1).cloned().unwrap_or_default()));
+                return Ok(());
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// CPU encoder arguments that match the source stream at very high quality.
 fn encoder(s: &Stream) -> Option<Vec<String>> {
     let mut v: Vec<String> = Vec::new();
     match s.codec.as_str() {
@@ -200,11 +312,7 @@ fn encoder(s: &Stream) -> Option<Vec<String>> {
     if !s.pix_fmt.is_empty() {
         v.extend(["-pix_fmt".into(), s.pix_fmt.clone()]);
     }
-    for (flag, val) in [("-color_primaries", &s.primaries), ("-color_trc", &s.trc), ("-colorspace", &s.space), ("-color_range", &s.range)] {
-        if !val.is_empty() && val != "unknown" {
-            v.extend([flag.to_string(), val.clone()]);
-        }
-    }
+    color_args(s, &mut v);
     Some(v)
 }
 
@@ -240,14 +348,24 @@ fn export_inner(src: &Path, a: f64, b: f64, mode: Mode, scale: u8, tx: &Sender<P
     if scale != 100 {
         let _ = tx.send(Progress::Step(format!("Encoding at {scale}%")));
         let f = scale as f64 / 100.0;
-        let enc = encoder(&st).unwrap_or_else(|| ["-c:v", "libx264", "-crf", "16"].map(String::from).to_vec());
-        let enc: Vec<String> = enc.into_iter().filter(|x| !x.starts_with("repeat-headers") && x != "-x264-params" && x != "-x265-params").collect();
-        let mut c = cmd("ffmpeg");
-        c.args(["-v", "error", "-y", "-ss", &secs(a), "-to", &secs(b), "-i"]).arg(src);
-        c.args(["-map", "0:v:0", "-map", "0:a?", "-vf", &format!("scale=trunc(iw*{f}/2)*2:-2:flags=lanczos")]);
-        c.args(&enc);
-        c.args(["-c:a", "copy"]).arg(&out);
-        run(c)?;
+        let mut encs = encoders(&st);
+        if encs.is_empty() {
+            encs.push(["-c:v", "libx264", "-crf", "16"].map(String::from).to_vec());
+        }
+        let strip = |e: &[String]| -> Vec<String> { e.iter().filter(|x| !x.starts_with("repeat-headers") && *x != "-x264-params" && *x != "-x265-params").cloned().collect() };
+        let vf = format!("scale=trunc(iw*{f}/2)*2:-2:flags=lanczos");
+        // the frames shown in [a, b), from the packet list: -to on the output rounded
+        // to one frame more (554 of 553)
+        let n = packets(src, a - 1.0, b + 1.0)?.iter().filter(|p| p.pts >= a - 1e-4 && p.pts < b - 1e-4).count().max(1);
+        run_with(&mut encs, |e| {
+            let mut c = cmd("ffmpeg");
+            c.args(["-v", "error", "-y", "-ss", &secs(a), "-to", &secs(b), "-i"]).arg(src);
+            c.args(["-frames:v", &n.to_string(), "-fps_mode", "passthrough"]);
+            c.args(["-map", "0:v:0", "-map", "0:a?", "-vf", &vf]);
+            c.args(strip(e));
+            c.args(["-c:a", "copy"]).arg(&out);
+            c
+        })?;
         return Ok(out);
     }
 
@@ -302,11 +420,15 @@ fn cut(src: &Path, a: f64, b: f64, mode: Mode, st: &Stream, ext: &str, out: &Pat
     let eps = 0.5 / fps;
     let pk = packets(src, a - 30.0, b + 30.0)?;
     let keys: Vec<usize> = (0..pk.len()).filter(|&i| pk[i].key).collect();
-    let enc = if mode == Mode::Smart {
-        Some(encoder(st).ok_or_else(|| format!("smart cut does not support {}; use Lossless", st.codec))?)
+    let encs = std::cell::RefCell::new(if mode == Mode::Smart {
+        let e = encoders(st);
+        if e.is_empty() {
+            return Err(format!("smart cut does not support {}; use Lossless", st.codec));
+        }
+        e
     } else {
-        None
-    };
+        Vec::new()
+    });
     // copied packets [i1, i2) in decode order
     let (i1, i2) = match mode {
         Mode::Smart => {
@@ -323,17 +445,25 @@ fn cut(src: &Path, a: f64, b: f64, mode: Mode, st: &Stream, ext: &str, out: &Pat
             (i0, iend)
         }
     };
-    let frames = |from: f64, to: f64| ((to - from) * fps).round().max(1.0) as u64;
+    // the source frames shown in [from, to): counted from the packet list, as ffmpeg's
+    // seek keeps them. The rounded duration counted one frame too many when A fell
+    // between two frames (3.37 s at 30 fps), so the head also held the first copied
+    // keyframe and the clip showed it twice.
+    let frames = |from: f64, to: f64| pk.iter().filter(|p| p.pts >= from - 1e-4 && p.pts < to - 1e-4).count().max(1) as u64;
     // TS carries in-band parameter sets for the Annex B codecs; AV1 and VP9 go in MKV
     let fmt = if matches!(st.codec.as_str(), "h264" | "hevc" | "mpeg2video") { "mpegts" } else { "matroska" };
     let encode = |from: f64, to: f64, name: &str| -> Result<PathBuf, String> {
         let p = tmp.join(name);
-        let mut c = cmd("ffmpeg");
-        c.args(["-v", "error", "-y", "-ss", &secs(from), "-i"]).arg(src);
-        c.args(["-frames:v", &frames(from, to).to_string(), "-map", "0:v:0", "-an", "-sn"]);
-        c.args(enc.as_ref().unwrap());
-        c.args(["-f", fmt]).arg(&p);
-        run(c)?;
+        run_with(&mut encs.borrow_mut(), |e| {
+            let mut c = cmd("ffmpeg");
+            c.args(["-v", "error", "-y", "-ss", &secs(from), "-i"]).arg(src);
+            c.args(["-frames:v", &frames(from, to).to_string(), "-map", "0:v:0", "-an", "-sn"]);
+            // keep the source's frame timing: no frame added or dropped (variable-rate sources)
+            c.args(["-fps_mode", "passthrough"]);
+            c.args(e);
+            c.args(["-f", fmt]).arg(&p);
+            c
+        })?;
         Ok(p)
     };
     // Copy packets [from, to) in decode order. A seek may land on any earlier
