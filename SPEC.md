@@ -167,7 +167,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - OSD, upper left: a frosted pill after ArkImage's (32 px blur, #101010 at 150/255, round ends), 48 px tall, 20 px side padding, 16 px from the video's edges, Geist Medium 18 px (times in Geist Mono). It shows volume, mute, speed, pause, seeks, frame steps and messages for 1.5 s, fading over 250 ms. The OSD copies and blurs the screen under itself 30 times a second (2.6 ms a frame) and is excluded from screen capture, so it is not in screenshots or recordings.
 - With no file open, the bar stays up, the OSD says how to open files, and a click on the empty video opens the file dialog.
 - The Open button is the first button on the bar.
-- The window title always names the app and its version: "ArkVid 0.7.2", or "<video> - ArkVid 0.7.2".
+- The window title always names the app and its version: "ArkVid 0.7.3", or "<video> - ArkVid 0.7.3".
 - A gear button opens Settings: the bar style (Panel, Glass, Compact; Ctrl+B too), Check for updates with the version, and Install ArkVid while the running copy is not installed. A check the user asks for reports its result in the OSD.
 - A click on the video pauses or plays at once; a double click goes fullscreen and undoes the first click's pause, as MPC-HC.
 - Media keys and the system media controls work, also with ArkVid in the background: play/pause, play, pause, stop, next and previous (through ArkVid's playlist), forward and rewind (10 s). Volume keys change the system volume, as in every player.

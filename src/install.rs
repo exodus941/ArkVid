@@ -202,7 +202,10 @@ fn move_portable_ini() {
     if let Some(d) = exe_dir {
         let a = d.join(crate::config::INI);
         let b = to.join(crate::config::INI);
-        if a.exists() && d != to && d != install_dir() {
+        // an AppData ini that already exists wins (every copy reads it already): moving
+        // the portable one over it would drop settings kept there, such as the user's
+        // own subtitle key
+        if a.exists() && !b.exists() && d != to && d != install_dir() {
             if std::fs::rename(&a, &b).is_err() && std::fs::copy(&a, &b).is_ok() {
                 let _ = std::fs::remove_file(&a);
             }
