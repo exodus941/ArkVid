@@ -14,6 +14,8 @@ pub struct Config {
     pub bar_style: u8,
     pub volume: f64,
     pub opensubtitles_api_key: String,
+    /// a protected key this account cannot unlock (another PC or user): kept as it was
+    os_key_locked: String,
     pub sub_languages: String,
     pub export_mode: u8,  // 0 lossless, 1 smart cut
     pub export_scale: u8, // percent: 100, 66, 50, 33, 25
@@ -29,6 +31,7 @@ impl Default for Config {
             bar_style: 0,
             volume: 100.0,
             opensubtitles_api_key: String::new(),
+            os_key_locked: String::new(),
             sub_languages: "en".into(),
             export_mode: 1,
             export_scale: 100,
@@ -62,6 +65,55 @@ impl Config {
             self.opensubtitles_api_key.clone()
         }
     }
+}
+
+/// Encrypt `s` for this Windows account (DPAPI, CryptProtectData): only this user on
+/// this PC can unlock it. Stored as "dpapi:" and hex.
+#[cfg(windows)]
+pub fn protect(s: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
+    let mut input = CRYPT_INTEGER_BLOB { cbData: s.len() as u32, pbData: s.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    unsafe {
+        if CryptProtectData(&mut input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, &mut out) == 0 {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize);
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        LocalFree(out.pbData as _);
+        Some(format!("dpapi:{hex}"))
+    }
+}
+
+/// Unlock what `protect` stored; None when this account cannot (another PC or user).
+#[cfg(windows)]
+pub fn unprotect(v: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+    let hex = v.strip_prefix("dpapi:")?;
+    let bytes: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
+    let mut input = CRYPT_INTEGER_BLOB { cbData: bytes.len() as u32, pbData: bytes.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    unsafe {
+        if CryptUnprotectData(&mut input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, &mut out) == 0 {
+            return None;
+        }
+        let s = String::from_utf8(std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec()).ok();
+        LocalFree(out.pbData as _);
+        s
+    }
+}
+
+// macOS: the Keychain will hold it (mac-handoff.md); until then it stays in the ini.
+#[cfg(not(windows))]
+pub fn protect(s: &str) -> Option<String> {
+    Some(format!("plain:{s}"))
+}
+
+#[cfg(not(windows))]
+pub fn unprotect(v: &str) -> Option<String> {
+    v.strip_prefix("plain:").map(String::from)
 }
 
 /// Per-user settings folder: %APPDATA%\ArkVid, ~/Library/Application Support/ArkVid.
@@ -124,12 +176,25 @@ impl Config {
         c
     }
 
+    /// The user's key as stored: encrypted for this Windows account, or a locked one as it was.
+    fn protected_key(&self) -> String {
+        if self.opensubtitles_api_key.is_empty() {
+            return self.os_key_locked.clone();
+        }
+        protect(&self.opensubtitles_api_key).unwrap_or_default()
+    }
+
     fn set(&mut self, k: &str, v: &str) {
         let b = |v: &str| v == "1" || v == "true";
         match k {
             "bar_style" => self.bar_style = v.parse().unwrap_or(0).min(2),
             "volume" => self.volume = v.parse().unwrap_or(100.0f64).clamp(0.0, 200.0),
-            "opensubtitles_api_key" => self.opensubtitles_api_key = v.to_string(),
+            // a key pasted in plain text is taken, and saved protected from now on
+            "opensubtitles_api_key" if !v.is_empty() => self.opensubtitles_api_key = v.to_string(),
+            "opensubtitles_key_protected" if self.opensubtitles_api_key.is_empty() => match unprotect(v) {
+                Some(k) => self.opensubtitles_api_key = k,
+                None => self.os_key_locked = v.to_string(),
+            },
             "sub_languages" => self.sub_languages = v.to_string(),
             "export_mode" => self.export_mode = v.parse().unwrap_or(1).min(1),
             "export_scale" => {
@@ -149,8 +214,10 @@ impl Config {
              ; 0 panel, 1 glass, 2 compact (Ctrl+B)\n\
              bar_style = {}\n\
              volume = {}\n\
-             ; your own key from opensubtitles.com (Consumers); empty uses the built-in one\n\
-             opensubtitles_api_key = {}\n\
+             ; your own key from opensubtitles.com (Consumers): paste it here, and ArkVid\n\
+             ; stores it encrypted for your Windows account below. Empty uses the built-in one.\n\
+             opensubtitles_api_key =\n\
+             opensubtitles_key_protected = {}\n\
              ; preferred subtitle languages, comma separated ISO 639-1\n\
              sub_languages = {}\n\
              ; clip export: 0 lossless keyframe cut, 1 smart cut\n\
@@ -163,7 +230,7 @@ impl Config {
              install_offered = {}\n",
             self.bar_style,
             self.volume,
-            self.opensubtitles_api_key,
+            self.protected_key(),
             self.sub_languages,
             self.export_mode,
             self.export_scale,
@@ -228,6 +295,14 @@ mod tests {
         let e = d.join("exe").join("missing");
         assert_eq!(pick(a.clone(), Some(e)), a);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn key_round_trips_encrypted() {
+        let p = protect("Abc123SecretKey").unwrap();
+        assert!(!p.contains("Abc123SecretKey"));
+        assert_eq!(unprotect(&p).as_deref(), Some("Abc123SecretKey"));
+        assert_eq!(unprotect("dpapi:00ff"), None);
     }
 
     #[test]
