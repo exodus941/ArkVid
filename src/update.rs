@@ -187,34 +187,60 @@ fn run(on_found: &dyn Fn(&str)) -> Result<Outcome, String> {
 /// the whole exe downloads instead. Logged either way.
 #[allow(clippy::too_many_arguments)]
 fn try_patch(a: &ureq::Agent, rel: &serde_json::Value, current: &str, tagv: &str, len: usize, digest: Option<&str>, exe: &Path, on_found: &dyn Fn(&str)) -> Option<Vec<u8>> {
-    let assets = rel["assets"].as_array()?;
+    match patched(a, rel, current, tagv, len, digest, exe, on_found) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            crate::log(&format!("update: no patch ({e}): full download"));
+            None
+        }
+    }
+}
+
+/// The patch path; every way out names its reason (0.7.9 fell back to the full
+/// download with no word why).
+#[allow(clippy::too_many_arguments)]
+fn patched(a: &ureq::Agent, rel: &serde_json::Value, current: &str, tagv: &str, len: usize, digest: Option<&str>, exe: &Path, on_found: &dyn Fn(&str)) -> Result<Vec<u8>, String> {
+    let assets = rel["assets"].as_array().ok_or("no assets")?;
     let link = |name: &str| assets.iter().find(|x| x["name"].as_str() == Some(name)).and_then(|x| x["browser_download_url"].as_str()).map(String::from);
-    let want = digest?;
-    let manifest: serde_json::Value = a.get(&link("patches.json")?).call().ok()?.into_body().read_json().ok()?;
-    let entry = manifest.as_array()?.iter().find(|e| e["from"].as_str() == Some(current))?;
-    let (name, from_sha) = (entry["asset"].as_str()?, entry["from_sha256"].as_str()?);
-    let old = std::fs::read(exe).ok()?;
+    let want = digest.ok_or("the release lists no checksum")?;
+    let url = link("patches.json").ok_or("the release has no patches.json")?;
+    let text = a.get(&url).call().map_err(|e| format!("patches.json: {e}"))?.into_body().read_to_string().map_err(|e| format!("patches.json: {e}"))?;
+    let manifest: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("patches.json: {e}"))?;
+    let entry = manifest.as_array().ok_or("patches.json is not a list")?.iter().find(|e| e["from"].as_str() == Some(current)).ok_or_else(|| format!("no patch from {current}"))?;
+    let (name, from_sha) = (entry["asset"].as_str().ok_or("no asset name")?, entry["from_sha256"].as_str().ok_or("no from_sha256")?);
+    let old = std::fs::read(exe).map_err(|e| format!("read own exe: {e}"))?;
     if crate::delta::sha256(&old) != from_sha {
-        crate::log("update: this exe is not the released file the patch starts from: full download");
-        return None;
+        return Err("this exe is not the released file the patch starts from".into());
     }
     let psize = assets.iter().find(|x| x["name"].as_str() == Some(name)).and_then(|x| x["size"].as_u64()).unwrap_or(0);
     on_found(&format!("{tagv} ({:.1} MB)", psize as f64 / 1e6));
     let mut patch = Vec::new();
-    a.get(&link(name)?).call().ok()?.into_body().into_reader().take(256 << 20).read_to_end(&mut patch).ok()?;
-    match crate::delta::apply(&old, &patch, len) {
-        Ok(b) if crate::delta::sha256(&b) == want => {
-            crate::log(&format!("update: patched {current} to {tagv} with {} bytes", patch.len()));
-            Some(b)
-        }
-        Ok(_) => {
-            crate::log("update: the patched exe does not match the release: full download");
-            None
-        }
-        Err(e) => {
-            crate::log(&format!("update: patch failed ({e}): full download"));
-            None
-        }
+    let url = link(name).ok_or("the patch is not on the release")?;
+    a.get(&url).call().map_err(|e| format!("patch: {e}"))?.into_body().into_reader().take(256 << 20).read_to_end(&mut patch).map_err(|e| format!("patch: {e}"))?;
+    let b = crate::delta::apply(&old, &patch, len)?;
+    if crate::delta::sha256(&b) != want {
+        return Err("the patched exe does not match the release".into());
+    }
+    crate::log(&format!("update: patched {current} to {tagv} with {} bytes", patch.len()));
+    Ok(b)
+}
+
+#[cfg(test)]
+mod live {
+    /// The live release, patched from the archived published exe of the version before.
+    #[test]
+    #[ignore]
+    fn live_release_patches_from_the_archive() {
+        let from = std::env::var("ARKVID_PATCH_FROM").unwrap();
+        let exe = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("arkvid-releases").join(&from).join("arkvid.exe");
+        let a = super::agent();
+        let list: serde_json::Value = a.get(&super::api_url()).call().unwrap().into_body().read_json().unwrap();
+        let rel = &list[0];
+        let asset = rel["assets"].as_array().unwrap().iter().find(|x| x["name"] == "arkvid.exe").unwrap();
+        let digest = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase);
+        let r = super::patched(&a, rel, &from, "new", asset["size"].as_u64().unwrap() as usize, digest.as_deref(), &exe, &|v| eprintln!("found {v}"));
+        eprintln!("{:?}", r.as_ref().map(|b| b.len()));
+        assert!(r.is_ok());
     }
 }
 

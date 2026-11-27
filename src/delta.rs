@@ -1,7 +1,7 @@
 //! Delta updates: a patch turns one released exe into the next. It is zstd with the old
 //! exe as a prefix (as `zstd --patch-from`): the 110 MB of libmpv and FFmpeg inside are
-//! the same in both, so only the changes are stored. Measured 0.7.7 to 0.7.8: 383 KB for
-//! a 120 MB exe, applied in 0.03 s, byte for byte equal.
+//! the same in both, so only the changes are stored. Measured 0.7.9 to 0.8.0: 618 KB for
+//! a 122 MB exe, byte for byte equal.
 
 use zstd::zstd_safe::{CCtx, CParameter, DCtx, DParameter, InBuffer, OutBuffer};
 
@@ -19,9 +19,14 @@ pub fn make(old: &[u8], new: &[u8]) -> Result<Vec<u8>, String> {
     let w = window_log(old.len().max(new.len()));
     let mut c = CCtx::create();
     let set = |c: &mut CCtx, p| c.set_parameter(p).map(|_| ()).map_err(|e| format!("zstd: {e}"));
+    // Level 19 without long-distance matching, with 2^27 tables. Measured on the real
+    // 0.7.9 to 0.8.0 exes: this 618 KB in 16 s; with long-distance matching at level 16
+    // and up, 113 MB (it found nothing once the libraries moved 0.55 MB in the exe).
+    // The window stays window_log(max): 0.7.9 copies refuse a larger one.
     set(&mut c, CParameter::CompressionLevel(19))?;
     set(&mut c, CParameter::WindowLog(w))?;
-    set(&mut c, CParameter::EnableLongDistanceMatching(true))?;
+    set(&mut c, CParameter::HashLog(27))?;
+    set(&mut c, CParameter::ChainLog(27))?;
     c.ref_prefix(old).map_err(|e| format!("zstd: {e}"))?;
     let mut out = vec![0u8; zstd::zstd_safe::compress_bound(new.len())];
     let n = c.compress2(&mut out[..], new).map_err(|e| format!("zstd: {e}"))?;
@@ -75,5 +80,21 @@ mod tests {
         // a different old file does not give the new one
         old[5] ^= 0xFF;
         assert_ne!(apply(&old, &p, new.len()).ok(), Some(new));
+    }
+}
+
+#[cfg(test)]
+mod real {
+    /// The published 0.7.9 and 0.8.0 exes, when the release archive has them.
+    #[test]
+    #[ignore]
+    fn real_release_patch_is_small_and_exact() {
+        let a = std::env::var("LOCALAPPDATA").unwrap() + r"/arkvid-releases";
+        let old = std::fs::read(format!(r"{a}/0.7.9/arkvid.exe")).unwrap();
+        let new = std::fs::read(format!(r"{a}/0.8.0/arkvid.exe")).unwrap();
+        let p = super::make(&old, &new).unwrap();
+        eprintln!("patch {} bytes", p.len());
+        assert!(p.len() < 2_000_000);
+        assert_eq!(super::sha256(&super::apply(&old, &p, new.len()).unwrap()), super::sha256(&new));
     }
 }
