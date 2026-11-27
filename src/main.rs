@@ -8,6 +8,7 @@ mod config;
 mod export;
 mod filters;
 mod icon;
+mod delta;
 mod menu;
 #[cfg(windows)]
 mod osd;
@@ -2661,6 +2662,8 @@ impl ApplicationHandler<UserEv> for App {
             .with_active(std::env::var_os("ARKVID_TEST_NOACTIVATE").is_none())
             .with_window_icon(icon::window_icon(32))
             .with_inner_size(LogicalSize::new(1280.0, 720.0))
+            // always opens maximized; 1280x720 is the size it restores to
+            .with_maximized(true)
             .with_min_inner_size(LogicalSize::new(1120.0, 540.0)); // the Panel bar needs 1120 px (ui::fit_tests)
         #[cfg(windows)]
         {
@@ -3226,6 +3229,21 @@ fn main() {
             }
         }
     }
+    // --make-patch <old exe> <new exe> <patch>: the publish script's delta step
+    if args.first().map(String::as_str) == Some("--make-patch") && args.len() >= 4 {
+        let (old, new) = (std::fs::read(&args[1]), std::fs::read(&args[2]));
+        let r = match (old, new) {
+            (Ok(o), Ok(n)) => delta::make(&o, &n).and_then(|p| std::fs::write(&args[3], &p).map(|_| p.len()).map_err(|e| e.to_string())),
+            _ => Err("cannot read the exes".into()),
+        };
+        match r {
+            Ok(n) => {
+                println!("patch {n} bytes");
+                std::process::exit(0)
+            }
+            Err(e) => fatal(&e),
+        }
+    }
     // --backup <crashes>: wait as the crash backup; on a crash, become the window
     let mut takeover = None;
     if args.first().map(String::as_str) == Some("--backup") {
@@ -3259,7 +3277,8 @@ fn main() {
     stackdump::start();
     let cfg = Config::load();
     let resume_on = cfg.resume_playback;
-    let files: Vec<String> = if takeover.is_some() { Vec::new() } else { args.into_iter().filter(|a| !a.starts_with("--")).collect() };
+    // after an update with nothing open, the pid and state path are not files
+    let files: Vec<String> = if takeover.is_some() || updated { Vec::new() } else { args.into_iter().filter(|a| !a.starts_with("--")).collect() };
     // one ArkVid per user: a running one takes the files and this launch ends
     let listener = match ipc::listen() {
         Some(l) => Some(l),

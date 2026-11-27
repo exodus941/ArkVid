@@ -129,32 +129,38 @@ fn run(on_found: &dyn Fn(&str)) -> Result<Outcome, String> {
     if !is_newer(tag, current) {
         return Ok(Outcome::UpToDate);
     }
-    on_found(tag.trim_start_matches('v'));
+    let tagv = tag.trim_start_matches('v');
     let asset = rel["assets"].as_array().and_then(|v| v.iter().find(|a| a["name"].as_str() == Some(ASSET))).ok_or("The release has no arkvid.exe.")?;
     let url = asset["browser_download_url"].as_str().ok_or("No download link.")?;
     let size = asset["size"].as_u64().unwrap_or(0);
     let digest = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let new = new_path(&exe);
-    let mut bytes = Vec::with_capacity(size as usize);
-    a.get(url)
-        .call()
-        .map_err(|e| format!("Download failed: {e}"))?
-        .into_body()
-        .into_reader()
-        .take(512 << 20)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Download failed: {e}"))?;
-    if size != 0 && bytes.len() as u64 != size {
-        return Err(format!("Download incomplete: {} of {size} bytes.", bytes.len()));
-    }
-    if let Some(want) = digest {
-        use sha2::{Digest, Sha256};
-        let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-        if got != want {
-            return Err("Download corrupt: checksum mismatch.".into());
+    // a patch from exactly this exe when the release has one; else the whole exe
+    let bytes = match try_patch(&a, &rel, current, tagv, size as usize, digest.as_deref(), &exe, on_found) {
+        Some(b) => b,
+        None => {
+            on_found(&format!("{tagv} ({:.0} MB)", size as f64 / 1e6));
+            let mut bytes = Vec::with_capacity(size as usize);
+            a.get(url)
+                .call()
+                .map_err(|e| format!("Download failed: {e}"))?
+                .into_body()
+                .into_reader()
+                .take(512 << 20)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("Download failed: {e}"))?;
+            if size != 0 && bytes.len() as u64 != size {
+                return Err(format!("Download incomplete: {} of {size} bytes.", bytes.len()));
+            }
+            if let Some(want) = &digest {
+                if crate::delta::sha256(&bytes) != *want {
+                    return Err("Download corrupt: checksum mismatch.".into());
+                }
+            }
+            bytes
         }
-    }
+    };
     if bytes.len() < 2 || &bytes[..2] != b"MZ" {
         return Err("Download is not a Windows program.".into());
     }
@@ -173,6 +179,43 @@ fn run(on_found: &dyn Fn(&str)) -> Result<Outcome, String> {
         return Err(format!("Can't replace the app: {e}"));
     }
     Ok(Outcome::Ready(tag.trim_start_matches('v').to_string()))
+}
+
+/// The delta path: the release's `patches.json` lists, per old version, the patch asset
+/// and the SHA-256 of the exact exe it starts from. Used only when the running exe is
+/// that file and the result matches the full exe's SHA-256; any failure returns None and
+/// the whole exe downloads instead. Logged either way.
+#[allow(clippy::too_many_arguments)]
+fn try_patch(a: &ureq::Agent, rel: &serde_json::Value, current: &str, tagv: &str, len: usize, digest: Option<&str>, exe: &Path, on_found: &dyn Fn(&str)) -> Option<Vec<u8>> {
+    let assets = rel["assets"].as_array()?;
+    let link = |name: &str| assets.iter().find(|x| x["name"].as_str() == Some(name)).and_then(|x| x["browser_download_url"].as_str()).map(String::from);
+    let want = digest?;
+    let manifest: serde_json::Value = a.get(&link("patches.json")?).call().ok()?.into_body().read_json().ok()?;
+    let entry = manifest.as_array()?.iter().find(|e| e["from"].as_str() == Some(current))?;
+    let (name, from_sha) = (entry["asset"].as_str()?, entry["from_sha256"].as_str()?);
+    let old = std::fs::read(exe).ok()?;
+    if crate::delta::sha256(&old) != from_sha {
+        crate::log("update: this exe is not the released file the patch starts from: full download");
+        return None;
+    }
+    let psize = assets.iter().find(|x| x["name"].as_str() == Some(name)).and_then(|x| x["size"].as_u64()).unwrap_or(0);
+    on_found(&format!("{tagv} ({:.1} MB)", psize as f64 / 1e6));
+    let mut patch = Vec::new();
+    a.get(&link(name)?).call().ok()?.into_body().into_reader().take(256 << 20).read_to_end(&mut patch).ok()?;
+    match crate::delta::apply(&old, &patch, len) {
+        Ok(b) if crate::delta::sha256(&b) == want => {
+            crate::log(&format!("update: patched {current} to {tagv} with {} bytes", patch.len()));
+            Some(b)
+        }
+        Ok(_) => {
+            crate::log("update: the patched exe does not match the release: full download");
+            None
+        }
+        Err(e) => {
+            crate::log(&format!("update: patch failed ({e}): full download"));
+            None
+        }
+    }
 }
 
 /// The state file a restart hands to the new exe.
@@ -220,7 +263,7 @@ pub fn take_resume(pid: u32, file: &Path) -> Option<crate::backup::State> {
 pub fn spawn_check(proxy: winit::event_loop::EventLoopProxy<crate::UserEv>, manual: bool) {
     std::thread::spawn(move || {
         let p2 = proxy.clone();
-        let o = check_and_install(&|v| {
+        let o = check_and_install(&|v: &str| {
             let _ = p2.send_event(crate::UserEv::Update(Outcome::Found(v.to_string()), manual));
         });
         crate::log(&format!("update check: {o:?}"));

@@ -1,6 +1,6 @@
 [package]
 name = "arkvid"
-version = "0.7.8"
+version = "0.7.9"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -17,6 +17,7 @@ dirs = "6"
 ruzstd = "0.8"
 interprocess = "2.4"
 sha2 = "0.10"
+zstd = "0.13"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
