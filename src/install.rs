@@ -250,8 +250,10 @@ pub fn ask_install(owner: isize) -> bool {
     let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let text = w("Install ArkVid for your user?\n\nIt copies itself to your programs folder, adds Start menu and desktop shortcuts, and offers itself for video and audio files. No administrator rights needed.\n\nChoose No to keep using this copy as it is.");
     let title = w("ArkVid");
-    let _quiet = crate::stackdump::Quiet::new();
-    unsafe { MessageBoxW(owner as _, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
+    // its own thread asks: no owner, so it does not disable the window; in front, since
+    // nothing else brings it there
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_SETFOREGROUND, MB_TOPMOST};
+    unsafe { MessageBoxW(owner as _, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST) == IDYES }
 }
 
 #[cfg(test)]

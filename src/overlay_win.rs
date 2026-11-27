@@ -87,6 +87,9 @@ pub struct Overlay {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    /// the fade alpha last given to Windows: an unchanged one is not sent again (each
+    /// call makes Windows post messages that wake the event loop)
+    alpha: std::cell::Cell<u8>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -129,7 +132,7 @@ impl Overlay {
             );
             assert!(!hwnd.is_null(), "overlay window: error {}", GetLastError());
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, id as isize);
-            Overlay { hwnd, shown: false, x: 0, y: 0, w: 0, h: 0 }
+            Overlay { hwnd, shown: false, x: 0, y: 0, w: 0, h: 0, alpha: std::cell::Cell::new(0) }
         }
     }
 
@@ -160,6 +163,7 @@ impl Overlay {
         self.y = y;
         self.w = w;
         self.h = h;
+        self.alpha.set(alpha);
         unsafe {
             let screen = GetDC(std::ptr::null_mut());
             let mem = CreateCompatibleDC(screen);
@@ -200,6 +204,10 @@ impl Overlay {
 
     /// Change only the fade alpha; keeps the last picture.
     pub fn fade(&self, alpha: u8) {
+        if self.alpha.get() == alpha {
+            return;
+        }
+        self.alpha.set(alpha);
         unsafe {
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,

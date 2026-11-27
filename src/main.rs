@@ -105,6 +105,8 @@ pub enum UserEv {
     /// files from a second launch (ipc.rs): they replace what plays
     Open(Vec<String>),
     Update(update::Outcome),
+    /// the answer to the install question (asked on its own thread)
+    InstallAnswer(bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -181,6 +183,9 @@ struct App {
     #[cfg(windows)]
     osd: Option<osd::Osd>,
     osd_msg: Option<(String, bool, Instant)>,
+    /// what the OSD last drew and when: a redraw makes Windows send messages that wake the
+    /// loop again, so redraws are capped (90 wakes a second when they were not)
+    osd_last: Option<(String, i32, i32, u8, Instant)>,
     /// the position at the last poll, to tell a seek from playback
     last_pos: (f64, Instant),
     tip_shown: Option<String>,
@@ -326,11 +331,23 @@ impl App {
         }
         let Some((text, mono, fade)) = msg.filter(|_| !minimized) else {
             self.osd.as_mut().unwrap().hide();
+            self.osd_last = None;
             return;
         };
         let s = self.bar.scale;
         let mut p = windows_sys::Win32::Foundation::POINT { x: (osd::MARGIN * s).round() as i32, y: (osd::MARGIN * s).round() as i32 };
         unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(self.hwnd as _, &mut p) };
+        // a message over video redraws at most 30 times a second (the video under it
+        // moves); the idle hint sits over black and redraws only when it changes
+        let fa = (fade * 255.0).round() as u8;
+        if let Some((t, x, y, a, at)) = &self.osd_last {
+            let same = *t == text && *x == p.x && *y == p.y && *a == fa;
+            let live = self.osd_msg.is_some();
+            if same && (!live || at.elapsed() < Duration::from_millis(33)) {
+                return;
+            }
+        }
+        self.osd_last = Some((text.clone(), p.x, p.y, fa, Instant::now()));
         let face = if mono { gfx::Face::Mono } else { gfx::Face::Medium };
         let px = osd::TEXT_PX * s;
         let max = (self.size.0 as f32 - 2.0 * (osd::MARGIN + osd::PAD) * s).max(40.0 * s);
@@ -370,7 +387,7 @@ impl App {
             let _ = pm.save_png(f);
         }
         let osd = self.osd.as_mut().unwrap();
-        osd.present(pm.data(), w as i32, h as i32, p.x, p.y, (fade * 255.0).round() as u8);
+        osd.present(pm.data(), w as i32, h as i32, p.x, p.y, fa);
     }
 
     // ---------------------------------------------------------------- state
@@ -2011,6 +2028,9 @@ impl ApplicationHandler<UserEv> for App {
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, e: UserEv) {
+        if std::env::var_os("ARKVID_LOG_EVENTS").is_some() {
+            log(&format!("user event {:?}", std::mem::discriminant(&e)));
+        }
         if let UserEv::Update(o) = &e {
             log(&format!("update event: {o:?}"));
         }
@@ -2024,6 +2044,7 @@ impl ApplicationHandler<UserEv> for App {
                 return;
             }
             UserEv::Update(_) => {}
+            UserEv::InstallAnswer(yes) => self.on_install_answer(yes),
             UserEv::FileLoaded => self.on_file_loaded(),
             UserEv::EndFile => self.save_side(),
             UserEv::Message(a) => self.test_message(&a),
@@ -2042,6 +2063,9 @@ impl ApplicationHandler<UserEv> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
+        if std::env::var_os("ARKVID_LOG_EVENTS").is_some() {
+            log(&format!("window event {:?}", std::mem::discriminant(&ev)));
+        }
         match ev {
             WindowEvent::CloseRequested => self.quit(el),
             // Windows runs its own loop while the window is dragged: no tick comes until
@@ -2129,6 +2153,18 @@ impl ApplicationHandler<UserEv> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // ARKVID_LOG: loop wakes and the slowest one per 5 s, to keep idle cost visible
+        let tick = Instant::now();
+        {
+            static STAT: std::sync::Mutex<(u32, Option<Instant>, Duration)> = std::sync::Mutex::new((0, None, Duration::ZERO));
+            let mut st = STAT.lock().unwrap();
+            st.0 += 1;
+            let t0 = *st.1.get_or_insert(tick);
+            if t0.elapsed() >= Duration::from_secs(5) {
+                log(&format!("{} loop wakes in 5 s", st.0));
+                *st = (0, Some(tick), Duration::ZERO);
+            }
+        }
         #[cfg(windows)]
         stackdump::beat();
         if self.guard.is_some() && self.restore.is_none() && self.mpv.is_some() {
@@ -2200,7 +2236,11 @@ impl ApplicationHandler<UserEv> for App {
         } else if fading || self.drag.is_some() || self.pdrag.is_some() || self.hold.is_some() {
             now + Duration::from_millis(16)
         } else if self.show || self.toast.is_some() || self.osd_msg.is_some() || self.tip_act.is_some() {
-            (now + Duration::from_millis(100)).min(self.last_move + IDLE_HIDE + Duration::from_millis(1))
+            // wake at the bar's hide time, unless that is past: the bar is kept up (no file,
+            // a panel, the cursor on it), and a past time woke the loop every 4 ms
+            let hide_at = self.last_move + IDLE_HIDE + Duration::from_millis(1);
+            let soon = now + Duration::from_millis(100);
+            if hide_at > now { soon.min(hide_at) } else { soon }
         } else {
             // while a video plays, the backup gets the position 4 times a second
             let playing = self.guard.is_some() && self.video.is_some() && !self.view.paused;
@@ -2261,17 +2301,33 @@ impl App {
             }
             self.cfg.install_offered = true;
             self.cfg.save();
-            if install::ask_install(self.hwnd) {
-                match install::install() {
-                    Ok(_) => {
-                        install::open_default_apps();
-                        self.cfg = Config::load();
-                        self.toast("ArkVid is installed");
-                    }
-                    Err(e) => self.toast(e),
+            // The question runs on its own thread, apart from the window. Asked inside
+            // the window's event loop, it never appeared: a message box shows only once
+            // its thread's queue is idle, and the loading window kept it busy (0.6.6
+            // copy: the box stayed hidden on another monitor, the window disabled, 87% of
+            // a core). The answer comes back as an event; the window stays usable.
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let yes = install::ask_install(0);
+                let _ = proxy.send_event(UserEv::InstallAnswer(yes));
+            });
+        }
+    }
+
+    fn on_install_answer(&mut self, yes: bool) {
+        #[cfg(windows)]
+        if yes {
+            match install::install() {
+                Ok(_) => {
+                    install::open_default_apps();
+                    self.cfg = Config::load();
+                    self.toast("ArkVid is installed");
                 }
+                Err(e) => self.toast(e),
             }
         }
+        #[cfg(not(windows))]
+        let _ = yes;
     }
 }
 
@@ -2464,6 +2520,7 @@ fn main() {
         #[cfg(windows)]
         osd: None,
         osd_msg: None,
+        osd_last: None,
         last_pos: (0.0, Instant::now()),
         tip_shown: None,
         video: None,
