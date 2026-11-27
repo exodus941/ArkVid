@@ -38,12 +38,38 @@ pub struct Found {
     pub hash_match: bool,
 }
 
+/// Errors that the user's own key would fix start with these: the key was refused, or
+/// its daily download limit is used up. The window then asks for the user's own key.
+pub const KEY_REFUSED: &str = "[key] ";
+pub const LIMIT_REACHED: &str = "[limit] ";
+
+/// An HTTP error in words, marked when the user's own key would fix it.
+fn api_error(what: &str, e: ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(401 | 403) => format!("{KEY_REFUSED}OpenSubtitles refused the subtitle key"),
+        ureq::Error::StatusCode(406 | 429) => format!("{LIMIT_REACHED}The subtitle key reached its daily download limit"),
+        e => format!("{what} failed: {e}"),
+    }
+}
+
+/// Test hook: ARKVID_TEST_SUBERR=key|limit makes every request fail that way.
+fn test_error() -> Option<String> {
+    match std::env::var("ARKVID_TEST_SUBERR").ok()?.as_str() {
+        "key" => Some(format!("{KEY_REFUSED}OpenSubtitles refused the subtitle key")),
+        "limit" => Some(format!("{LIMIT_REACHED}The subtitle key reached its daily download limit")),
+        _ => None,
+    }
+}
+
 fn get(url: &str, key: &str) -> Result<serde_json::Value, String> {
+    if let Some(e) = test_error() {
+        return Err(e);
+    }
     let r = ureq::get(url)
         .header("Api-Key", key)
         .header("User-Agent", UA)
         .call()
-        .map_err(|e| format!("search failed: {e}"))?;
+        .map_err(|e| api_error("search", e))?;
     r.into_body().read_json::<serde_json::Value>().map_err(|e| e.to_string())
 }
 
@@ -122,13 +148,20 @@ pub fn search(path: &Path, key: &str, langs: &str) -> Result<Vec<Found>, String>
 
 /// Download one result next to the video (or the app folder) and return its path.
 pub fn download(video: &Path, f: &Found, key: &str) -> Result<PathBuf, String> {
+    if let Some(e) = test_error() {
+        return Err(e);
+    }
     let r = ureq::post(&format!("{API}/download"))
         .header("Api-Key", key)
         .header("User-Agent", UA)
         .header("Content-Type", "application/json")
         .send(format!("{{\"file_id\":{}}}", f.file_id))
-        .map_err(|e| format!("download failed: {e}"))?;
+        .map_err(|e| api_error("download", e))?;
     let v: serde_json::Value = r.into_body().read_json().map_err(|e| e.to_string())?;
+    // a used-up quota can also come back as a 200 with no link and remaining below 0
+    if v["link"].is_null() && v["remaining"].as_i64().is_some_and(|n| n < 0) {
+        return Err(format!("{LIMIT_REACHED}The subtitle key reached its daily download limit"));
+    }
     let link = v["link"].as_str().ok_or_else(|| v["message"].as_str().unwrap_or("no link").to_string())?;
     let body = ureq::get(link)
         .header("User-Agent", UA)

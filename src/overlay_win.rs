@@ -264,3 +264,37 @@ pub fn open_files(owner: isize, title: &str, filter: &[(&str, &str)], multi: boo
 pub fn reveal(path: &str) {
     let _ = std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn();
 }
+
+/// The clipboard's text (CF_UNICODETEXT), if any.
+pub fn clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        let mut out = None;
+        if !h.is_null() {
+            let p = GlobalLock(h as _) as *const u16;
+            if !p.is_null() {
+                let mut n = 0;
+                while *p.add(n) != 0 {
+                    n += 1;
+                }
+                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
+                GlobalUnlock(h as _);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+/// Open `url` in the default browser.
+pub fn open_url(url: &str) {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW: no console flashes up
+    let _ = std::process::Command::new("cmd").raw_arg(format!("/C start \"\" \"{url}\"")).creation_flags(0x0800_0000).spawn();
+}

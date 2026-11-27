@@ -121,6 +121,8 @@ pub enum UserEv {
 enum Open {
     Act(Act),
     Marker(usize),
+    /// asks for the user's own OpenSubtitles key; the reason the built-in one failed
+    SubKey,
 }
 
 struct Hold {
@@ -199,6 +201,9 @@ struct App {
     tip_shown: Option<String>,
     // per-video
     video: Option<PathBuf>,
+    /// why the subtitle key prompt is open
+    subkey_reason: String,
+    subkey_asked: bool,
     /// crash recovery: the backup process and the state it last got (backup.rs)
     guard: Option<backup::Guard>,
     /// after a takeover: the state to reopen, until its file has loaded
@@ -979,6 +984,8 @@ impl App {
         let subs_status = self.subs.status.clone();
         let edit = self.edit.clone();
         let style = self.bar.style.to_u8();
+        let subkey_reason = self.subkey_reason.clone();
+        let own_key = !self.cfg.opensubtitles_api_key.is_empty();
         // a portable copy can still be installed later, from Settings
         #[cfg(windows)]
         let can_install = !install::is_installed() && !install::running_installed();
@@ -995,6 +1002,22 @@ impl App {
                     ui.chips(&ids, &ls, sel);
                 }
                 ui.note("Hold Ctrl 2\u{00D7} \u{00B7} +Shift 4\u{00D7} \u{00B7} +Alt 8\u{00D7}", gfx::S500);
+            })),
+            Open::SubKey => (360.0, Box::new(move |ui: &mut Ui| {
+                ui.header("Subtitle key", None);
+                ui.note(&subkey_reason, gfx::ROSE);
+                let limit = subkey_reason.contains("limit");
+                match (own_key, limit) {
+                    (true, false) => ui.note("Check your key in ArkVid.ini, or paste a new one.", gfx::S300),
+                    (true, true) => ui.note("Your key's limit resets in 24 hours, or paste another.", gfx::S300),
+                    (false, _) => {
+                        ui.note("ArkVid's shared key serves everyone. A free key", gfx::S300);
+                        ui.note("of your own has its own daily limit.", gfx::S300);
+                    }
+                }
+                ui.button(Pw::SubKeyGet, "Get a free key at opensubtitles.com", false);
+                ui.field(Pw::SubKeyField, edit.as_deref().unwrap_or(""), "Paste your API key (Ctrl+V)", true);
+                ui.buttons2((Pw::SubKeySave, "Save", true), (Pw::SubKeyLater, "Not now", false));
             })),
             Open::Act(Act::Style) => (264.0, Box::new(move |ui: &mut Ui| {
                 ui.header("Bar style", None);
@@ -1096,10 +1119,15 @@ impl App {
             Open::Act(_) => return,
         };
         let (pm, hits) = panel::render(width, s, self.phover, &mut self.bar.fonts, &mut self.bar.icons, |ui| build(ui));
+        // test hook: the panel's own picture (screen captures can be covered by other windows)
+        if let Some(f) = std::env::var_os("ARKVID_DUMP_PANEL") {
+            let _ = pm.save_png(f);
+        }
         // anchor above the button (or marker), inside the window
         let anchor = match open {
             Open::Act(a) => self.bar.rect_of(a),
             Open::Marker(i) => self.bar.rect_of(Act::Marker(i)),
+            Open::SubKey => self.bar.rect_of(Act::Sub),
         };
         let bar_top = self.size.1 as f32 - self.bar.height_px() as f32;
         let cx = anchor.map(|r| r.left() + r.width() / 2.0).unwrap_or(self.size.0 as f32 / 2.0);
@@ -1149,6 +1177,16 @@ impl App {
                 self.set("speed", &format!("{sp:.2}"));
             }
             Pw::BarStyle(i) => self.set_bar_style(i),
+            Pw::SubKeyGet => {
+                #[cfg(windows)]
+                overlay_win::open_url("https://www.opensubtitles.com/consumers");
+            }
+            Pw::SubKeyField => {}
+            Pw::SubKeySave => self.subkey_save(),
+            Pw::SubKeyLater => {
+                self.edit = None;
+                self.open_panel(None);
+            }
             Pw::Install => {
                 self.open_panel(None);
                 self.on_install_answer(true);
@@ -1272,6 +1310,30 @@ impl App {
         }
         self.pdirty = true;
         self.save_side();
+    }
+
+    /// Ask for the user's own OpenSubtitles key: the built-in one was refused or used up.
+    fn subkey_prompt(&mut self, reason: String) {
+        self.subkey_reason = reason;
+        self.edit = Some(String::new());
+        self.open_panel(Some(Open::SubKey));
+        // the panel sits above the bar: bring the bar up with it
+        self.poke();
+        log(&format!("subtitle key prompt: {}", self.subkey_reason));
+    }
+
+    fn subkey_save(&mut self) {
+        let key = self.edit.clone().unwrap_or_default().trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        self.cfg.opensubtitles_api_key = key;
+        self.cfg.save();
+        self.edit = None;
+        self.open_panel(None);
+        self.osd("Subtitle key saved", false);
+        // the search that failed runs again with the new key
+        self.search_subs(false);
     }
 
     fn marker_save(&mut self) {
@@ -1456,7 +1518,14 @@ impl App {
                     }
                     Err(e) => {
                         log(&format!("subtitle search: {e}"));
-                        self.subs.status = e;
+                        self.subs.status = e.trim_start_matches(subs::KEY_REFUSED).trim_start_matches(subs::LIMIT_REACHED).to_string();
+                        // the automatic search on each video load asks once a session;
+                        // a search the user starts always asks
+                        let key_fix = e.starts_with(subs::KEY_REFUSED) || e.starts_with(subs::LIMIT_REACHED);
+                        if key_fix && (!self.subs.auto || !self.subkey_asked) {
+                            self.subkey_asked = true;
+                            self.subkey_prompt(self.subs.status.clone());
+                        }
                     }
                 }
                 self.pdirty = true;
@@ -1917,7 +1986,13 @@ impl App {
         // text field first
         if self.edit.is_some() {
             match key {
-                Key::Named(NamedKey::Enter) => self.marker_save(),
+                Key::Named(NamedKey::Enter) => {
+                    if self.open == Some(Open::SubKey) {
+                        self.subkey_save();
+                    } else {
+                        self.marker_save();
+                    }
+                }
                 Key::Named(NamedKey::Escape) => {
                     self.edit = None;
                     self.open_panel(None);
@@ -1932,9 +2007,17 @@ impl App {
                         e.push(' ');
                     }
                 }
+                // Ctrl+V pastes (an API key is pasted, not typed)
+                Key::Character(c) if ctrl && c.to_lowercase() == "v" => {
+                    #[cfg(windows)]
+                    if let (Some(e), Some(t)) = (&mut self.edit, overlay_win::clipboard_text()) {
+                        e.push_str(t.trim());
+                    }
+                }
                 Key::Character(c) if !ctrl => {
+                    let max = if self.open == Some(Open::SubKey) { 128 } else { 48 };
                     if let Some(e) = &mut self.edit {
-                        if e.chars().count() < 48 {
+                        if e.chars().count() < max {
                             e.push_str(c.as_str());
                         }
                     }
@@ -2356,6 +2439,13 @@ impl App {
             }
             // arkvid-crash: end the process as a crash would, to test the backup
             Some("arkvid-crash") => std::process::abort(),
+            // arkvid-edit <text>: set the open text field; arkvid-enter: press Enter in it
+            Some("arkvid-edit") => {
+                self.edit = Some(a.get(1).cloned().unwrap_or_default());
+                self.pdirty = true;
+            }
+            Some("arkvid-enter") => self.key(&Key::Named(NamedKey::Enter)),
+            Some("arkvid-subsearch") => self.search_subs(false),
             // arkvid-restart: act as if an update was swapped in
             Some("arkvid-restart") => {
                 let _ = self.proxy.send_event(UserEv::Update(update::Outcome::Ready("test".into()), false));
@@ -2628,6 +2718,8 @@ fn main() {
         last_pos: (0.0, Instant::now()),
         tip_shown: None,
         video: None,
+        subkey_reason: String::new(),
+        subkey_asked: false,
         guard: None,
         restore: takeover.as_ref().map(|t| t.state.clone()),
         side_path: PathBuf::new(),

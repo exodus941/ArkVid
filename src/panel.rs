@@ -11,6 +11,10 @@ pub enum Pw {
     BarStyle(u8),
     CheckUpdates,
     Install,
+    SubKeyGet,
+    SubKeyField,
+    SubKeySave,
+    SubKeyLater,
     Zoom(u8),
     SubOff,
     SubTrack(i64),
@@ -50,13 +54,17 @@ pub struct Ui<'a> {
     pub s: f32,
     pub w: f32,
     pub y: f32,
+    /// the gap the last control left under itself
+    pub tail: f32,
     pub hits: Vec<PHit>,
     pub hover: Option<Pw>,
     pub fonts: &'a mut Fonts,
     pub icons: &'a mut Icons,
 }
 
-const PAD: f32 = 12.0;
+/// Side padding, and the gap between stacked controls (4 px read as crammed).
+const PAD: f32 = 16.0;
+const GAP: f32 = 8.0;
 const ROW: f32 = 32.0;
 
 impl<'a> Ui<'a> {
@@ -100,6 +108,7 @@ impl<'a> Ui<'a> {
             }
         }
         self.y += h;
+        self.tail = 0.0;
     }
 
     pub fn sep(&mut self) {
@@ -109,6 +118,7 @@ impl<'a> Ui<'a> {
             fill(pm, rect(x0, y, x1 - x0, self.s.max(1.0)), &paint(LINE, 1.0));
         }
         self.y += self.d(8.0);
+        self.tail = 0.0;
     }
 
     /// A muted line of text (status, hints).
@@ -117,6 +127,7 @@ impl<'a> Ui<'a> {
         let t = self.fonts.fit(t, self.d(12.0), Face::Ui, x1 - x0);
         self.text(&t, 12.0, Face::Ui, x0, y + self.d(16.0), c);
         self.y += self.d(24.0);
+        self.tail = 0.0;
     }
 
     /// A menu row: label, optional right text, check when selected.
@@ -148,6 +159,7 @@ impl<'a> Ui<'a> {
             self.text(right, 12.0, Face::Mono, x, base, S400);
         }
         self.y += h;
+        self.tail = 0.0;
     }
 
     /// Equal chips in one row; `sel` is the chosen index.
@@ -170,7 +182,8 @@ impl<'a> Ui<'a> {
             let tw = self.tw(l, 12.0, Face::Ui);
             self.text(l, 12.0, Face::Ui, x + (cw - tw) / 2.0, y + self.d(18.0), if on { S100 } else { S300 });
         }
-        self.y += h + self.d(4.0);
+        self.y += h + self.d(GAP);
+        self.tail = self.d(GAP);
     }
 
     /// Label and value on one line, the track under them. `bipolar` fills from the middle.
@@ -199,6 +212,7 @@ impl<'a> Ui<'a> {
             rrect(pm, rect(vx - kr, cy - kr, kr * 2.0, kr * 2.0), kr, &paint(S100, 1.0));
         }
         self.y += self.d(44.0);
+        self.tail = 0.0;
     }
 
     pub fn button(&mut self, id: Pw, label: &str, primary: bool) {
@@ -206,7 +220,8 @@ impl<'a> Ui<'a> {
         let (x0, x1, y) = (self.x0(), self.x1(), self.y);
         let r = rect(x0, y, x1 - x0, h);
         self.button_at(id, label, primary, r);
-        self.y += h + self.d(4.0);
+        self.y += h + self.d(GAP);
+        self.tail = self.d(GAP);
     }
 
     /// Two buttons side by side.
@@ -217,7 +232,8 @@ impl<'a> Ui<'a> {
         let cw = (x1 - x0 - gap) / 2.0;
         self.button_at(a.0, a.1, a.2, rect(x0, y, cw, h));
         self.button_at(b.0, b.1, b.2, rect(x0 + cw + gap, y, cw, h));
-        self.y += h + self.d(4.0);
+        self.y += h + self.d(GAP);
+        self.tail = self.d(GAP);
     }
 
     fn button_at(&mut self, id: Pw, label: &str, primary: bool, r: Rect) {
@@ -256,7 +272,8 @@ impl<'a> Ui<'a> {
                 fill(pm, r, &paint(ACCENT, 1.0));
             }
         }
-        self.y += h + self.d(4.0);
+        self.y += h + self.d(GAP);
+        self.tail = self.d(GAP);
     }
 }
 
@@ -272,15 +289,16 @@ pub fn render(
     mut build: impl FnMut(&mut Ui),
 ) -> (Pixmap, Vec<PHit>) {
     let w = (width_dp * s).round();
-    let mut ui = Ui { pm: None, s, w, y: 0.0, hits: Vec::new(), hover, fonts, icons };
+    let mut ui = Ui { pm: None, s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons };
     ui.y = ui.d(8.0);
     build(&mut ui);
-    let h = (ui.y + ui.d(8.0)).round().max(1.0);
+    // 16 px under the last control, as at the sides, whatever gap it left
+    let h = (ui.y - ui.tail + ui.d(PAD)).round().max(1.0);
     let mut pm = Pixmap::new(w as u32, h as u32).unwrap();
     rrect(&mut pm, rect(0.0, 0.0, w, h), s * 12.0, &paint(LINE, 1.0));
     rrect(&mut pm, rect(s, s, w - 2.0 * s, h - 2.0 * s), s * 11.0, &paint(PANEL, 0.97));
     let Ui { fonts, icons, .. } = ui;
-    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, hits: Vec::new(), hover, fonts, icons };
+    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons };
     ui.y = ui.d(8.0);
     build(&mut ui);
     (ui.pm.take().unwrap(), ui.hits)
