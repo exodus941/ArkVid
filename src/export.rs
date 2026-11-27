@@ -383,14 +383,14 @@ fn export_inner(src: &Path, a: f64, b: f64, mode: Mode, scale: u8, tx: &Sender<P
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Pkt {
-    pts: f64,
-    dts: f64,
-    key: bool,
+pub struct Pkt {
+    pub pts: f64,
+    pub dts: f64,
+    pub key: bool,
 }
 
 /// Video packets in decode order around [from, to].
-fn packets(src: &Path, from: f64, to: f64) -> Result<Vec<Pkt>, String> {
+pub fn packets(src: &Path, from: f64, to: f64) -> Result<Vec<Pkt>, String> {
     let mut c = cmd("ffprobe");
     c.args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,dts_time,flags", "-of", "csv=p=0"]);
     c.args(["-read_intervals", &format!("{:.3}%{:.3}", from.max(0.0), to)]);

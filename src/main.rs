@@ -101,6 +101,8 @@ const MPV_OPTS: &[(&str, &str)] = &[
     ("gapless-audio", "yes"),
     ("prefetch-playlist", "yes"),
     ("cache", "yes"),
+    // back steps keep a stretch of decoded frames here (see App::step_back)
+    ("video-reversal-buffer", "1GiB"),
     ("demuxer-max-bytes", "64MiB"),
     ("audio-pitch-correction", "yes"),
     ("screenshot-format", "png"),
@@ -190,6 +192,18 @@ struct App {
     was_fading: bool,
     last_move: Instant,
     cursor_hidden: bool,
+    /// back steps run in mpv's reverse mode (play-dir backward), which decodes a stretch
+    /// once and keeps the frames: 267 ms a step from the keyframe before, about 31 ms here
+    reverse: bool,
+    /// reverse mode was just entered: the next frame-step is swallowed
+    reverse_fresh: bool,
+    /// keep asking mpv to play until then (after leaving reverse mode)
+    play_until: Option<Instant>,
+    /// this file's stretches do not fit mpv's reverse buffer: back steps decode from the
+    /// keyframe as before. None until the first back step checks it.
+    no_reverse: Option<bool>,
+    /// a reverse step in flight: where it started, where it should land, when it began
+    back_expect: Option<(f64, f64, Instant)>,
     /// the cursor in the video window, client pixels (where a right-click opens the menu)
     cursor_at: (f64, f64),
     /// the open right-click menus, outermost first: which menu, its screen area, its rows' hits
@@ -621,6 +635,8 @@ impl App {
     }
 
     fn on_file_loaded(&mut self) {
+        self.forward();
+        self.no_reverse = None;
         let path = self.mpv().get("path").unwrap_or_default();
         // mpv went on to the file we queued as next (entry 1 of its two-entry
         // list): move the model with it. Paths are not compared: mpv may
@@ -706,6 +722,8 @@ impl App {
         if let Some(e) = e {
             self.save_side();
             self.expected_next = None;
+            // a new file plays forward, whatever the last one was stepping
+            self.forward();
             self.cmd(&["loadfile", &e.path, "replace", "-1", &read_ahead(&e.path)]);
             self.set("pause", "no");
             self.ddirty = true;
@@ -853,14 +871,26 @@ impl App {
                         self.open_files_dialog(true);
                     }
                 } else if self.mpv().get("eof-reached").as_deref() == Some("yes") {
+                    self.forward();
                     self.cmd(&["seek", "0", "absolute"]);
                     self.set("pause", "no");
+                } else if self.reverse {
+                    // reverse mode is always paused: leave it and play. A toggle here ran
+                    // while the decoder switched and paused again (3 of 5 tries)
+                    self.forward();
+                    self.set("pause", "no");
+                    // a step still in flight pauses again when it lands: play is asked
+                    // again on the next ticks until it holds (it held 2 times of 5 without)
+                    self.play_until = Some(Instant::now() + Duration::from_secs(1));
                 } else {
                     self.cmd(&["cycle", "pause"]);
                 }
             }
-            Act::FPrev => self.cmd(&["frame-back-step"]),
-            Act::FNext => self.cmd(&["frame-step"]),
+            Act::FPrev => self.step_back(),
+            Act::FNext => {
+                self.forward();
+                self.cmd(&["frame-step"]);
+            }
             Act::Loop => {
                 self.cmd(&["cycle-values", "loop-file", "inf", "no"]);
                 // turned on while stopped on the last frame: start the loop
@@ -881,6 +911,13 @@ impl App {
             Act::Mute => self.cmd(&["cycle", "mute"]),
             Act::Full => self.toggle_fullscreen(),
             Act::Open => self.open_files_dialog(true),
+            // a marker at the current time, with the name panel open
+            Act::MarkAdd => {
+                if self.video.is_some() {
+                    let t = self.view.pos;
+                    self.add_marker(t, true);
+                }
+            }
             Act::Time => {
                 self.cfg.show_remaining = !self.cfg.show_remaining;
                 self.cfg.save();
@@ -891,7 +928,6 @@ impl App {
             Act::Seek => {
                 let t = self.bar.track_frac(Act::Seek, x) * self.view.dur;
                 if right {
-                    self.add_marker(t, true);
                     return;
                 }
                 self.view.drag_seek = Some(t);
@@ -911,7 +947,7 @@ impl App {
                 self.set("volume", &format!("{v}"));
                 self.set("mute", "no");
             }
-            Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter | Act::Style => {
+            Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter | Act::Style | Act::Markers => {
                 let o = Some(Open::Act(a));
                 self.open_panel(if self.open == o { None } else { o });
             }
@@ -995,6 +1031,109 @@ impl App {
 
     // --------------------------------------------------------------- panels
 
+    /// One frame back. In reverse mode a step shows a kept frame; the first step after
+    /// entering it re-anchors on the exact frame (mpv else jumped 3 s on the first step).
+    fn step_back(&mut self) {
+        let Some(here) = self.getf("time-pos") else { return };
+        let fps = self.getf("container-fps").filter(|f| *f > 0.0).unwrap_or(30.0);
+        if self.no_reverse.is_none() {
+            let fits = self.reverse_fits(here, fps);
+            self.no_reverse = Some(!fits);
+        }
+        if self.no_reverse == Some(true) {
+            self.cmd(&["frame-back-step"]);
+            return;
+        }
+        let want = (here - 1.0 / fps).max(0.0);
+        if !self.reverse {
+            // into reverse mode by a seek to the previous frame itself: a frame-step right
+            // after the switch showed the same frame again (the first press did nothing)
+            self.set("pause", "yes");
+            // copy-back decoding: the card's fixed pool of 30 frames cannot hold a
+            // stretch (decoding failed and fell to the CPU); copies go to the 1 GiB buffer
+            self.set("hwdec", "auto-copy-safe");
+            self.set("play-direction", "backward");
+            self.cmd(&["seek", &format!("{want:.6}"), "absolute+exact"]);
+            self.reverse = true;
+            self.reverse_fresh = true;
+        } else {
+            // mpv swallows the first frame-step after the seek into reverse mode
+            if std::mem::take(&mut self.reverse_fresh) {
+                self.cmd(&["frame-step"]);
+            }
+            self.cmd(&["frame-step"]);
+        }
+        self.back_expect = Some((here, want, Instant::now()));
+    }
+
+    /// Whether the stretch from the keyframe before `here` to the next one fits mpv's
+    /// 1 GiB reverse buffer as decoded frames. It did not on a 4K 10-bit file with a
+    /// keyframe every 250 frames (about 6 GB): mpv skipped 3 s, and switching back
+    /// flushed its cache, so steps then took 900 ms instead of 405.
+    fn reverse_fits(&self, here: f64, fps: f64) -> bool {
+        let Some(src) = self.video.clone() else { return false };
+        let (w, h) = (self.getf("width").unwrap_or(1920.0), self.getf("height").unwrap_or(1080.0));
+        // with hardware decoding the format reads "d3d11"; the frames' own one is hw-pixelformat
+        let pf = self.mpv().get("video-params/hw-pixelformat").filter(|v| !v.is_empty()).or_else(|| self.mpv().get("video-params/pixelformat")).unwrap_or_default();
+        // more than 8 bits a sample: p010/p016 and the yuv...p10le style names ("nv12"
+        // is 8-bit; matching "12" in it once doubled the estimate)
+        let deep = pf.starts_with("p01") || pf.starts_with("p21") || pf.starts_with("p41") || ["10le", "10be", "12le", "12be", "16le", "16be"].iter().any(|e| pf.ends_with(e));
+        let frame_bytes = w * h * if deep { 3.0 } else { 1.5 };
+        let Ok(pk) = export::packets(&src, (here - 20.0).max(0.0), here + 20.0) else { return false };
+        let keys: Vec<f64> = pk.iter().filter(|p| p.key).map(|p| p.pts).collect();
+        let before = keys.iter().copied().filter(|k| *k <= here + 1e-3).fold(f64::NAN, f64::max);
+        let after = keys.iter().copied().filter(|k| *k > here + 1e-3).fold(f64::NAN, f64::min);
+        let gop = if before.is_nan() { 20.0 * fps } else if after.is_nan() { (here - before + 1.0) * fps } else { (after - before) * fps };
+        let need = gop * frame_bytes;
+        let fits = need < 0.8 * 1024.0 * 1024.0 * 1024.0;
+        log(&format!("back steps: {gop:.0} frames a stretch, {:.0} MB decoded: {}", need / 1e6, if fits { "reverse mode" } else { "decode from keyframes" }));
+        fits
+    }
+
+    /// Leave reverse mode (before playing or stepping forward).
+    fn forward(&mut self) {
+        if self.reverse {
+            // the decoder switch lost the place: playing after steps began at 0:00
+            let here = self.getf("time-pos");
+            self.set("play-direction", "forward");
+            self.set("hwdec", "auto-safe");
+            if let Some(t) = here {
+                self.cmd(&["seek", &format!("{t:.6}"), "absolute+exact"]);
+            }
+            self.reverse = false;
+            self.reverse_fresh = false;
+            self.back_expect = None;
+        }
+    }
+
+    /// A reverse step that landed more than a frame early skipped frames: the file's
+    /// stretches overflow mpv's reverse buffer (long-GOP 4K). Back to the frame it should
+    /// show, and back steps decode from the keyframe for this file.
+    fn check_back_step(&mut self) {
+        let Some((from, want, at)) = self.back_expect else { return };
+        let Some(now) = self.getf("time-pos") else { return };
+        if (now - from).abs() < 1e-6 {
+            if at.elapsed() > Duration::from_secs(5) {
+                self.back_expect = None;
+            }
+            return;
+        }
+        self.back_expect = None;
+        let fps = self.getf("container-fps").filter(|f| *f > 0.0).unwrap_or(30.0);
+        if now < want - 0.6 / fps {
+            log(&format!("reverse step jumped to {now:.3} (wanted {want:.3}): back steps decode from keyframes for this file"));
+            self.no_reverse = Some(true);
+            self.forward();
+            self.cmd(&["seek", &format!("{want:.6}"), "absolute+exact"]);
+        }
+    }
+
+    fn speed_step(&mut self, d: i32) {
+        let i = (speed_stop(self.view.speed) as i32 + d).clamp(0, SPEED_STOPS.len() as i32 - 1) as usize;
+        self.set("speed", &format!("{:.2}", SPEED_STOPS[i]));
+        self.pdirty = true;
+    }
+
     fn set_bar_style(&mut self, v: u8) {
         self.bar.style = Style::from_u8(v);
         self.cfg.bar_style = v;
@@ -1021,6 +1160,7 @@ impl App {
             can_install: !install::is_installed() && !install::running_installed(),
             #[cfg(not(windows))]
             can_install: false,
+            markers: self.side.markers.iter().map(|m| (gfx::fmt_time(m.t), m.name.clone())).collect(),
         }
     }
 
@@ -1311,7 +1451,17 @@ impl App {
             I::Zoom(i) => self.panel_click(Pw::Zoom(i), 0.0),
             I::FitWindow => self.panel_click(Pw::Zoom(99), 0.0),
             I::Style(i) => self.set_bar_style(i),
-            I::LoopSub | I::SpeedSub | I::VideoSub | I::StyleSub | I::ZoomSub => {}
+            I::AddMarker => {
+                let t = self.view.pos;
+                self.add_marker(t, false);
+            }
+            I::Marker(i) => {
+                if let Some(m) = self.side.markers.get(i as usize) {
+                    let t = m.t;
+                    self.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
+                }
+            }
+            I::LoopSub | I::SpeedSub | I::VideoSub | I::StyleSub | I::ZoomSub | I::MarkersSub => {}
         }
     }
 
@@ -1457,6 +1607,17 @@ impl App {
                 ui.slider(Pw::FilterSlider(1), "Radius", f.radius as f32, 30.0, 300.0, &format!("{:.2}", f.radius as f32 / 100.0), false);
                 ui.slider(Pw::FilterSlider(2), "Threshold", f.threshold as f32, 0.0, 64.0, &format!("{}", f.threshold), false);
                 ui.item(Pw::FilterClamp, "Clamp ringing", "", f.clamp);
+            })),
+            Open::Act(Act::Markers) => (296.0, Box::new(move |ui: &mut Ui| {
+                ui.header("Markers", None);
+                if side.markers.is_empty() {
+                    ui.note("No markers yet. Add one with the button beside", gfx::S400);
+                    ui.note("this one, or press K.", gfx::S400);
+                }
+                for (i, m) in side.markers.iter().enumerate() {
+                    let label = if m.name.is_empty() { format!("Marker {}", i + 1) } else { m.name.clone() };
+                    ui.item_x(Pw::MarkerJump(i), Pw::MarkerRemove(i), &label, &gfx::fmt_time(m.t));
+                }
             })),
             Open::Marker(i) => (264.0, Box::new(move |ui: &mut Ui| {
                 let t = side.markers.get(i).map(|m| m.t).unwrap_or(0.0);
@@ -1644,6 +1805,19 @@ impl App {
                 }
             }
             Pw::MarkerSave => self.marker_save(),
+            Pw::MarkerJump(i) => {
+                if let Some(m) = self.side.markers.get(i) {
+                    let t = m.t;
+                    self.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
+                }
+            }
+            // no confirmation: the list stays open on the rest
+            Pw::MarkerRemove(i) => {
+                if i < self.side.markers.len() {
+                    self.side.markers.remove(i);
+                    self.phover = None;
+                }
+            }
             Pw::MarkerDelete => {
                 if let Some(Open::Marker(i)) = self.open {
                     if i < self.side.markers.len() {
@@ -2003,6 +2177,11 @@ impl App {
             self.ov[BAR as usize].present(pm.data(), pm.width() as i32, bh as i32, 0, h as i32 - bh as i32, a);
             if let Some(p) = &self.dump {
                 let _ = pm.save_png(p);
+            }
+            if std::env::var_os("ARKVID_HITS").is_some() {
+                let top = h as f32 - bh as f32;
+                let list: Vec<String> = self.bar.hits.iter().filter(|h| !matches!(h.act, Act::Marker(_) | Act::Seek | Act::Vol)).map(|h| format!("{:?}@{},{}", h.act, (h.r.left() + h.r.width() / 2.0).round(), (top + h.r.top() + h.r.height() / 2.0).round())).collect();
+                log(&format!("bar: {}", list.join(" ")));
             }
             self.drawn = Some(key);
             // panels that show live values follow the bar
@@ -2443,8 +2622,9 @@ impl App {
                     self.ddirty = true;
                     self.toast("Added to Up next");
                 }
-                ("[", false) => self.act(Act::Speed, true, 0.0),
-                ("]", false) => self.act(Act::Speed, false, 0.0),
+                // [ and ] step the speed through the slider's stops (SPEC: Keys)
+                ("[", false) => self.speed_step(-1),
+                ("]", false) => self.speed_step(1),
                 _ => {}
             },
             _ => {}
@@ -2477,7 +2657,7 @@ impl ApplicationHandler<UserEv> for App {
             .with_active(std::env::var_os("ARKVID_TEST_NOACTIVATE").is_none())
             .with_window_icon(icon::window_icon(32))
             .with_inner_size(LogicalSize::new(1280.0, 720.0))
-            .with_min_inner_size(LogicalSize::new(1048.0, 540.0)); // the Panel bar needs 1048 px (ui::fit_tests)
+            .with_min_inner_size(LogicalSize::new(1120.0, 540.0)); // the Panel bar needs 1120 px (ui::fit_tests)
         #[cfg(windows)]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -2563,6 +2743,11 @@ impl ApplicationHandler<UserEv> for App {
             UserEv::FileLoaded => self.on_file_loaded(),
             UserEv::EndFile => self.save_side(),
             UserEv::Message(a) if a.first().map(String::as_str) == Some("arkvid-media") => match a.get(1).map(String::as_str) {
+                Some("playpause") => self.act(Act::Play, false, 0.0),
+                Some("play") => {
+                    self.forward();
+                    self.set("pause", "no");
+                }
                 Some("next") => self.act(Act::Next, false, 0.0),
                 Some("prev") => self.act(Act::Prev, false, 0.0),
                 Some("stop") => self.act(Act::Stop, false, 0.0),
@@ -2661,12 +2846,12 @@ impl ApplicationHandler<UserEv> for App {
                 if self.last_click.is_some_and(|t| now - t < Duration::from_millis(400)) {
                     self.toggle_fullscreen();
                     if !idle {
-                        self.cmd(&["cycle", "pause"]);
+                        self.act(Act::Play, false, 0.0);
                     }
                     self.last_click = None;
                 } else {
                     if !idle && !closing {
-                        self.cmd(&["cycle", "pause"]);
+                        self.act(Act::Play, false, 0.0);
                     }
                     self.last_click = Some(now);
                 }
@@ -2778,11 +2963,21 @@ impl ApplicationHandler<UserEv> for App {
         #[cfg(windows)]
         self.place_osd();
         self.menu_scroll_tick();
+        // no "playing, so go forward" check here: frame-step unpauses for one frame, and
+        // such a check turned back steps into forward ones. Every way to play calls forward().
+        self.check_back_step();
+        if let Some(t) = self.play_until {
+            if Instant::now() > t || self.mpv().get("pause").as_deref() == Some("no") {
+                self.play_until = None;
+            } else {
+                self.set("pause", "no");
+            }
+        }
         if self.osd_msg.as_ref().is_some_and(|m| m.2.elapsed() >= Duration::from_millis(1750)) {
             self.osd_msg = None;
         }
         // the frosted video under a showing OSD moves: 30 frames a second
-        let osd_live = self.osd_msg.is_some() || self.menu_scrolling.is_some();
+        let osd_live = self.osd_msg.is_some() || self.menu_scrolling.is_some() || self.back_expect.is_some() || self.play_until.is_some();
         let next = if osd_live {
             now + Duration::from_millis(33)
         } else if fading || self.drag.is_some() || self.pdrag.is_some() || self.hold.is_some() {
@@ -2818,6 +3013,9 @@ impl App {
             }
             // arkvid-crash: end the process as a crash would, to test the backup
             Some("arkvid-crash") => std::process::abort(),
+            // arkvid-step-back / arkvid-play: ArkVid's own back step and play
+            Some("arkvid-step-back") => self.act(Act::FPrev, false, 0.0),
+            Some("arkvid-play") => self.act(Act::Play, false, 0.0),
             // arkvid-menu-scroll <menu> <-1|1>: as if the cursor rested on a scroll strip
             Some("arkvid-menu-scroll") => {
                 let i = a.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -2900,8 +3098,8 @@ impl App {
 /// next, previous and stop go through ArkVid's own playlist (`media_key`). mpv's default
 /// bindings are off (input-default-bindings), so nothing else answers them.
 const MEDIA_KEYS: &[(&str, &str)] = &[
-    ("PLAYPAUSE", "cycle pause"),
-    ("PLAY", "set pause no"),
+    ("PLAYPAUSE", "script-message arkvid-media playpause"),
+    ("PLAY", "script-message arkvid-media play"),
     ("PAUSE", "set pause yes"),
     ("STOP", "script-message arkvid-media stop"),
     ("NEXT", "script-message arkvid-media next"),
@@ -3076,6 +3274,11 @@ fn main() {
         was_fading: false,
         last_move: Instant::now(),
         cursor_hidden: false,
+        reverse: false,
+        reverse_fresh: false,
+        play_until: None,
+        no_reverse: None,
+        back_expect: None,
         cursor_at: (0.0, 0.0),
         menus: Vec::new(),
         menu_scrolling: None,

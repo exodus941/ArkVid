@@ -41,6 +41,9 @@ pub enum Pw {
     MarkerName,
     MarkerSave,
     MarkerDelete,
+    /// the markers list: jump to one, or delete it
+    MarkerJump(usize),
+    MarkerRemove(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -135,6 +138,32 @@ impl<'a> Ui<'a> {
     /// A menu row: label, optional right text, check when selected.
     pub fn item(&mut self, id: Pw, label: &str, right: &str, selected: bool) {
         self.item_at(id, label, right, selected, true);
+    }
+
+    /// A list row with a delete X at its right: the row and the X are separate targets.
+    pub fn item_x(&mut self, id: Pw, del: Pw, label: &str, right: &str) {
+        let h = self.d(ROW);
+        let y = self.y;
+        let xw = self.d(28.0);
+        let xr = rect(self.w - self.d(4.0) - xw, y, xw, h);
+        // the X first, so it wins over its row
+        self.hits.push(PHit { w: del, r: xr, slide: None });
+        let hot_x = self.hot(del);
+        let hot_row = self.hot(id) || hot_x;
+        if let Some(pm) = self.pm.as_mut() {
+            if hot_row {
+                rrect(pm, rect(self.s * 4.0, y, self.w - self.s * 8.0, h), self.s * 6.0, &paint(PANEL2, 1.0));
+            }
+        }
+        let c = if hot_x { S100 } else if hot_row { S300 } else { S500 };
+        if let Some(pm) = self.pm.as_mut() {
+            self.icons.draw(pm, X_ICON, c, self.s * 14.0, xr.left() + xr.width() / 2.0, y + h / 2.0);
+        }
+        // the row, narrowed so its right text clears the X
+        let saved_w = self.w;
+        self.w -= xw;
+        self.item_at(id, label, right, false, false);
+        self.w = saved_w;
     }
 
     /// A right-click menu row. `ticks`: the menu keeps a tick column (a submenu of
@@ -290,6 +319,7 @@ impl<'a> Ui<'a> {
     }
 }
 
+const X_ICON: &str = r#"<path d="M18 6l-12 12M6 6l12 12" fill="none" stroke="C" stroke-width="2" stroke-linecap="round"/>"#;
 const CHECK: &str = r#"<path d="M5 12.5l4.5 4.5L19 7" fill="none" stroke="C" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>"#;
 
 /// Run `build` to measure, then again to paint on a panel of the measured height.

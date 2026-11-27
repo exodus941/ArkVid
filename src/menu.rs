@@ -20,6 +20,7 @@ pub enum Item {
     Playlist,
     Fullscreen,
     StyleSub,
+    MarkersSub,
     Updates,
     Install,
     // Loop
@@ -39,6 +40,9 @@ pub enum Item {
     FitWindow,
     // Bar style
     Style(u8),
+    // Markers
+    AddMarker,
+    Marker(u8),
 }
 
 impl Item {
@@ -48,6 +52,7 @@ impl Item {
             Item::SpeedSub => Some(Level::Speed),
             Item::VideoSub => Some(Level::Video),
             Item::StyleSub => Some(Level::Style),
+            Item::MarkersSub => Some(Level::Markers),
             Item::ZoomSub => Some(Level::Zoom),
             _ => None,
         }
@@ -59,6 +64,7 @@ impl Item {
             Item::Speed(i) => 100 + i as u16,
             Item::Zoom(i) => 200 + i as u16,
             Item::Style(i) => 300 + i as u16,
+            Item::Marker(i) => 400 + i as u16,
             other => ALL.iter().position(|x| *x == other).unwrap_or(0) as u16,
         }
     }
@@ -68,16 +74,18 @@ impl Item {
             100..=199 => Some(Item::Speed((c - 100) as u8)),
             200..=299 => Some(Item::Zoom((c - 200) as u8)),
             300..=399 => Some(Item::Style((c - 300) as u8)),
+            400..=655 => Some(Item::Marker((c - 400) as u8)),
             _ => ALL.get(c as usize).copied(),
         }
     }
 }
 
-const ALL: [Item; 25] = [
+const ALL: [Item; 27] = [
     Item::Open, Item::Play, Item::Stop, Item::Prev, Item::Next, Item::LoopSub, Item::SpeedSub,
     Item::Subtitles, Item::Mute, Item::VideoSub, Item::Snapshot, Item::Playlist, Item::Fullscreen,
     Item::StyleSub, Item::Updates, Item::Install, Item::LoopToggle, Item::AbLoop, Item::Cutter,
     Item::ZoomSub, Item::Bars, Item::Hdr, Item::Color, Item::Filters, Item::FitWindow,
+    Item::MarkersSub, Item::AddMarker,
 ];
 
 /// Which menu a window shows.
@@ -89,6 +97,7 @@ pub enum Level {
     Video,
     Style,
     Zoom,
+    Markers,
 }
 
 /// A row as drawn: what it does, its label, the text at its right, ticked or not.
@@ -105,6 +114,8 @@ pub struct State {
     pub hdr: bool,
     pub style: u8,
     pub can_install: bool,
+    /// the video's markers: time label and name
+    pub markers: Vec<(String, String)>,
 }
 
 pub const SPEEDS: [&str; 12] = ["0.25\u{00D7}", "0.50\u{00D7}", "0.75\u{00D7}", "1.00\u{00D7}", "1.25\u{00D7}", "1.50\u{00D7}", "1.75\u{00D7}", "2.00\u{00D7}", "2.50\u{00D7}", "3.00\u{00D7}", "3.50\u{00D7}", "4.00\u{00D7}"];
@@ -137,6 +148,7 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
                 row(Item::Snapshot, "Snapshot", "S", false),
                 row(Item::Playlist, "Playlist", "P", false),
                 row(Item::Fullscreen, "Fullscreen", "F", false),
+                row(Item::MarkersSub, "Markers", &if s.markers.is_empty() { SUB.to_string() } else { format!("{} {SUB}", s.markers.len()) }, false),
                 row(Item::StyleSub, "Bar style", SUB, false),
                 None,
             ];
@@ -169,6 +181,17 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
             }
             v.push(None);
             v.push(row(Item::FitWindow, "Fit window to video", "", false));
+            v
+        }
+        Level::Markers => {
+            let mut v = vec![row(Item::AddMarker, "Add marker here", "K", false)];
+            if !s.markers.is_empty() {
+                v.push(None);
+            }
+            for (i, (t, name)) in s.markers.iter().enumerate().take(200) {
+                let label = if name.is_empty() { format!("Marker {}", i + 1) } else { name.clone() };
+                v.push(row(Item::Marker(i as u8), &label, t, false));
+            }
             v
         }
         Level::Style => vec![

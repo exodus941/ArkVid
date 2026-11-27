@@ -54,7 +54,7 @@ IINA's standard controls, plus:
 - A 256 MB rewind cache keeps backward seeks instant (128 MB below 8 GB of installed RAM). Read-ahead follows the drive the file is on: 64 MB from an SSD (no seek penalty and TRIM support); 256 MB from a spinning disk, USB stick, card reader, network share or unknown drive.
 - Volume goes up to 200%.
 - At the end of a file, the video pauses on its last frame and stays loaded. Stop is different: it closes the video and unloads it.
-- With loop on, the file loops with no gap and no dropped frame. A frame-counter test proves it.
+- With loop on, the file loops with no gap and no dropped frame. Measured over 3 loops of a 2 s clip: frame-drop-count, decoder-frame-drop-count and vo-delayed-frame-count all 0.
 - Gapless playback between tracks in a playlist.
 
 ### Speed hold
@@ -74,7 +74,7 @@ IINA's standard controls, plus:
 
 - Buttons step one frame forward or back.
 - Ctrl / Cmd + scroll wheel or touchpad: one wheel click is one frame.
-- Back steps on long-GOP files decode from a keyframe. A frame cache keeps them smooth.
+- Back steps use mpv's reverse mode, which decodes a stretch between keyframes once and keeps its frames (copy-back decoding into a 1 GiB buffer). Measured on 1080p H.264, 250-frame stretches: 31 to 47 ms a step after the first two (about 400 ms), against 267 ms before. A file whose stretch does not fit (frames x frame size over 0.8 GiB, as 4K 10-bit with long stretches) keeps decoding from the keyframe (405 ms), so it never skips frames. Play and forward steps leave reverse mode at the same frame.
 
 ## Zoom
 
@@ -84,6 +84,7 @@ IINA's standard controls, plus:
 ## Markers
 
 - Add markers at timestamps. A name is optional.
+- Two bar buttons left of Loop Cutter: Add marker (at the current time, with the name panel) and Markers (a list: click a row to jump, its X deletes it at once). K adds one too, and the right-click menu has a Markers submenu. Right-click on a marker tick renames it; the seek bar's own right-click does nothing.
 - Markers are private. They do not export as chapters.
 
 ## Per-video file
@@ -147,7 +148,6 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 | [ and ] | Speed down / up 0.25x |
 | L | A-B loop: set A, set B, clear |
 | K | Marker at the current time |
-| Right-click the seek bar | Marker there, with a name field |
 | M | Mute |
 | S | Snapshot to Pictures\ArkVid |
 | P | Playlist drawer |
@@ -174,13 +174,14 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - Tooltips show at once (no delay) and let the mouse through.
 - A click on the right-hand time switches it between the total and the time left ("-00:40:00"), saved as `show_remaining`.
 - The seek track takes the room between the controls; the times drop out when it would be under 48 px. Compact at a narrow window (no room between its button groups) draws the track as a line along the bar's top edge.
-- The window title always names the app and its version: "ArkVid 0.7.6", or "<video> - ArkVid 0.7.6".
+- The window title always names the app and its version: "ArkVid 0.7.7", or "<video> - ArkVid 0.7.7".
 - A gear button opens Settings: the bar style (Panel, Glass, Compact; Ctrl+B too), Check for updates with the version, and Install ArkVid while the running copy is not installed. A check the user asks for reports its result in the OSD.
 - A click on the video pauses or plays at once; a double click goes fullscreen and undoes the first click's pause, as MPC-HC.
 - Media keys and the system media controls work, also with ArkVid in the background: play/pause, play, pause, stop, next and previous (through ArkVid's playlist), forward and rewind (10 s). Volume keys change the system volume, as in every player.
 - A sideways scroll does nothing: no timeline scrubbing on Windows or macOS.
 - A new OSD message over one that shows replaces it at full strength, with no new fade-in.
-- The window is at least 1048 px wide: the Panel bar needs 1048 px with every button.
+- The window is at least 1120 px wide: the Panel bar needs 1120 px with every button.
+- Every bar tooltip names its keyboard shortcut.
 
 ## Open items
 

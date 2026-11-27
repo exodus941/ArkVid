@@ -43,26 +43,27 @@ impl Style {
 pub enum Act {
     Stop, Prev, Play, Next, FPrev, FNext, Loop, Ab, Cut,
     Speed, Sub, Zoom, Bars, Hdr, Color, Filter, Snap,
-    Mute, Vol, Seek, Time, Open, Style, List, Full,
+    Mute, Vol, Seek, Time, Open, Style, List, Full, MarkAdd, Markers,
     Marker(usize),
 }
 
 impl Act {
     pub fn name(self) -> &'static str {
         match self {
-            Act::Stop => "Stop", Act::Prev => "Previous video", Act::Play => "Play / Pause",
-            Act::Next => "Next video", Act::FPrev => "Previous frame (Ctrl + wheel up)", Act::FNext => "Next frame (Ctrl + wheel down)",
-            Act::Loop => "Loop", Act::Ab => "A-B Looper", Act::Cut => "Loop Cutter",
-            Act::Speed => "Playback speed", Act::Sub => "Subtitles", Act::Zoom => "Zoom",
+            // every tooltip names its key, so the keys can be found
+            Act::Stop => "Stop", Act::Prev => "Previous video (PgUp)", Act::Play => "Play / Pause (Space)",
+            Act::Next => "Next video (PgDn)", Act::FPrev => "Previous frame (, or Ctrl + wheel up)", Act::FNext => "Next frame (. or Ctrl + wheel down)",
+            Act::Loop => "Loop", Act::Ab => "A-B Looper (L)", Act::Cut => "Loop Cutter",
+            Act::Speed => "Playback speed ([ and ], hold Ctrl to speed up)", Act::Sub => "Subtitles", Act::Zoom => "Zoom",
             Act::Bars => "Smart Black Bar Removal", Act::Hdr => "HDR Fixer",
-            Act::Color => "Colour Correction", Act::Filter => "Filters", Act::Snap => "Snapshot",
-            Act::Mute => "Mute", Act::Vol => "Volume", Act::Seek => "Seek (right-click: add marker)",
-            Act::Open => "Open files (Ctrl+O)", Act::Time => "Total or remaining time", Act::Style => "Settings: bar style, updates", Act::List => "Playlist", Act::Full => "Fullscreen", Act::Marker(_) => "Marker",
+            Act::Color => "Colour Correction", Act::Filter => "Filters", Act::Snap => "Snapshot (S)",
+            Act::Mute => "Mute (M)", Act::Vol => "Volume (Up / Down, wheel)", Act::Seek => "Seek (Left / Right)", Act::MarkAdd => "Add a marker here (K)", Act::Markers => "Markers",
+            Act::Open => "Open files (Ctrl+O)", Act::Time => "Total or remaining time", Act::Style => "Settings: bar style (Ctrl+B), updates", Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Marker(_) => "Marker",
         }
     }
     /// Buttons that open a panel above the bar.
     pub fn has_panel(self) -> bool {
-        matches!(self, Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter | Act::Style)
+        matches!(self, Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter | Act::Style | Act::Markers)
     }
 }
 
@@ -111,7 +112,7 @@ enum Item {
 const LEFT: &[Item] = &[
     Item::Btn(Act::Open), Item::Btn(Act::Stop), Item::Btn(Act::Prev), Item::Play, Item::Btn(Act::Next), Item::Sep,
     Item::Btn(Act::FPrev), Item::Btn(Act::FNext), Item::Sep,
-    Item::Btn(Act::Loop), Item::Btn(Act::Ab), Item::Btn(Act::Cut),
+    Item::Btn(Act::Loop), Item::Btn(Act::Ab), Item::Btn(Act::MarkAdd), Item::Btn(Act::Markers), Item::Btn(Act::Cut),
 ];
 const RIGHT: &[Item] = &[
     Item::Speed, Item::Btn(Act::Sub), Item::Btn(Act::Zoom), Item::Btn(Act::Bars), Item::Sep,
@@ -140,6 +141,9 @@ pub fn icon_svg(a: Act, alt: bool) -> &'static str {
         Act::Snap => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></g>"#,
         Act::Mute if alt => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z" fill="C"/><path d="M16 9l6 6M22 9l-6 6"/></g>"#,
         Act::Mute => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z" fill="C"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></g>"#,
+        // Tabler "bookmark-plus" and "bookmarks"
+        Act::MarkAdd => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 7v14l-6 -4l-6 4v-14a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4z"/><path d="M12 8v4M10 10h4"/></g>"#,
+        Act::Markers => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 10v11l-5 -3l-5 3v-11a3 3 0 0 1 3 -3h4a3 3 0 0 1 3 3z"/><path d="M11 3h5a3 3 0 0 1 3 3v11"/></g>"#,
         // Tabler "folder-open"
         Act::Open => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19l2.757 -7.351a1 1 0 0 1 .936 -.649h12.307a1 1 0 0 1 .986 1.164l-.996 5.211a2 2 0 0 1 -1.964 1.625h-14.026a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2h4l3 3h7a2 2 0 0 1 2 2v2"/></g>"#,
         // Tabler "settings"
@@ -452,12 +456,12 @@ impl Bar {
 mod fit_tests {
     use super::*;
 
-    /// At the smallest window (1048 px) and at 1280 px, in every bar style and at 100% and
+    /// At the smallest window (1120 px) and at 1280 px, in every bar style and at 100% and
     /// 150% scale, no two controls overlap and every control lies inside the bar.
     #[test]
     fn bar_fits_smallest_window() {
         for style in 0..3u8 {
-            for (w, s) in [(1048.0, 1.0), (1572.0, 1.5), (1280.0, 1.0)] {
+            for (w, s) in [(1120.0, 1.0), (1680.0, 1.5), (1280.0, 1.0)] {
                 let mut b = Bar::new();
                 b.style = Style::from_u8(style);
                 b.scale = s;
@@ -483,6 +487,7 @@ mod fit_tests {
         }
     }
 }
+
 
 
 
