@@ -9,6 +9,11 @@
 //! 4. Restart at once: the new exe starts with `--resume <pid> <state file>`, waits for
 //!    this process to end, and reopens the playlist and video at the exact position.
 //!
+//! macOS: the release carries `ArkVid-macOS.zip`, the .app zipped with ditto. The update
+//! unpacks it beside the running bundle, renames the running bundle to a hidden
+//! `.ArkVid.app.old` (a running bundle can be renamed) and moves the new one into its
+//! place; the restart then starts the new bundle's program. No patches on the Mac.
+//!
 //! A development build (run from the cargo target folder) does not check, so a test copy
 //! is never replaced. ARKVID_UPDATE_URL overrides the release list URL and forces a check.
 
@@ -17,7 +22,10 @@ use std::path::{Path, PathBuf};
 
 /// The public repo that carries the releases (tools/publish.ps1 fills it).
 pub const REPO: &str = "exodus941/ArkVid";
+#[cfg(not(target_os = "macos"))]
 const ASSET: &str = "arkvid.exe";
+#[cfg(target_os = "macos")]
+const ASSET: &str = "ArkVid-macOS.zip";
 
 #[derive(Debug, Clone)]
 pub enum Outcome {
@@ -79,6 +87,9 @@ fn new_path(exe: &Path) -> PathBuf {
 
 /// Delete `<exe>.old`, `.old2` to `.old9` and `.new` left by the last update.
 pub fn cleanup() {
+    #[cfg(target_os = "macos")]
+    mac::cleanup();
+    #[cfg(not(target_os = "macos"))]
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::fs::remove_file(old_path(&exe));
         for i in 2..10 {
@@ -113,6 +124,7 @@ pub fn check_and_install(on_found: &dyn Fn(&str)) -> Outcome {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(unreachable_code, unused_variables))]
 fn run(on_found: &dyn Fn(&str)) -> Result<Outcome, String> {
     let current = env!("CARGO_PKG_VERSION");
     let a = agent();
@@ -129,6 +141,8 @@ fn run(on_found: &dyn Fn(&str)) -> Result<Outcome, String> {
     if !is_newer(tag, current) {
         return Ok(Outcome::UpToDate);
     }
+    #[cfg(target_os = "macos")]
+    return mac::install(&a, &rel, tag, on_found);
     let tagv = tag.trim_start_matches('v');
     let asset = rel["assets"].as_array().and_then(|v| v.iter().find(|a| a["name"].as_str() == Some(ASSET))).ok_or("The release has no arkvid.exe.")?;
     let url = asset["browser_download_url"].as_str().ok_or("No download link.")?;
@@ -280,6 +294,17 @@ pub fn take_resume(pid: u32, file: &Path) -> Option<crate::backup::State> {
             }
         }
     }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // signal 0 only asks whether the process still exists
+        let t = std::time::Instant::now();
+        while unsafe { kill(pid as i32, 0) } == 0 && t.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
     let text = std::fs::read_to_string(file).ok()?;
     let _ = std::fs::remove_file(file);
     crate::backup::State::parse(text.trim_end())
@@ -321,6 +346,84 @@ mod tests {
         ]"#,
         )
         .unwrap();
-        assert_eq!(pick_release(&list, ASSET).map(|r| r["tag_name"].as_str().unwrap().to_string()).as_deref(), Some("v1.1.9"));
+        let want = if cfg!(target_os = "macos") { "v1.2.0" } else { "v1.1.9" };
+        assert_eq!(pick_release(&list, ASSET).map(|r| r["tag_name"].as_str().unwrap().to_string()).as_deref(), Some(want));
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::*;
+
+    /// The .app bundle this process runs from, if any.
+    pub fn bundle() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let app = exe.parent()?.parent()?.parent()?.to_path_buf();
+        (app.extension().and_then(|e| e.to_str()) == Some("app")).then_some(app)
+    }
+
+    fn side(app: &Path, name: &str) -> Option<PathBuf> {
+        Some(app.parent()?.join(name))
+    }
+
+    pub fn cleanup() {
+        if let Some(app) = bundle() {
+            for n in [".ArkVid.app.old", ".ArkVid-update"] {
+                if let Some(p) = side(&app, n) {
+                    let _ = std::fs::remove_dir_all(p);
+                }
+            }
+        }
+    }
+
+    pub fn install(a: &ureq::Agent, rel: &serde_json::Value, tag: &str, on_found: &dyn Fn(&str)) -> Result<Outcome, String> {
+        let app = bundle().ok_or("Updates install only into ArkVid.app.")?;
+        let asset = rel["assets"].as_array().and_then(|v| v.iter().find(|x| x["name"].as_str() == Some(ASSET))).ok_or(format!("The release has no {ASSET}."))?;
+        let url = asset["browser_download_url"].as_str().ok_or("No download link.")?;
+        let size = asset["size"].as_u64().unwrap_or(0);
+        let digest = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase);
+        let tagv = tag.trim_start_matches('v');
+        on_found(&format!("{tagv} ({:.0} MB)", size as f64 / 1e6));
+        let mut bytes = Vec::with_capacity(size as usize);
+        a.get(url)
+            .call()
+            .map_err(|e| format!("Download failed: {e}"))?
+            .into_body()
+            .with_config()
+            .limit(1 << 30)
+            .reader()
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Download failed: {e}"))?;
+        if size != 0 && bytes.len() as u64 != size {
+            return Err(format!("Download incomplete: {} of {size} bytes.", bytes.len()));
+        }
+        if let Some(want) = &digest {
+            if crate::delta::sha256(&bytes) != *want {
+                return Err("Download corrupt: checksum mismatch.".into());
+            }
+        }
+        if bytes.len() < 4 || &bytes[..2] != b"PK" {
+            return Err("Download is not a zip file.".into());
+        }
+        let work = side(&app, ".ArkVid-update").ok_or("No folder for the update.")?;
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).map_err(|e| format!("Can't write next to the app ({}): {e}", work.display()))?;
+        let zip = work.join(ASSET);
+        std::fs::write(&zip, &bytes).map_err(|e| format!("Can't write the download: {e}"))?;
+        let ok = std::process::Command::new("/usr/bin/ditto").arg("-x").arg("-k").arg(&zip).arg(&work).status().is_ok_and(|s| s.success());
+        let new = work.join("ArkVid.app");
+        if !ok || !new.join("Contents/MacOS/ArkVid").exists() {
+            return Err("The download did not hold ArkVid.app.".into());
+        }
+        let old = side(&app, ".ArkVid.app.old").ok_or("No folder for the update.")?;
+        let _ = std::fs::remove_dir_all(&old);
+        std::fs::rename(&app, &old).map_err(|e| format!("Can't replace the app: {e}"))?;
+        if let Err(e) = std::fs::rename(&new, &app) {
+            let _ = std::fs::rename(&old, &app); // put the old one back
+            return Err(format!("Can't replace the app: {e}"));
+        }
+        let _ = std::fs::remove_dir_all(&work);
+        crate::log(&format!("update: {tag} installed at {}", app.display()));
+        Ok(Outcome::Ready(tagv.to_string()))
     }
 }

@@ -23,6 +23,8 @@ pub struct Config {
     pub resume_playback: bool,
     pub show_remaining: bool,
     pub install_offered: bool,
+    /// macOS: the window was full screen at the last quit, so it opens full screen
+    pub fullscreen: bool,
     pub dir: PathBuf,
 }
 
@@ -40,6 +42,7 @@ impl Default for Config {
             resume_playback: true,
             show_remaining: false,
             install_offered: false,
+            fullscreen: false,
             dir: PathBuf::new(),
         }
     }
@@ -107,15 +110,19 @@ pub fn unprotect(v: &str) -> Option<String> {
     }
 }
 
-// macOS: the Keychain will hold it (mac-handoff.md); until then it stays in the ini.
-#[cfg(not(windows))]
+/// macOS: the login Keychain holds the key; the ini holds "keychain:" and the account,
+/// which names the settings folder (a sandboxed test copy keeps its own key).
+#[cfg(target_os = "macos")]
 pub fn protect(s: &str) -> Option<String> {
-    Some(format!("plain:{s}"))
+    // tests keep their own entry, apart from the user's key
+    let account = if cfg!(test) { "opensubtitles test".to_string() } else { format!("opensubtitles {}", roaming_dir().display()) };
+    crate::mac::keychain_set(&account, s).then(|| format!("keychain:{account}"))
 }
 
-#[cfg(not(windows))]
+/// The key `protect` stored; None when this login's Keychain does not have it.
+#[cfg(target_os = "macos")]
 pub fn unprotect(v: &str) -> Option<String> {
-    v.strip_prefix("plain:").map(String::from)
+    crate::mac::keychain_get(v.strip_prefix("keychain:")?)
 }
 
 /// Per-user settings folder: %APPDATA%\ArkVid, ~/Library/Application Support/ArkVid.
@@ -207,6 +214,7 @@ impl Config {
             "resume_playback" => self.resume_playback = b(v),
             "show_remaining" => self.show_remaining = b(v),
             "install_offered" => self.install_offered = b(v),
+            "fullscreen" => self.fullscreen = b(v),
             _ => {}
         }
     }
@@ -232,7 +240,9 @@ impl Config {
              resume_playback = {}\n\
              ; the bar's right-hand time: 0 total, 1 remaining (click it to switch)\n\
              show_remaining = {}\n\
-             install_offered = {}\n",
+             install_offered = {}\n\
+             ; macOS: full screen at the last quit (it opens full screen)\n\
+             fullscreen = {}\n",
             self.bar_style,
             self.volume,
             self.protected_key(),
@@ -243,6 +253,7 @@ impl Config {
             self.resume_playback as u8,
             self.show_remaining as u8,
             self.install_offered as u8,
+            self.fullscreen as u8,
         );
         let path = self.dir.join(INI);
         if fs::write(&path, text.as_bytes()).is_err() {

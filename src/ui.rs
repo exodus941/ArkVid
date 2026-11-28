@@ -52,13 +52,13 @@ impl Act {
         match self {
             // every tooltip names its key, so the keys can be found
             Act::Stop => "Stop", Act::Prev => "Previous video (PgUp)", Act::Play => "Play / Pause (Space)",
-            Act::Next => "Next video (PgDn)", Act::FPrev => "Previous frame (, or Ctrl + wheel up)", Act::FNext => "Next frame (. or Ctrl + wheel down)",
+            Act::Next => "Next video (PgDn)", Act::FPrev => concat!("Previous frame (, or ", ctrl!(), " + wheel up)"), Act::FNext => concat!("Next frame (. or ", ctrl!(), " + wheel down)"),
             Act::Loop => "Loop", Act::Ab => "A-B Looper (L)", Act::Cut => "Loop Cutter",
-            Act::Speed => "Playback speed ([ and ], hold Ctrl to speed up)", Act::Sub => "Subtitles", Act::Zoom => "Zoom",
+            Act::Speed => concat!("Playback speed ([ and ], hold ", ctrl!(), " to speed up)"), Act::Sub => "Subtitles", Act::Zoom => "Zoom",
             Act::Bars => "Smart Black Bar Removal", Act::Hdr => "HDR Fixer",
             Act::Color => "Colour Correction", Act::Filter => "Filters", Act::Snap => "Snapshot (S)",
             Act::Mute => "Mute (M)", Act::Vol => "Volume (Up / Down, wheel)", Act::Seek => "Seek (Left / Right)", Act::MarkAdd => "Add a marker here (K)", Act::Markers => "Markers",
-            Act::Open => "Open files (Ctrl+O)", Act::Time => "Total or remaining time", Act::Style => "Settings: bar style (Ctrl+B), updates", Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Marker(_) => "Marker",
+            Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time", Act::Style => concat!("Settings: bar style (", ctrl!(), "+B), updates"), Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Marker(_) => "Marker",
         }
     }
     /// Buttons that open a panel above the bar.

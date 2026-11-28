@@ -49,6 +49,12 @@ pub fn forward(files: &[String]) -> bool {
 
 /// Claim the socket; None if another process holds it.
 pub fn listen() -> Option<Listener> {
+    // a Unix socket file outlives a crashed holder, so it is overwritten; but only when
+    // nobody answers on it, or each launch would take the socket from the open window
+    #[cfg(unix)]
+    if Stream::connect(name().ok()?).is_ok() {
+        return None;
+    }
     ListenerOptions::new().name(name().ok()?).try_overwrite(cfg!(unix)).create_sync().ok()
 }
 

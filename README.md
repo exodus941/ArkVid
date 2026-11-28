@@ -2,10 +2,12 @@
 
 # ArkVid
 
-A minimal, fully dark video and music player for Windows, written in Rust on libmpv.
-A macOS version is planned.
+A minimal, fully dark video and music player for Windows and macOS, written in Rust on
+libmpv.
 
 ## Download
+
+### Windows
 
 Get `arkvid.exe` from the [latest release](https://github.com/exodus941/ArkVid/releases/latest).
 It is a single file: libmpv and FFmpeg are packed inside and unpack on first run.
@@ -17,6 +19,17 @@ It is a single file: libmpv and FFmpeg are packed inside and unpack on first run
   Start menu and desktop shortcuts. Remove it from Settings > Apps.
 - **Updates:** ArkVid checks this page at launch. A newer version downloads, replaces the
   exe and restarts at the same spot in the same video.
+
+### macOS
+
+Download `ArkVid-<version>-macOS.dmg` from the same page and drag ArkVid to
+Applications. It runs on macOS 11 Big Sur or later, on Apple silicon. Cmd works wherever these
+pages say Ctrl.
+
+- The app is not signed with an Apple Developer ID. The first time you open it, macOS
+  blocks it: open System Settings > Privacy & Security and click **Open Anyway**.
+- **Updates:** ArkVid checks for a newer version at launch, replaces the app and
+  restarts at the same spot.
 
 ## Features
 

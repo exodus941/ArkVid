@@ -44,11 +44,18 @@ unsafe impl Sync for Mpv {}
 pub fn dll_candidates() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        #[cfg(windows)]
         v.push(d.join("libmpv-2.dll"));
+        // macOS: the bundle's Frameworks folder (Contents/MacOS/../Frameworks)
+        #[cfg(target_os = "macos")]
+        v.push(d.join("../Frameworks/libmpv.2.dylib"));
     }
+    // macOS: Homebrew's mpv (Apple silicon, then Intel)
+    #[cfg(target_os = "macos")]
+    v.extend(["/opt/homebrew/lib/libmpv.2.dylib", "/usr/local/lib/libmpv.2.dylib"].map(PathBuf::from));
     // a build without the packed libmpv looks in the source tree; a packed build must
     // not carry that path (it holds the builder's user name)
-    #[cfg(not(arkvid_embed_mpv))]
+    #[cfg(all(windows, not(arkvid_embed_mpv)))]
     v.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/mpv/libmpv-2.dll"));
     v
 }
@@ -65,7 +72,7 @@ impl Mpv {
             .into_iter()
             .chain(dll_candidates())
             .find(|p| p.exists())
-            .ok_or("libmpv-2.dll not found")?;
+            .ok_or("libmpv not found")?;
         unsafe {
             let lib = Library::new(&path).map_err(|e| format!("load {}: {e}", path.display()))?;
             macro_rules! sym {
@@ -94,7 +101,14 @@ impl Mpv {
                 return Err("mpv_create failed".into());
             }
             for (k, v) in opts {
-                m.check((m.set_option_string)(m.h, cs(k).as_ptr(), cs(v).as_ptr()), k)?;
+                let rc = (m.set_option_string)(m.h, cs(k).as_ptr(), cs(v).as_ptr());
+                // an option this libmpv lacks is skipped, not fatal: the Mac build has
+                // no Lua, so osc and ytdl do not exist there (both once stopped a start)
+                if rc == -5 {
+                    crate::log(&format!("mpv: no option {k}, skipped"));
+                    continue;
+                }
+                m.check(rc, k)?;
             }
             m.check(initialize(m.h), "initialize")?;
             Ok(m)
@@ -161,10 +175,23 @@ impl Mpv {
     pub fn wakeup(&self) {
         unsafe { (self.wakeup)(self.h) }
     }
+
+    /// The raw handle, for the render API (mac_video.rs).
+    pub fn handle(&self) -> *mut c_void {
+        self.h
+    }
+
+    /// Another libmpv function by name.
+    pub fn sym(&self, name: &str) -> Option<*const c_void> {
+        let n = CString::new(name).ok()?;
+        unsafe { self._lib.get::<*const c_void>(n.as_bytes_with_nul()).ok().map(|s| *s) }
+    }
 }
 
 impl Drop for Mpv {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        crate::mac_video::free(self.h);
         unsafe { (self.terminate_destroy)(self.h) }
     }
 }

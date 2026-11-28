@@ -135,7 +135,13 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
             let mut v = vec![
                 row(Item::Install, if s.installed { "Reinstall ArkVid" } else { "Install ArkVid" }, "", false),
                 None,
-                row(Item::Open, "Open files\u{2026}", "Ctrl+O", false),
+            ];
+            // macOS: no install (the app is dragged to Applications)
+            if cfg!(target_os = "macos") {
+                v.clear();
+            }
+            v.extend([
+                row(Item::Open, "Open files\u{2026}", concat!(ctrl!(), "+O"), false),
                 None,
                 row(Item::Play, "Play / Pause", "Space", false),
                 row(Item::Stop, "Stop", "", false),
@@ -155,7 +161,7 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
                 row(Item::MarkersSub, "Markers", &if s.markers.is_empty() { SUB.to_string() } else { format!("{} {SUB}", s.markers.len()) }, false),
                 row(Item::StyleSub, "Bar style", SUB, false),
                 None,
-            ];
+            ]);
             v.push(row(Item::Updates, "Check for updates", concat!("v", env!("CARGO_PKG_VERSION")), false));
             v
         }
@@ -196,7 +202,7 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
             v
         }
         Level::Style => vec![
-            row(Item::Style(0), "Panel", "Ctrl+B", s.style == 0),
+            row(Item::Style(0), "Panel", concat!(ctrl!(), "+B"), s.style == 0),
             row(Item::Style(1), "Glass", "", s.style == 1),
             row(Item::Style(2), "Compact", "", s.style == 2),
         ],

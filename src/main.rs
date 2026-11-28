@@ -4,6 +4,33 @@
 //! layered child windows above mpv's video window: the bar, one panel, the
 //! playlist drawer and a tooltip.
 
+/// The modifier key names the interface shows: Ctrl and Alt, Cmd and Option on the Mac
+/// (Cmd works wherever Ctrl does).
+#[cfg(not(target_os = "macos"))]
+macro_rules! ctrl {
+    () => {
+        "Ctrl"
+    };
+}
+#[cfg(target_os = "macos")]
+macro_rules! ctrl {
+    () => {
+        "Cmd"
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! alt {
+    () => {
+        "Alt"
+    };
+}
+#[cfg(target_os = "macos")]
+macro_rules! alt {
+    () => {
+        "Option"
+    };
+}
+
 mod config;
 mod errors;
 mod export;
@@ -11,7 +38,7 @@ mod filters;
 mod icon;
 mod delta;
 mod menu;
-#[cfg(windows)]
+#[cfg_attr(target_os = "macos", path = "osd_mac.rs")]
 mod osd;
 mod update;
 mod backup;
@@ -23,8 +50,14 @@ mod gfx;
 mod install;
 mod libinit;
 mod mpv;
-#[cfg(windows)]
+#[cfg_attr(target_os = "macos", path = "overlay_mac.rs")]
 mod overlay_win;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+mod mac_video;
+#[cfg(target_os = "macos")]
+mod mac_media;
 mod panel;
 mod playlist;
 mod sidecar;
@@ -79,6 +112,9 @@ static APP_TITLE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 });
 
 /// Fixed playback behaviour from SPEC.md.
+/// Space between a separator and the group under it (design px).
+const GAP_GROUP: f32 = 8.0;
+
 const MPV_OPTS: &[(&str, &str)] = &[
     ("vo", "gpu-next"),
     ("hwdec", "auto-safe"),
@@ -160,6 +196,14 @@ pub enum UserEv {
     Update(update::Outcome, bool),
     /// the answer to the install question (asked on its own thread)
     InstallAnswer(bool),
+    /// a snapshot's file, or why it failed
+    Snapshot(Result<String, String>),
+    /// macOS: files Finder sent (double-click, Open With, a drop on the Dock icon)
+    #[cfg(target_os = "macos")]
+    FinderOpen(Vec<String>),
+    /// macOS: Cmd+Q or Quit from the Dock; quits as the close button does
+    #[cfg(target_os = "macos")]
+    Quit,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -216,6 +260,8 @@ struct App {
     reverse: bool,
     /// reverse mode was just entered: the next frame-step is swallowed
     reverse_fresh: bool,
+    /// a step may have been swallowed: check_back_step steps once more if it did not move
+    step_retry: bool,
     /// keep asking mpv to play until then (after leaving reverse mode)
     play_until: Option<Instant>,
     /// this file's stretches do not fit mpv's reverse buffer: back steps decode from the
@@ -254,7 +300,6 @@ struct App {
     tip_act: Option<(Act, Instant)>,
     toast: Option<(String, Instant)>,
     /// the OSD in the upper left (osd.rs): its window, what it shows, what it last drew
-    #[cfg(windows)]
     osd: Option<osd::Osd>,
     osd_msg: Option<(String, bool, Instant)>,
     /// an update downloading: the OSD says so until it ends
@@ -289,6 +334,9 @@ struct App {
     dur_rx: Option<Receiver<(String, f64)>>,
     dump: Option<String>,
     dll: Option<PathBuf>,
+    /// macOS: go full screen at this time (asked for while the window still opens, the
+    /// request is dropped)
+    fs_at: Option<Instant>,
 }
 
 /// Per-file read-ahead option for loadfile, by the drive the file is on.
@@ -318,6 +366,10 @@ fn installed_ram_gb() -> f64 {
         if unsafe { windows_sys::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory(&mut kb) } != 0 {
             return kb as f64 / (1024.0 * 1024.0);
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(b) = mac::ram_bytes() {
+        return b as f64 / (1024.0 * 1024.0 * 1024.0);
     }
     16.0
 }
@@ -394,7 +446,6 @@ impl App {
     /// Draw and place the OSD: the newest message (fading in and out over 250 ms around
     /// 1.5 s), or, with no file open, how to open one, for as long as nothing is open.
     /// It is drawn again every tick while it shows, so the frosted video under it moves.
-    #[cfg(windows)]
     fn place_osd(&mut self) {
         const HOLD: f32 = 1.5;
         const FADE: f32 = 0.25;
@@ -421,8 +472,7 @@ impl App {
             return;
         };
         let s = self.bar.scale;
-        let mut p = windows_sys::Win32::Foundation::POINT { x: (osd::MARGIN * s).round() as i32, y: (osd::MARGIN * s).round() as i32 };
-        unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(self.hwnd as _, &mut p) };
+        let p = self.menu_point((osd::MARGIN * s).round() as i32, (osd::MARGIN * s).round() as i32);
         // a message over video redraws at most 30 times a second (the video under it
         // moves); the idle hint sits over black and redraws only when it changes
         let fa = (fade * 255.0).round() as u8;
@@ -440,9 +490,13 @@ impl App {
         let text = self.bar.fonts.fit(&text, px, face, max);
         let (w, h) = ((self.bar.fonts.width(&text, px, face) + 2.0 * osd::PAD * s).round() as usize, (osd::H * s).round() as usize);
         // the screen under the pill and a blur radius around it, blurred
+        #[cfg(windows)]
         let m = (osd::BLUR * s).round() as usize;
+        #[cfg(windows)]
         let (cw, chh) = (w + 2 * m, h + 2 * m);
+        #[cfg(windows)]
         let mut under = osd::Osd::capture(p.x - m as i32, p.y - m as i32, cw as i32, chh as i32);
+        #[cfg(windows)]
         osd::blur(&mut under, cw, chh, m);
         // the pill's shape, smooth at its round ends
         let mut mask = resvg::tiny_skia::Pixmap::new(w as u32, h as u32).unwrap();
@@ -455,13 +509,25 @@ impl App {
             for y in 0..h {
                 for x in 0..w {
                     let i = (y * w + x) * 4;
-                    let j = ((y + m) * cw + x + m) * 4;
                     let a = mk[i + 3] as f32 / 255.0;
-                    for c in 0..3 {
-                        let v = under[j + c] as f32 * (1.0 - ta) + tint[c] as f32 * ta;
-                        out[i + c] = (v * a).round() as u8;
+                    #[cfg(windows)]
+                    {
+                        let j = ((y + m) * cw + x + m) * 4;
+                        for c in 0..3 {
+                            let v = under[j + c] as f32 * (1.0 - ta) + tint[c] as f32 * ta;
+                            out[i + c] = (v * a).round() as u8;
+                        }
+                        out[i + 3] = mk[i + 3];
                     }
-                    out[i + 3] = mk[i + 3];
+                    // macOS: the blur view under this picture holds the video; the
+                    // tint goes on top at its own alpha
+                    #[cfg(target_os = "macos")]
+                    {
+                        for c in 0..3 {
+                            out[i + c] = (tint[c] as f32 * ta * a).round() as u8;
+                        }
+                        out[i + 3] = (255.0 * ta * a).round() as u8;
+                    }
                 }
             }
         }
@@ -520,6 +586,11 @@ impl App {
         v.cached = (v.cached * 2.0).round() / 2.0;
         let old = std::mem::replace(&mut self.view, v);
         let (nv, idle_now) = (self.view.clone(), idle);
+        #[cfg(target_os = "macos")]
+        {
+            let title = self.video.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            mac_media::update(&title, nv.dur, raw_pos, !nv.paused && !idle_now, nv.speed);
+        }
         self.osd_changes(&old, &nv, idle_now, raw_pos);
     }
 
@@ -579,9 +650,12 @@ impl App {
         p.x < r.left || p.x >= r.right || p.y < r.top || p.y >= r.bottom
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     fn cursor_outside(&self) -> bool {
-        true
+        if let Some(v) = std::env::var_os("ARKVID_TEST_OUTSIDE") {
+            return v == "1";
+        }
+        mac::cursor_outside(self.hwnd)
     }
 
     fn poke(&mut self) {
@@ -628,12 +702,18 @@ impl App {
 
     /// Normal exit: save, and tell the backup to stand down.
     fn quit(&mut self, el: &ActiveEventLoop) {
-        if let Some(g) = &mut self.guard {
+        // taken, so no later tick replaces the backup that just stood down (one did
+        // on the Mac: a new backup saw the window end without "bye")
+        if let Some(mut g) = self.guard.take() {
             g.bye();
         }
         self.side.position = self.view.pos;
         self.save_side();
         self.cfg.volume = self.view.volume;
+        #[cfg(target_os = "macos")]
+        {
+            self.cfg.fullscreen = self.is_fullscreen();
+        }
         self.cfg.save();
         el.exit();
     }
@@ -652,6 +732,10 @@ impl App {
             y: pos.y,
             w: size.width,
             h: size.height,
+            // macOS: winit's is_maximized briefly adds a title bar; read NSWindow isZoomed
+            #[cfg(target_os = "macos")]
+            max: mac::is_zoomed(self.hwnd),
+            #[cfg(not(target_os = "macos"))]
             max: w.map(|w| w.is_maximized()).unwrap_or(false),
             fs: self.is_fullscreen(),
         }
@@ -659,6 +743,7 @@ impl App {
 
     fn on_file_loaded(&mut self) {
         self.forward();
+        self.set("sub-delay", "0");
         self.no_reverse = None;
         let path = self.mpv().get("path").unwrap_or_default();
         // mpv went on to the file we queued as next (entry 1 of its two-entry
@@ -828,7 +913,10 @@ impl App {
         self.set("contrast", &v(c.contrast));
         self.set("saturation", &v(c.saturation));
         self.set("gamma", &v(c.gamma));
-        self.set("lut", if on { &c.lut } else { "" });
+        // mpv's `lut` reads .cube only (a .3dl gave "Missing LUT size", picture unchanged):
+        // a .3dl, and every LUT on the Mac, goes in as a shader below
+        let as_shader = cfg!(target_os = "macos") || c.lut.to_lowercase().ends_with(".3dl");
+        self.set("lut", if on && !as_shader { &c.lut } else { "" });
         let dir = self.shader_dir.to_string_lossy().replace('\\', "/");
         let (props, mut shaders) = filters::apply(&self.side.filter, &dir);
         for (k, val) in props {
@@ -837,6 +925,13 @@ impl App {
         let color_active = on && (c.temperature != 0 || c.shadows != 0 || c.mids != 0 || c.highlights != 0);
         if color_active {
             shaders.push(format!("{dir}/color.glsl"));
+        }
+        // macOS: mpv's "gpu" renderer ignores `lut`; the LUT goes in as a shader, last
+        if on && as_shader && !c.lut.is_empty() {
+            match filters::lut_shader(&c.lut, &self.shader_dir) {
+                Some(p) => shaders.push(p.to_string_lossy().into_owned()),
+                None => self.toast("LUT not loaded: the file is not a 3D .cube or .3dl table."),
+            }
         }
         self.cmd(&["change-list", "glsl-shaders", "clr", ""]);
         for s in &shaders {
@@ -911,8 +1006,17 @@ impl App {
             }
             Act::FPrev => self.step_back(),
             Act::FNext => {
-                self.forward();
-                self.cmd(&["frame-step"]);
+                // the first step after reverse mode follows the seek that leaves it; on
+                // the Mac's mpv it showed the same frame, so it is checked like a back step
+                // Leaving reverse mode, the step is a seek to the next frame: a frame-step
+                // sent with the seek that leaves it jumped 28 frames on Windows (0.8.1 too).
+                let here = self.getf("time-pos");
+                if self.reverse {
+                    let fps = self.getf("container-fps").filter(|f| *f > 0.0).unwrap_or(30.0);
+                    self.forward_to(here.map(|t| t + 1.0 / fps));
+                } else {
+                    self.cmd(&["frame-step"]);
+                }
             }
             Act::Loop => {
                 self.cmd(&["cycle-values", "loop-file", "inf", "no"]);
@@ -977,12 +1081,30 @@ impl App {
         }
     }
 
+    /// The frame on screen, 1:1 at the video's resolution, as PNG (export::snapshot),
+    /// named "<video> HH-MM-SS.mmm.png" in Pictures/ArkVid. Runs on a thread; the
+    /// outcome comes back as a toast.
     fn snapshot(&mut self) {
+        let Some(src) = self.mpv().get("path").filter(|p| !p.is_empty()) else { return };
+        let t = self.getf("time-pos").unwrap_or(0.0);
         let dir = dirs::picture_dir().unwrap_or_else(|| PathBuf::from(".")).join("ArkVid");
         let _ = std::fs::create_dir_all(&dir);
-        self.set("screenshot-dir", &dir.to_string_lossy());
-        self.cmd(&["screenshot", "video"]);
-        self.toast(format!("Snapshot saved to {}", dir.display()));
+        let stem = Path::new(&src).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let ms = (t * 1000.0).round() as u64;
+        let name = format!("{stem} {:02}-{:02}-{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+        let mut out = dir.join(format!("{name}.png"));
+        for i in 2.. {
+            if !out.exists() {
+                break;
+            }
+            out = dir.join(format!("{name} ({i}).png"));
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let r = export::snapshot(Path::new(&src), t, &out).map(|_| out.display().to_string());
+            log(&format!("snapshot: {r:?}"));
+            let _ = proxy.send_event(UserEv::Snapshot(r));
+        });
     }
 
     fn black_bars(&mut self) {
@@ -1080,10 +1202,10 @@ impl App {
             self.reverse = true;
             self.reverse_fresh = true;
         } else {
-            // mpv swallows the first frame-step after the seek into reverse mode
-            if std::mem::take(&mut self.reverse_fresh) {
-                self.cmd(&["frame-step"]);
-            }
+            // Some mpv builds swallow the first frame-step after the seek into reverse
+            // mode, others do not (the Mac's mpv: a blind second step skipped a frame).
+            // So one step, and check_back_step sends another if it did not move.
+            self.step_retry = std::mem::take(&mut self.reverse_fresh);
             self.cmd(&["frame-step"]);
         }
         self.back_expect = Some((here, want, Instant::now()));
@@ -1115,9 +1237,15 @@ impl App {
 
     /// Leave reverse mode (before playing or stepping forward).
     fn forward(&mut self) {
+        let here = self.getf("time-pos");
+        self.forward_to(here);
+    }
+
+    /// Leave reverse mode and show the frame at `to`.
+    fn forward_to(&mut self, to: Option<f64>) {
         if self.reverse {
             // the decoder switch lost the place: playing after steps began at 0:00
-            let here = self.getf("time-pos");
+            let here = to;
             self.set("play-direction", "forward");
             self.set("hwdec", "auto-safe");
             if let Some(t) = here {
@@ -1136,6 +1264,12 @@ impl App {
         let Some((from, want, at)) = self.back_expect else { return };
         let Some(now) = self.getf("time-pos") else { return };
         if (now - from).abs() < 1e-6 {
+            // a swallowed step (see step_back, forward step after reverse): once more
+            if self.step_retry && at.elapsed() > Duration::from_millis(400) {
+                self.step_retry = false;
+                log("step did not move: stepping once more");
+                self.cmd(&["frame-step"]);
+            }
             if at.elapsed() > Duration::from_secs(5) {
                 self.back_expect = None;
             }
@@ -1149,6 +1283,16 @@ impl App {
             self.forward();
             self.cmd(&["seek", &format!("{want:.6}"), "absolute+exact"]);
         }
+    }
+
+    /// Move the subtitles `d` seconds later (negative: earlier). Positive sub-delay
+    /// shows them later. Back to 0 for each new file (on_file_loaded).
+    fn sub_sync(&mut self, d: f64) {
+        let v = ((self.getf("sub-delay").unwrap_or(0.0) + d) * 1000.0).round() / 1000.0;
+        self.set("sub-delay", &format!("{v:.3}"));
+        let ms = (v * 1000.0).round();
+        self.osd(if ms == 0.0 { "Subtitles on time".to_string() } else if ms > 0.0 { format!("Subtitles {ms:.0} ms later") } else { format!("Subtitles {:.0} ms earlier", -ms) }, false);
+        self.pdirty = true;
     }
 
     fn speed_step(&mut self, d: i32) {
@@ -1181,8 +1325,9 @@ impl App {
             style: self.bar.style.to_u8(),
             #[cfg(windows)]
             installed: install::is_installed() || install::running_installed(),
+            // nothing to install on the Mac (drag to Applications): no Install row
             #[cfg(not(windows))]
-            installed: false,
+            installed: true,
             markers: self.side.markers.iter().map(|m| (gfx::fmt_time(m.t), m.name.clone())).collect(),
         }
     }
@@ -1207,7 +1352,7 @@ impl App {
         let width = if level == menu::Level::Speed { 160.0 } else { 232.0 };
         // submenus of choices keep a tick column; the main menu has none
         let ticks = level != menu::Level::Main;
-        let (pm, hits) = panel::render(width, self.bar.scale, hover, &mut self.bar.fonts, &mut self.bar.icons, |ui| {
+        let (pm, hits) = panel::render(width, 0.0, self.bar.scale, hover, &mut self.bar.fonts, &mut self.bar.icons, |ui| {
             for r in &rows {
                 match r {
                     None => ui.sep(),
@@ -1294,11 +1439,30 @@ impl App {
         self.ov[MENU0 as usize + i].present(pm.data(), w, vh, area.x, area.y, 255);
     }
 
+    /// Where a menu at window pixel (x, y) is placed: screen pixels on Windows, window
+    /// pixels on the Mac.
+    fn menu_point(&self, x: i32, y: i32) -> MenuPt {
+        #[cfg(windows)]
+        {
+            let mut p = windows_sys::Win32::Foundation::POINT { x, y };
+            unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(self.hwnd as _, &mut p) };
+            MenuPt { x: p.x, y: p.y }
+        }
+        #[cfg(not(windows))]
+        MenuPt { x, y }
+    }
+
     /// The work area menus must stay inside. ARKVID_TEST_WORK_H shrinks its height (tests
     /// of a small screen).
-    #[cfg(windows)]
-    fn menu_work(x: i32, y: i32) -> menu::Area {
+    fn menu_work(&self, x: i32, y: i32) -> menu::Area {
+        #[cfg(windows)]
         let mut a = Self::work_area(x, y);
+        // macOS: menus are views in the window, so the window is their work area
+        #[cfg(target_os = "macos")]
+        let mut a = {
+            let _ = (x, y);
+            menu::Area { x: 0, y: 0, w: self.size.0 as i32, h: self.size.1 as i32 }
+        };
         if let Some(h) = std::env::var("ARKVID_TEST_WORK_H").ok().and_then(|v| v.parse::<i32>().ok()) {
             a.h = a.h.min(h);
         }
@@ -1306,13 +1470,11 @@ impl App {
     }
 
     /// Right-click: the menu opens down and right of the cursor, inside the screen.
-    #[cfg(windows)]
     fn open_menu(&mut self) {
         self.close_menu();
         self.open_panel(None);
-        let mut p = windows_sys::Win32::Foundation::POINT { x: self.cursor_at.0 as i32, y: self.cursor_at.1 as i32 };
-        unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(self.hwnd as _, &mut p) };
-        let work = Self::menu_work(p.x, p.y);
+        let p = self.menu_point(self.cursor_at.0 as i32, self.cursor_at.1 as i32);
+        let work = self.menu_work(p.x, p.y);
         let (_, w, full_h, hits) = self.draw_menu(menu::Level::Main, None);
         // taller than the screen: as tall as the work area, and it scrolls
         let h = full_h.min(work.h);
@@ -1322,9 +1484,6 @@ impl App {
         self.ov[MENU0 as usize].set_visible(true);
         log(&format!("menu at {x},{y} {w}x{h} of {full_h} for a click at {},{}; work area {:?}", p.x, p.y, work));
     }
-
-    #[cfg(not(windows))]
-    fn open_menu(&mut self) {}
 
     fn close_menu(&mut self) {
         for i in 0..MENU_LEVELS {
@@ -1338,7 +1497,6 @@ impl App {
     }
 
     /// Redraw menu `i` for a new hover, and open or close the submenus it leads to.
-    #[cfg(windows)]
     fn menu_hover_to(&mut self, i: usize, hover: Option<Pw>) {
         if i >= self.menus.len() {
             return;
@@ -1365,7 +1523,7 @@ impl App {
         }
         let (area, scroll) = (self.menus[i].area, self.menus[i].scroll);
         let row_y = self.menus[i].hits.iter().find(|ht| ht.w == Pw::Menu(c)).map(|ht| area.y + ht.r.top() as i32 - scroll).unwrap_or(area.y);
-        let work = Self::menu_work(area.x, area.y);
+        let work = self.menu_work(area.x, area.y);
         let (_, w2, full2, hits2) = self.draw_menu(level2, None);
         let h2 = full2.min(work.h);
         let pad = (8.0 * self.bar.scale).round() as i32;
@@ -1374,9 +1532,6 @@ impl App {
         self.show_menu(keep);
         self.ov[MENU0 as usize + keep].set_visible(true);
     }
-
-    #[cfg(not(windows))]
-    fn menu_hover_to(&mut self, _i: usize, _hover: Option<Pw>) {}
 
     /// The row under window point (x, y) of menu `i`, or the scroll strip there.
     fn menu_hit(&self, i: usize, x: f32, y: f32) -> (Option<Pw>, i32) {
@@ -1508,6 +1663,7 @@ impl App {
         let cut_busy = self.cutter.rx.is_some();
         let subs_results: Vec<(String, String)> = self.subs.results.iter().map(|f| (f.name.clone(), f.lang.clone())).collect();
         let subs_status = self.subs.status.clone();
+        let sub_delay = self.getf("sub-delay").unwrap_or(0.0);
         let edit = self.edit.clone();
         let style = self.bar.style.to_u8();
         let subkey_reason = self.subkey_reason.clone();
@@ -1518,11 +1674,12 @@ impl App {
         #[cfg(not(windows))]
         let can_install = false;
         let (width, build): (f32, Box<dyn Fn(&mut Ui)>) = match open {
-            Open::Act(Act::Speed) => (208.0, Box::new(move |ui: &mut Ui| {
+            // the Mac note says Cmd and Option: wider
+            Open::Act(Act::Speed) => (if cfg!(target_os = "macos") { 256.0 } else { 208.0 }, Box::new(move |ui: &mut Ui| {
                 ui.header("Playback speed", None);
                 let last = (SPEED_STOPS.len() - 1) as f32;
                 ui.slider(Pw::SpeedSlider, "Speed", speed_stop(speed) as f32, 0.0, last, &format!("{speed:.2}\u{00D7}"), false);
-                ui.note("Hold Ctrl 2\u{00D7} \u{00B7} +Shift 4\u{00D7} \u{00B7} +Alt 8\u{00D7}", gfx::S500);
+                ui.note(concat!("Hold ", ctrl!(), " 2\u{00D7} \u{00B7} +Shift 4\u{00D7} \u{00B7} +", alt!(), " 8\u{00D7}"), gfx::S500);
             })),
             Open::SubKey => (360.0, Box::new(move |ui: &mut Ui| {
                 ui.header("Subtitle key", None);
@@ -1537,7 +1694,7 @@ impl App {
                     }
                 }
                 ui.button(Pw::SubKeyGet, "Get a free key at opensubtitles.com", false);
-                ui.field(Pw::SubKeyField, edit.as_deref().unwrap_or(""), "Paste your API key (Ctrl+V)", true);
+                ui.field(Pw::SubKeyField, edit.as_deref().unwrap_or(""), concat!("Paste your API key (", ctrl!(), "+V)"), true);
                 ui.buttons2((Pw::SubKeySave, "Save", true), (Pw::SubKeyLater, "Not now", false));
             })),
             Open::Act(Act::Style) => (264.0, Box::new(move |ui: &mut Ui| {
@@ -1545,7 +1702,7 @@ impl App {
                 ui.item(Pw::BarStyle(0), "Panel", "dark panel", style == 0);
                 ui.item(Pw::BarStyle(1), "Glass", "fade over the video", style == 1);
                 ui.item(Pw::BarStyle(2), "Compact", "one row", style == 2);
-                ui.note("Ctrl+B switches styles too", gfx::S500);
+                ui.note(concat!(ctrl!(), "+B switches styles too"), gfx::S500);
                 ui.sep();
                 ui.item(Pw::CheckUpdates, "Check for updates", concat!("v", env!("CARGO_PKG_VERSION")), false);
                 if can_install {
@@ -1566,9 +1723,17 @@ impl App {
                 for (id, label) in &tracks {
                     ui.item(Pw::SubTrack(*id), label, "", sid == id.to_string());
                 }
+                // the two ways to get a file are one group of buttons, apart from the
+                // track list (a "Load file" row sat flush on the button)
+                // sync: the subtitles' delay, 50 ms a step (also < and >)
+                // the user asked for the words: which way each button moves them
+                let ms = (sub_delay * 1000.0).round();
+                let now = if ms == 0.0 { "Sync: on time".to_string() } else if ms > 0.0 { format!("Sync: subtitles {ms:.0} ms later") } else { format!("Sync: subtitles {:.0} ms earlier", -ms) };
+                ui.note(&now, gfx::S400);
+                ui.buttons2((Pw::SubSyncMinus, "< Earlier 50 ms", false), (Pw::SubSyncPlus, "Later 50 ms >", false));
                 ui.sep();
-                ui.item(Pw::SubLoadFile, "Load file\u{2026}", "", false);
-                ui.button(Pw::SubSearch, "Find online", true);
+                ui.gap(GAP_GROUP);
+                ui.buttons2((Pw::SubLoadFile, "Load file\u{2026}", false), (Pw::SubSearch, "Find online", true));
                 for (i, (name, lang)) in subs_results.iter().enumerate() {
                     ui.item(Pw::SubResult(i), name, lang, false);
                 }
@@ -1650,7 +1815,7 @@ impl App {
             })),
             Open::Act(_) => return,
         };
-        let (pm, hits) = panel::render(width, s, self.phover, &mut self.bar.fonts, &mut self.bar.icons, |ui| build(ui));
+        let (pm, hits) = panel::render(width, panel::PANEL_AIR, s, self.phover, &mut self.bar.fonts, &mut self.bar.icons, |ui| build(ui));
         // test hook: the panel's own picture (screen captures can be covered by other windows)
         if let Some(f) = std::env::var_os("ARKVID_DUMP_PANEL") {
             let _ = pm.save_png(f);
@@ -1708,7 +1873,6 @@ impl App {
             Pw::Menu(_) => {}
             Pw::BarStyle(i) => self.set_bar_style(i),
             Pw::SubKeyGet => {
-                #[cfg(windows)]
                 overlay_win::open_url("https://www.opensubtitles.com/consumers");
             }
             Pw::SubKeyField => {}
@@ -1762,6 +1926,8 @@ impl App {
                 }
             }
             Pw::SubSearch => self.search_subs(false),
+            Pw::SubSyncMinus => self.sub_sync(-0.05),
+            Pw::SubSyncPlus => self.sub_sync(0.05),
             Pw::SubResult(i) => self.download_sub(i),
             Pw::CutMode(m) => {
                 self.cfg.export_mode = m;
@@ -2395,7 +2561,7 @@ impl App {
 
     fn drawer_event(&mut self, k: Kind) {
         self.poke();
-        let ctrl = self.mods.control_key();
+        let ctrl = self.mods.control_key() || self.mods.super_key();
         let shift = self.mods.shift_key();
         let hit = |hits: &[DHit], x: f32, y: f32| hits.iter().find(|h| gfx::inside(&h.r, x, y)).map(|h| h.w);
         match k {
@@ -2564,7 +2730,6 @@ impl App {
                 }
                 // Ctrl+V pastes (an API key is pasted, not typed)
                 Key::Character(c) if ctrl && c.to_lowercase() == "v" => {
-                    #[cfg(windows)]
                     if let (Some(e), Some(t)) = (&mut self.edit, overlay_win::clipboard_text()) {
                         e.push_str(t.trim());
                     }
@@ -2585,8 +2750,13 @@ impl App {
         let drawer_keys = self.drawer && !self.pl.sel.is_empty();
         match key {
             Key::Named(NamedKey::Space) => self.act(Act::Play, false, 0.0),
-            Key::Named(NamedKey::ArrowLeft) => self.cmd(&["seek", "-5"]),
-            Key::Named(NamedKey::ArrowRight) => self.cmd(&["seek", "5"]),
+            // 5 s, Shift 10 s, Ctrl / Cmd 30 s; exact (mpv's default snapped to keyframes:
+            // a 5 s press moved 9 s on a file with 8 s between keyframes)
+            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+                let s = if ctrl { 30 } else if self.mods.shift_key() { 10 } else { 5 };
+                let s = if matches!(key, Key::Named(NamedKey::ArrowLeft)) { -s } else { s };
+                self.cmd(&["seek", &s.to_string(), "relative+exact"]);
+            }
             Key::Named(NamedKey::ArrowUp) => self.cmd(&["add", "volume", "5"]),
             Key::Named(NamedKey::ArrowDown) => self.cmd(&["add", "volume", "-5"]),
             Key::Named(NamedKey::PageUp) => self.act(Act::Prev, false, 0.0),
@@ -2646,8 +2816,12 @@ impl App {
                     self.toast("Added to Up next");
                 }
                 // [ and ] step the speed through the slider's stops (SPEC: Keys)
-                ("[", false) => self.speed_step(-1),
-                ("]", false) => self.speed_step(1),
+                ("[", false) | ("-", false) => self.speed_step(-1),
+                // = is the unshifted + key (the user's choice); + works too
+                ("]", false) | ("=", false) | ("+", false) => self.speed_step(1),
+                // subtitle sync, 50 ms a press: < shows them earlier, > later
+                ("<", false) => self.sub_sync(-0.05),
+                (">", false) => self.sub_sync(0.05),
                 _ => {}
             },
             _ => {}
@@ -2691,12 +2865,27 @@ impl ApplicationHandler<UserEv> for App {
         let window = Arc::new(el.create_window(attrs).expect("window"));
         let hwnd = match window.window_handle().expect("handle").as_raw() {
             RawWindowHandle::Win32(h) => h.hwnd.get(),
+            // the NSView, as mpv's wid takes it
+            #[cfg(target_os = "macos")]
+            RawWindowHandle::AppKit(h) => h.ns_view.as_ptr() as isize,
             _ => panic!("unsupported platform"),
         };
         self.hwnd = hwnd;
         let wid = hwnd.to_string();
         let mut opts = MPV_OPTS.to_vec();
+        #[cfg(windows)]
         opts.push(("wid", &wid));
+        // macOS: mpv draws through the render API into our own layer (mac_video.rs);
+        // the window is forced once that layer exists
+        #[cfg(target_os = "macos")]
+        {
+            let _ = &wid;
+            // media-controls is mpv's Mac video output's; mac_media.rs does it here
+            // osc: mpv's Lua controller; the Mac libmpv is built without Lua, so the
+            // option does not exist (setting it ended the app at start)
+            opts.retain(|(k, _)| !["vo", "force-window", "media-controls", "osc"].contains(k));
+            opts.push(("vo", "libmpv"));
+        }
         let fonts = write_sub_fonts();
         let fonts = fonts.to_string_lossy();
         opts.push(("sub-fonts-dir", &fonts));
@@ -2710,12 +2899,21 @@ impl ApplicationHandler<UserEv> for App {
             opts.push(("input-ipc-server", &ipc));
         }
         let mpv = Arc::new(mpv::Mpv::new(self.dll.as_deref(), &opts).unwrap_or_else(|e| fatal(&e)));
+        #[cfg(target_os = "macos")]
+        {
+            mac_video::attach(&mpv, hwnd).unwrap_or_else(|e| fatal(&e));
+            let p = std::sync::Mutex::new(self.proxy.clone());
+            mac_media::start(Box::new(move |m| {
+                let a: Vec<String> = std::iter::once("arkvid-media".to_string()).chain(m.split(' ').map(String::from)).collect();
+                let _ = p.lock().unwrap().send_event(UserEv::Message(a));
+            }));
+            let _ = mpv.set("force-window", "yes");
+        }
         let p = self.proxy.clone();
         overlay_win::set_wake(Box::new(move || {
             let _ = p.send_event(UserEv::Wake);
         }));
         self.ov = (0..4).map(|i| Overlay::new(hwnd, i)).collect();
-        #[cfg(windows)]
         for i in 0..MENU_LEVELS as u8 {
             self.ov.push(Overlay::new_popup(hwnd, MENU0 + i));
         }
@@ -2726,12 +2924,14 @@ impl ApplicationHandler<UserEv> for App {
         let sz = window.inner_size();
         self.size = (sz.width, sz.height);
         self.bar.scale = window.scale_factor() as f32;
+        // macOS: full screen at the last quit opens full screen (mac-handoff.md, item 11)
+        #[cfg(target_os = "macos")]
+        if self.cfg.fullscreen && self.restore.is_none() {
+            self.fs_at = Some(Instant::now() + Duration::from_millis(500));
+        }
         self.mpv = Some(mpv);
         self.window = Some(window);
-        #[cfg(windows)]
-        {
-            self.osd = Some(osd::Osd::new(hwnd as isize));
-        }
+        self.osd = Some(osd::Osd::new(hwnd as isize));
         let (tx, rx) = spawn_prober(self.dll.clone(), self.proxy.clone());
         self.dur_tx = Some(tx);
         self.dur_rx = Some(rx);
@@ -2788,6 +2988,13 @@ impl ApplicationHandler<UserEv> for App {
                 Some("next") => self.act(Act::Next, false, 0.0),
                 Some("prev") => self.act(Act::Prev, false, 0.0),
                 Some("stop") => self.act(Act::Stop, false, 0.0),
+                Some("pause") => self.set("pause", "yes"),
+                // Control Center's position slider (macOS)
+                Some("seekto") => {
+                    if let Some(t) = a.get(2) {
+                        self.cmd(&["seek", t, "absolute+exact"]);
+                    }
+                }
                 _ => {}
             },
             UserEv::Message(a) => self.test_message(&a),
@@ -2801,6 +3008,24 @@ impl ApplicationHandler<UserEv> for App {
                 }
             }
             UserEv::Wake => {}
+            UserEv::Snapshot(Ok(p)) => self.toast(format!("Snapshot saved to {p}")),
+            UserEv::Snapshot(Err(e)) => self.toast(errors::plain("Snapshot failed", &e)),
+            // the first files Finder sends play here (they launched this window); later
+            // ones open a new window each, as Explorer does (mac-handoff.md, item 12)
+            #[cfg(target_os = "macos")]
+            UserEv::FinderOpen(files) => {
+                log(&format!("finder open {files:?}"));
+                if self.mpv.is_none() {
+                    // before the window: they open with it
+                    self.files.extend(files);
+                } else if self.video.is_none() && self.pl.items.is_empty() && self.restore.is_none() {
+                    self.add_files(files, true);
+                } else if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).arg("--new").args(&files).spawn();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            UserEv::Quit => self.quit(el),
         }
         // No raise here: this ran on every event (400 a second with the mouse over a
         // panel), and each re-stack under the cursor made Windows send a mouse-leave, so
@@ -2826,13 +3051,14 @@ impl ApplicationHandler<UserEv> for App {
                 self.close_menu();
                 self.size = (s.width, s.height);
                 self.place_bar(true);
-                #[cfg(windows)]
                 self.place_osd();
                 self.pdirty = true;
                 self.ddirty = true;
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.bar.scale = scale_factor as f32;
+                #[cfg(target_os = "macos")]
+                mac_video::set_scale(scale_factor);
                 self.place_bar(true);
             }
             WindowEvent::CursorLeft { .. } => self.left_window(),
@@ -2926,6 +3152,12 @@ impl ApplicationHandler<UserEv> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.fs_at.is_some_and(|t| Instant::now() >= t) {
+            self.fs_at = None;
+            log(&format!("start full screen; now {}", self.is_fullscreen()));
+            #[cfg(target_os = "macos")]
+            mac::enter_fullscreen(self.hwnd);
+        }
         // ARKVID_LOG: loop wakes and the slowest one per 5 s, to keep idle cost visible
         let tick = Instant::now();
         {
@@ -2997,7 +3229,6 @@ impl ApplicationHandler<UserEv> for App {
             self.place_drawer();
         }
         self.place_tip();
-        #[cfg(windows)]
         self.place_osd();
         self.menu_scroll_tick();
         // no "playing, so go forward" check here: frame-step unpauses for one frame, and
@@ -3079,11 +3310,23 @@ impl App {
                         "ctrl" => m |= ModifiersState::CONTROL,
                         "shift" => m |= ModifiersState::SHIFT,
                         "alt" => m |= ModifiersState::ALT,
+                        "cmd" => m |= ModifiersState::SUPER,
                         _ => {}
                     }
                 }
                 self.mods = m;
                 self.mods_changed();
+            }
+            // macOS test hook: a click or move at window pixel (x, y), sent through the
+            // window as AppKit events (posted mouse events never reach a background app)
+            #[cfg(target_os = "macos")]
+            Some("arkvid-dump-video") => mac_video::dump_to(a.get(1).map(String::as_str).unwrap_or("")),
+            #[cfg(target_os = "macos")]
+            Some("arkvid-key") => mac::test_key(self.hwnd, a.get(1).map(String::as_str).unwrap_or("")),
+            #[cfg(target_os = "macos")]
+            Some("arkvid-click") => {
+                let n = |i: usize| a.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                mac::test_mouse(self.hwnd, n(1), n(2), a.get(3).map(String::as_str).unwrap_or("left"));
             }
             Some("arkvid-wheel") => {
                 let n: f32 = a.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
@@ -3194,6 +3437,11 @@ fn spawn_prober(dll: Option<PathBuf>, proxy: EventLoopProxy<UserEv>) -> (Sender<
     (tx, orx)
 }
 
+struct MenuPt {
+    x: i32,
+    y: i32,
+}
+
 fn fatal(msg: &str) -> ! {
     show_error(msg);
     std::process::exit(1)
@@ -3208,6 +3456,8 @@ fn show_error(msg: &str) {
         let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
         MessageBoxW(std::ptr::null_mut(), w(msg).as_ptr(), w("ArkVid").as_ptr(), MB_ICONERROR);
     }
+    #[cfg(target_os = "macos")]
+    mac::alert("ArkVid", msg);
 }
 
 /// Write the shader files mpv reads, once per run.
@@ -3333,6 +3583,19 @@ fn main() {
     #[cfg(windows)]
     std::thread::spawn(install::refresh_registration);
     let el = EventLoop::<UserEv>::with_user_event().build().expect("event loop");
+    // macOS: Finder's files for this launch come as an open event during startup,
+    // before the window exists, so the hooks go on as soon as the loop is built
+    #[cfg(target_os = "macos")]
+    {
+        let p = std::sync::Mutex::new(el.create_proxy());
+        mac::hook_open_files(Box::new(move |files| {
+            let _ = p.lock().unwrap().send_event(UserEv::FinderOpen(files));
+        }));
+        let p = std::sync::Mutex::new(el.create_proxy());
+        mac::hook_terminate(Box::new(move || {
+            let _ = p.lock().unwrap().send_event(UserEv::Quit);
+        }));
+    }
     let mut bar = Bar::new();
     bar.style = Style::from_u8(cfg.bar_style);
     let mut pl = Playlist::default();
@@ -3355,6 +3618,7 @@ fn main() {
         cursor_hidden: false,
         reverse: false,
         reverse_fresh: false,
+        step_retry: false,
         play_until: None,
         no_reverse: None,
         back_expect: None,
@@ -3382,7 +3646,6 @@ fn main() {
         expected_next: None,
         tip_act: None,
         toast: None,
-        #[cfg(windows)]
         osd: None,
         osd_msg: None,
         updating: None,
@@ -3408,6 +3671,7 @@ fn main() {
         dur_rx: None,
         dump: std::env::var("ARKVID_DUMP_BAR").ok(),
         dll,
+        fs_at: None,
         cfg,
     };
     ipc::serve(listener, el.create_proxy());

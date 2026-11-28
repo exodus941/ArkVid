@@ -1,6 +1,6 @@
 [package]
 name = "arkvid"
-version = "0.8.1"
+version = "0.8.4"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -36,6 +36,12 @@ windows-sys = { version = "0.59", features = [
 ] }
 winreg = "0.55"
 mslnk = "0.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# AppKit through the Objective-C runtime: interface views, dialogs, Finder events
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSGeometry", "NSObject", "NSEnumerator", "objc2-core-foundation"] }
 
 [build-dependencies]
 embed-manifest = "1.4"

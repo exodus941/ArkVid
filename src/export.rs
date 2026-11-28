@@ -64,6 +64,111 @@ pub struct Stream {
     pub level: i32,
 }
 
+/// A snapshot: the frame shown at `t` (mpv's time-pos), at the video's own resolution,
+/// as a lossless PNG at `out`. Not mpv's screenshot: that crops with the black-bar
+/// crop and stretches non-square pixels (measured: 1280x600 from 1280x720, 853x480
+/// from 720x480); the user wants the stored frame 1:1. 16-bit PNG above 8 bits.
+/// Colours: the stream's matrix and range, or BT.709 above 576 lines when untagged,
+/// as mpv shows it (swscale's untagged default, BT.601, measured 23 dB off mpv).
+pub fn snapshot(src: &Path, t: f64, out: &Path) -> Result<(), String> {
+    let s = probe(src)?;
+    if s.trc == "smpte2084" || s.trc == "arib-std-b67" {
+        return snapshot_hdr(src, t, out, &s);
+    }
+    let matrix = match s.space.as_str() {
+        "bt709" => "bt709",
+        "bt470bg" | "smpte170m" => "bt601",
+        "bt2020nc" | "bt2020c" => "bt2020",
+        _ if s.height > 576 => "bt709",
+        _ => "bt601",
+    };
+    let range = if s.range == "pc" { "pc" } else { "tv" };
+    let deep = ["10", "12", "16"].iter().any(|b| s.pix_fmt.contains(b));
+    let fps = if s.fps > 0.0 { s.fps } else { 30.0 };
+    // a quarter frame early: -ss takes the first frame at or after it, the one shown
+    let ss = (t - 0.25 / fps).max(0.0);
+    let vf = format!(
+        "scale=in_color_matrix={matrix}:in_range={range}:out_range=pc:flags=accurate_rnd+full_chroma_int+bicubic,format={}",
+        if deep { "rgb48be" } else { "rgb24" }
+    );
+    let mut c = cmd("ffmpeg");
+    c.args(["-v", "error", "-y", "-ss", &format!("{ss:.6}"), "-i"]).arg(src);
+    c.args(["-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-vf", &vf, "-c:v", "png"]).arg(out);
+    run(c).map(|_| ())
+}
+
+/// An HDR frame (PQ or HLG) tone-mapped to a normal 8-bit PNG, the user's choice: raw
+/// HDR values look washed out in ordinary viewers. ffmpeg decodes it to 16-bit
+/// BT.2020 RGB; here it becomes light in nits, BT.709 primaries, then a soft roll-off
+/// that keeps HDR reference white (203 nits) near SDR white and fits highlights up
+/// to 1000 nits, and sRGB.
+fn snapshot_hdr(src: &Path, t: f64, out: &Path, s: &Stream) -> Result<(), String> {
+    let (w, h) = (s.width as usize, s.height as usize);
+    let fps = if s.fps > 0.0 { s.fps } else { 30.0 };
+    let ss = (t - 0.25 / fps).max(0.0);
+    let range = if s.range == "pc" { "pc" } else { "tv" };
+    let mut c = cmd("ffmpeg");
+    c.args(["-v", "error", "-ss", &format!("{ss:.6}"), "-i"]).arg(src);
+    c.args(["-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-vf"]);
+    c.arg(format!("scale=in_color_matrix=bt2020:in_range={range}:out_range=pc:flags=accurate_rnd+full_chroma_int+bicubic,format=rgb48le"));
+    c.args(["-f", "rawvideo", "-"]);
+    let o = c.output().map_err(|e| format!("cannot run ffmpeg: {e}"))?;
+    if !o.status.success() || o.stdout.len() < w * h * 6 {
+        return Err("ffmpeg could not decode the frame".into());
+    }
+    let pq = s.trc == "smpte2084";
+    let mut pm = resvg::tiny_skia::Pixmap::new(w as u32, h as u32).ok_or("no image")?;
+    for (px, d) in o.stdout.chunks_exact(6).zip(pm.data_mut().chunks_exact_mut(4)) {
+        let v = |i: usize| u16::from_le_bytes([px[i], px[i + 1]]) as f64 / 65535.0;
+        let lin = [v(0), v(2), v(4)].map(|e| if pq { pq_nits(e) } else { hlg_nits(e) });
+        let rgb = hdr_to_sdr(lin);
+        for k in 0..3 {
+            d[k] = (srgb(rgb[k]) * 255.0).round() as u8;
+        }
+        d[3] = 255;
+    }
+    pm.save_png(out).map_err(|e| format!("cannot write the snapshot: {e}"))
+}
+
+/// PQ (SMPTE ST 2084) signal to nits.
+fn pq_nits(e: f64) -> f64 {
+    let (m1, m2, c1, c2, c3) = (0.1593017578125, 78.84375, 0.8359375, 18.8515625, 18.6875);
+    let p = e.max(0.0).powf(1.0 / m2);
+    10000.0 * ((p - c1).max(0.0) / (c2 - c3 * p)).powf(1.0 / m1)
+}
+
+/// HLG signal to nits on a 1000-nit display (inverse OETF, then the system gamma of 1.2,
+/// applied per channel as an approximation).
+fn hlg_nits(e: f64) -> f64 {
+    let (a, b, c) = (0.17883277, 0.28466892, 0.55991073);
+    let s = if e <= 0.5 { e * e / 3.0 } else { (((e - c) / a).exp() + b) / 12.0 };
+    1000.0 * s.powf(1.2)
+}
+
+/// BT.2020 light in nits to BT.709 light where 1.0 is SDR white.
+fn hdr_to_sdr(l: [f64; 3]) -> [f64; 3] {
+    const WHITE: f64 = 203.0;
+    let x = l.map(|v| v / WHITE);
+    let r = 1.6605 * x[0] - 0.5876 * x[1] - 0.0728 * x[2];
+    let g = -0.1246 * x[0] + 1.1329 * x[1] - 0.0083 * x[2];
+    let b = -0.0182 * x[0] - 0.1006 * x[1] + 1.1187 * x[2];
+    let rgb = [r.max(0.0), g.max(0.0), b.max(0.0)];
+    // on the brightest channel, so hue holds: unchanged up to KNEE, then a soft
+    // roll-off toward 1.0 (white at 203 nits lands at 0.93, 1000 nits at 1.0)
+    const KNEE: f64 = 0.8;
+    let m = rgb[0].max(rgb[1]).max(rgb[2]);
+    if m <= KNEE {
+        return rgb;
+    }
+    let mm = KNEE + (1.0 - KNEE) * (1.0 - (-(m - KNEE) / (1.0 - KNEE)).exp());
+    let k = mm / m;
+    rgb.map(|v| (v * k).min(1.0))
+}
+
+fn srgb(v: f64) -> f64 {
+    if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+}
+
 /// The first video stream's facts.
 pub fn probe(src: &Path) -> Result<Stream, String> {
     let mut c = cmd("ffprobe");

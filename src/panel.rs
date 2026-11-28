@@ -21,6 +21,9 @@ pub enum Pw {
     SubOff,
     SubTrack(i64),
     SubSearch,
+    /// subtitle sync: 50 ms earlier / later
+    SubSyncMinus,
+    SubSyncPlus,
     SubResult(usize),
     SubLoadFile,
     CutMode(u8),
@@ -61,6 +64,8 @@ pub struct Ui<'a> {
     pub y: f32,
     /// the gap the last control left under itself
     pub tail: f32,
+    /// extra space between rows: PANEL_AIR in a panel, 0 in a menu
+    air: f32,
     pub hits: Vec<PHit>,
     pub hover: Option<Pw>,
     pub fonts: &'a mut Fonts,
@@ -69,6 +74,11 @@ pub struct Ui<'a> {
 
 /// Side padding, and the gap between stacked controls (4 px read as crammed).
 const PAD: f32 = 16.0;
+/// From a row's highlight edge to its text.
+const INSET: f32 = 10.0;
+/// Panels (not menus) space their rows this much further apart: the user found the
+/// rows of the speed and subtitle panels cramped.
+pub const PANEL_AIR: f32 = 8.0;
 const GAP: f32 = 8.0;
 const ROW: f32 = 32.0;
 
@@ -113,25 +123,31 @@ impl<'a> Ui<'a> {
             }
         }
         self.y += h;
+        self.y += self.d(self.air);
         self.tail = 0.0;
     }
 
     pub fn sep(&mut self) {
-        let y = self.y + self.d(4.0);
+        let y = self.y + self.d(4.0 + self.air / 2.0);
         let (x0, x1) = (self.x0(), self.x1());
         if let Some(pm) = self.pm.as_mut() {
             fill(pm, rect(x0, y, x1 - x0, self.s.max(1.0)), &paint(LINE, 1.0));
         }
-        self.y += self.d(8.0);
+        self.y += self.d(8.0 + self.air);
         self.tail = 0.0;
+    }
+
+    /// Empty space of `v` design px.
+    pub fn gap(&mut self, v: f32) {
+        self.y += self.d(v);
     }
 
     /// A muted line of text (status, hints).
     pub fn note(&mut self, t: &str, c: u32) {
         let (x0, x1, y) = (self.x0(), self.x1(), self.y);
         let t = self.fonts.fit(t, self.d(12.0), Face::Ui, x1 - x0);
-        self.text(&t, 12.0, Face::Ui, x0, y + self.d(16.0), c);
-        self.y += self.d(24.0);
+        self.text(&t, 12.0, Face::Ui, x0, y + self.d(16.0 + self.air), c);
+        self.y += self.d(24.0 + self.air);
         self.tail = 0.0;
     }
 
@@ -145,14 +161,15 @@ impl<'a> Ui<'a> {
         let h = self.d(ROW);
         let y = self.y;
         let xw = self.d(28.0);
-        let xr = rect(self.w - self.d(4.0) - xw, y, xw, h);
+        let xr = rect(self.w - self.d(PAD) - xw, y, xw, h);
         // the X first, so it wins over its row
         self.hits.push(PHit { w: del, r: xr, slide: None });
         let hot_x = self.hot(del);
         let hot_row = self.hot(id) || hot_x;
+        let hl = rect(self.d(PAD), y, self.w - self.d(2.0 * PAD), h);
         if let Some(pm) = self.pm.as_mut() {
             if hot_row {
-                rrect(pm, rect(self.s * 4.0, y, self.w - self.s * 8.0, h), self.s * 6.0, &paint(PANEL2, 1.0));
+                rrect(pm, hl, self.s * 6.0, &paint(PANEL2, 1.0));
             }
         }
         let c = if hot_x { S100 } else if hot_row { S300 } else { S500 };
@@ -175,7 +192,9 @@ impl<'a> Ui<'a> {
 
     fn item_at(&mut self, id: Pw, label: &str, right: &str, selected: bool, ticks: bool) {
         let h = self.d(ROW);
-        let (x0, x1, y) = (self.d(4.0), self.w - self.d(4.0), self.y);
+        // the highlight spans the content edges, as wide as a separator (the user saw a
+        // wider one reach past the line); the text sits INSET inside it
+        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
         let r = rect(x0, y, x1 - x0, h);
         self.hits.push(PHit { w: id, r, slide: None });
         let hot = self.hot(id);
@@ -186,11 +205,11 @@ impl<'a> Ui<'a> {
         }
         let c = if selected { ACCENT } else if hot { S100 } else { S300 };
         let base = y + self.d(21.0);
-        let rw = if right.is_empty() { 0.0 } else { self.tw(right, 12.0, Face::Mono) + self.d(8.0) };
-        let lx = if ticks { self.d(PAD + 20.0) } else { self.d(PAD) };
-        let label = self.fonts.fit(label, self.d(13.0), Face::Ui, self.x1() - lx - rw);
+        let rw = if right.is_empty() { 0.0 } else { self.tw(right, 12.0, Face::Mono) + self.d(8.0 + INSET) };
+        let lx = if ticks { self.d(PAD + INSET + 20.0) } else { self.d(PAD + INSET) };
+        let label = self.fonts.fit(label, self.d(13.0), Face::Ui, self.x1() - self.d(INSET) - lx - rw.max(0.0));
         if selected {
-            let (sz, cx) = (self.s * 16.0, self.d(PAD + 8.0));
+            let (sz, cx) = (self.s * 16.0, self.d(PAD + INSET + 8.0));
             if let Some(pm) = self.pm.as_mut() {
                 self.icons.draw(pm, CHECK, ACCENT, sz, cx, y + h / 2.0);
             }
@@ -235,10 +254,10 @@ impl<'a> Ui<'a> {
         self.text(label, 12.0, Face::Ui, x0, y + self.d(16.0), if hot { S100 } else { S300 });
         let vw = self.tw(shown, 12.0, Face::Mono);
         self.text(shown, 12.0, Face::Mono, x1 - vw, y + self.d(16.0), S400);
-        let cy = y + self.d(32.0);
+        let cy = y + self.d(32.0 + self.air);
         let th = self.d(4.0);
         let track = rect(x0, cy - th / 2.0, x1 - x0, th);
-        self.hits.push(PHit { w: id, r: rect(x0 - self.d(6.0), y, x1 - x0 + self.d(12.0), self.d(44.0)), slide: Some((min, max, track)) });
+        self.hits.push(PHit { w: id, r: rect(x0 - self.d(6.0), y, x1 - x0 + self.d(12.0), self.d(44.0 + self.air)), slide: Some((min, max, track)) });
         if let Some(pm) = self.pm.as_mut() {
             rrect(pm, track, th, &paint(S600, 1.0));
             let f = ((value - min) / (max - min)).clamp(0.0, 1.0);
@@ -253,7 +272,7 @@ impl<'a> Ui<'a> {
             let kr = self.s * 6.0;
             rrect(pm, rect(vx - kr, cy - kr, kr * 2.0, kr * 2.0), kr, &paint(S100, 1.0));
         }
-        self.y += self.d(44.0);
+        self.y += self.d(44.0 + self.air);
         self.tail = 0.0;
     }
 
@@ -325,6 +344,7 @@ const CHECK: &str = r#"<path d="M5 12.5l4.5 4.5L19 7" fill="none" stroke="C" str
 /// Run `build` to measure, then again to paint on a panel of the measured height.
 pub fn render(
     width_dp: f32,
+    air: f32,
     s: f32,
     hover: Option<Pw>,
     fonts: &mut Fonts,
@@ -332,7 +352,7 @@ pub fn render(
     mut build: impl FnMut(&mut Ui),
 ) -> (Pixmap, Vec<PHit>) {
     let w = (width_dp * s).round();
-    let mut ui = Ui { pm: None, s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons };
+    let mut ui = Ui { pm: None, s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air };
     ui.y = ui.d(8.0);
     build(&mut ui);
     // 16 px under the last control, as at the sides, whatever gap it left
@@ -341,7 +361,7 @@ pub fn render(
     rrect(&mut pm, rect(0.0, 0.0, w, h), s * 12.0, &paint(LINE, 1.0));
     rrect(&mut pm, rect(s, s, w - 2.0 * s, h - 2.0 * s), s * 11.0, &paint(PANEL, 0.97));
     let Ui { fonts, icons, .. } = ui;
-    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons };
+    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air };
     ui.y = ui.d(8.0);
     build(&mut ui);
     (ui.pm.take().unwrap(), ui.hits)

@@ -131,7 +131,7 @@ pub fn run_backup(mut crashes: u32, window_pid: u32) -> Option<Takeover> {
                 log("window ended without saying bye");
                 break;
             }
-            Ok(Some(l)) => match l.as_str() {
+            Ok(Some(l)) => match { hang::heard(); l.as_str() } {
                 "bye" => return None,
                 "stable" => crashes = 0,
                 _ => {
@@ -173,6 +173,9 @@ pub fn run_backup(mut crashes: u32, window_pid: u32) -> Option<Takeover> {
 #[cfg(windows)]
 mod hang {
     use std::ffi::c_void;
+
+    /// Windows asks the window directly (not_responding); lines need no note.
+    pub fn heard() {}
 
     type Hwnd = *mut c_void;
     #[link(name = "user32")]
@@ -251,12 +254,72 @@ mod hang {
     }
 }
 
+/// macOS: the window's main queue sends "alive" each second (Guard::start), also while a
+/// modal panel runs. Two seconds without any line from the window counts as not
+/// answering; HANG_AFTER of that ends it.
 #[cfg(not(windows))]
 mod hang {
-    pub fn not_responding(_pid: u32) -> bool {
-        false
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
     }
-    pub fn dump_and_kill(_pid: u32) {}
+    pub fn heard() {
+        LAST_MS.store(now_ms(), Ordering::Relaxed);
+    }
+    pub fn not_responding(_pid: u32) -> bool {
+        let last = LAST_MS.load(Ordering::Relaxed);
+        last != 0 && now_ms().saturating_sub(last) > 2000
+    }
+    /// Save a sample of every thread as hang-<unix time>.txt (newest 3 kept), then end it.
+    pub fn dump_and_kill(pid: u32) {
+        let dir = crate::config::local_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let secs = now_ms() / 1000;
+        let _ = std::process::Command::new("/usr/bin/sample")
+            .args([&pid.to_string(), "1", "-file"])
+            .arg(dir.join(format!("hang-{secs}.txt")))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let mut dumps: Vec<_> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("hang-") && n.ends_with(".txt")))
+            .collect();
+        dumps.sort();
+        while dumps.len() > 3 {
+            let _ = std::fs::remove_file(dumps.remove(0));
+        }
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe { kill(pid as i32, 9) };
+    }
+}
+
+/// macOS: once a second, the main queue sends "alive" to the backup. A frozen main
+/// thread sends nothing; a modal panel still runs the main queue.
+#[cfg(target_os = "macos")]
+fn alive_from_main_queue(conn: Arc<Mutex<Option<Stream>>>) {
+    extern "C" {
+        static _dispatch_main_q: u8;
+        fn dispatch_async_f(q: *const u8, ctx: *mut std::ffi::c_void, f: extern "C" fn(*mut std::ffi::c_void));
+    }
+    extern "C" fn send(ctx: *mut std::ffi::c_void) {
+        let conn = unsafe { Box::from_raw(ctx as *mut Arc<Mutex<Option<Stream>>>) };
+        if let Some(c) = conn.lock().unwrap().as_mut() {
+            let _ = c.write_all(b"alive\n");
+        };
+    }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let ctx = Box::into_raw(Box::new(conn.clone())) as *mut std::ffi::c_void;
+        unsafe { dispatch_async_f(&_dispatch_main_q, ctx, send) };
+    });
 }
 
 /// The window's end: listens for its backup, keeps one running, and sends it the state.
@@ -282,6 +345,8 @@ impl Guard {
                 *c2.lock().unwrap() = Some(s);
             }
         });
+        #[cfg(target_os = "macos")]
+        alive_from_main_queue(conn.clone());
         let mut g = Guard { conn, child: None, crashes, started: Instant::now(), stable_sent: false, last_spawn: Instant::now(), sent: None };
         g.spawn();
         Some(g)

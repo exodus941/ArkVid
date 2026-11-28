@@ -126,6 +126,8 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 
 ## Subtitles
 
+- Sync: the subtitle panel says in words how far the subtitles run early or late ("Sync: subtitles 100 ms later"), with "< Earlier 50 ms" and "Later 50 ms >" buttons; < and > do the same. Each new file starts on time.
+
 - The user's own key is stored encrypted for their Windows account (DPAPI) as `opensubtitles_key_protected`; a key pasted into `opensubtitles_api_key` is encrypted on the next start. One that cannot be unlocked (another PC or user) is kept as it was, and the built-in key fills in.
 - When the key is refused (401, 403) or its daily limit is used up (406, 429), a panel asks for the user's own key: a button opens opensubtitles.com/consumers, a field takes the pasted key (Ctrl+V), Save stores it in ArkVid.ini and searches again. The automatic search on load asks once a session; a search the user starts always asks.
 - Panels: 16 px side and bottom padding, 8 px between stacked controls.
@@ -140,12 +142,13 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 | Key | Action |
 |---|---|
 | Space | Play / pause |
-| Left / Right | Seek 5 s |
+| Left / Right | Seek 5 s exactly; Shift 10 s, Ctrl / Cmd 30 s |
 | Up / Down, wheel | Volume 5% |
 | , and . | Previous / next frame |
 | Ctrl + wheel | One frame per wheel click |
 | PageUp / PageDown | Previous / next file |
-| [ and ] | Speed down / up 0.25x |
+| [ and ], - and = | Speed down / up one slider step |
+| < and > | Subtitles 50 ms earlier / later |
 | L | A-B loop: set A, set B, clear |
 | K | Marker at the current time |
 | M | Mute |
