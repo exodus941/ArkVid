@@ -360,3 +360,14 @@ pub fn open_url(url: &str) {
 
 /// A borderless Mac window has square corners already.
 pub fn square_corners(_hwnd: isize, _square: bool) {}
+
+/// The Mac window resizes at its own edges.
+pub fn set_bar_edge(_px: i32) {}
+
+pub fn sizing() -> bool {
+    false
+}
+
+/// The Mac keeps the shape with setContentAspectRatio (MacClaude).
+pub fn set_aspect(_a: f32) {}
+pub fn hook_main(_hwnd: isize) {}

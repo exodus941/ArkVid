@@ -11,6 +11,46 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
+/// Picture-in-picture: the bar window's bottom and side edges this many pixels wide
+/// resize the main window (0: off). Handled in the bar's own window procedure, so the
+/// press reaches the system's sizing loop before the bar takes the mouse.
+static BAR_EDGE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The bar started a resize of the main window and it has not ended (it activates
+/// the window, which must not read as a taskbar click).
+static SIZING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static SIZED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// A bar resize runs, or ended under 600 ms ago (its activation can come late).
+pub fn sizing() -> bool {
+    SIZING.load(std::sync::atomic::Ordering::Relaxed)
+        || SIZED_AT.lock().ok().and_then(|t| *t).is_some_and(|t| t.elapsed().as_millis() < 600)
+}
+
+pub fn set_bar_edge(px: i32) {
+    BAR_EDGE.store(px, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The sizing direction (WMSZ_*) of bar pixel (x, y), or 0.
+unsafe fn bar_edge_at(h: HWND, x: i32, y: i32) -> u32 {
+    let e = BAR_EDGE.load(std::sync::atomic::Ordering::Relaxed);
+    if e <= 0 || GetWindowLongPtrW(h, GWLP_USERDATA) != 0 {
+        return 0;
+    }
+    let mut r: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut r);
+    let (l, rt, b) = (x < e, x >= r.right - e, y >= r.bottom - e);
+    match (l, rt, b) {
+        (true, _, true) => WMSZ_BOTTOMLEFT,
+        (_, true, true) => WMSZ_BOTTOMRIGHT,
+        (true, ..) => WMSZ_LEFT,
+        (_, true, _) => WMSZ_RIGHT,
+        (.., true) => WMSZ_BOTTOM,
+        _ => 0,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Move(f32, f32),
@@ -55,6 +95,33 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
     match msg {
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT, // keys stay with the main window
+        WM_SETCURSOR => {
+            let mut p: POINT = std::mem::zeroed();
+            GetCursorPos(&mut p);
+            ScreenToClient(h, &mut p);
+            let id = match bar_edge_at(h, p.x, p.y) {
+                WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => if bar_edge_at(h, p.x, p.y) == WMSZ_BOTTOMLEFT { IDC_SIZENESW } else { IDC_SIZENWSE },
+                WMSZ_LEFT | WMSZ_RIGHT => IDC_SIZEWE,
+                WMSZ_BOTTOM => IDC_SIZENS,
+                _ => IDC_ARROW,
+            };
+            SetCursor(LoadCursorW(std::ptr::null_mut(), id));
+            return 1;
+        }
+        WM_LBUTTONDOWN if bar_edge_at(h, xy(lp).0 as i32, xy(lp).1 as i32) != 0 => {
+            // the system sizes the main window while the button stays down
+            let dir = bar_edge_at(h, xy(lp).0 as i32, xy(lp).1 as i32);
+            let root = GetAncestor(h, GA_ROOT);
+            ReleaseCapture();
+            SIZING.store(true, std::sync::atomic::Ordering::Relaxed);
+            SendMessageW(root, WM_SYSCOMMAND, (SC_SIZE + dir) as WPARAM, lp);
+            SIZING.store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut t) = SIZED_AT.lock() {
+                *t = Some(std::time::Instant::now());
+            }
+            push(h, Kind::Leave);
+            return 0;
+        }
         WM_MOUSEMOVE => {
             let mut t = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -163,6 +230,36 @@ impl Overlay {
             assert!(!hwnd.is_null(), "menu window: error {}", GetLastError());
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, id as isize);
             Overlay { hwnd, shown: false, x: 0, y: 0, w: 0, h: 0, alpha: std::cell::Cell::new(0) }
+        }
+    }
+
+    /// Picture-in-picture's shadow: a click-through layered top-level window that sits
+    /// just under the main window (`below`).
+    pub fn new_shadow() -> Self {
+        unsafe {
+            let inst = GetModuleHandleW(std::ptr::null());
+            let class = wide("ArkVidOverlay");
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                0, 0, 1, 1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                inst,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "shadow window: error {}", GetLastError());
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 99);
+            Overlay { hwnd, shown: false, x: 0, y: 0, w: 0, h: 0, alpha: std::cell::Cell::new(0) }
+        }
+    }
+
+    /// Put this window directly under `main` in the z-order.
+    pub fn below(&self, main: isize) {
+        unsafe {
+            SetWindowPos(self.hwnd, main as HWND, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 
@@ -327,6 +424,53 @@ pub fn open_url(url: &str) {
     use std::os::windows::process::CommandExt;
     // CREATE_NO_WINDOW: no console flashes up
     let _ = std::process::Command::new("cmd").raw_arg(format!("/C start \"\" \"{url}\"")).creation_flags(0x0800_0000).spawn();
+}
+
+/// Picture-in-picture keeps the window at the video's shape while it is resized: the
+/// width over height, as f32 bits (0: free).
+static ASPECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MAIN_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub fn set_aspect(a: f32) {
+    ASPECT.store(if a > 0.0 { a.to_bits() } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Wrap the main window's procedure once, to shape the sizing rect (WM_SIZING).
+pub fn hook_main(hwnd: isize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if MAIN_PROC.load(Relaxed) != 0 {
+        return;
+    }
+    unsafe {
+        let old = SetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC, main_proc as *const () as usize as isize);
+        MAIN_PROC.store(old, Relaxed);
+    }
+}
+
+unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use std::sync::atomic::Ordering::Relaxed;
+    let bits = ASPECT.load(Relaxed);
+    if msg == WM_SIZING && bits != 0 {
+        let a = f32::from_bits(bits) as f64;
+        let r = &mut *(lp as *mut RECT);
+        let (w, hh) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
+        match wp as u32 {
+            // a side edge sets the width; the height follows, from the top
+            WMSZ_LEFT | WMSZ_RIGHT => r.bottom = r.top + (w / a).round() as i32,
+            // the bottom edge sets the height; the width follows, from the left
+            WMSZ_TOP | WMSZ_BOTTOM => r.right = r.left + (hh * a).round() as i32,
+            // a corner: the larger change wins, the opposite corner stays
+            e => {
+                let (nw, nh) = if w / a >= hh { (w, w / a) } else { (hh * a, hh) };
+                let (nw, nh) = (nw.round() as i32, nh.round() as i32);
+                if matches!(e, WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT) { r.left = r.right - nw } else { r.right = r.left + nw }
+                if matches!(e, WMSZ_TOPLEFT | WMSZ_TOPRIGHT) { r.top = r.bottom - nh } else { r.bottom = r.top + nh }
+            }
+        }
+        return 1;
+    }
+    let old: WNDPROC = std::mem::transmute(MAIN_PROC.load(Relaxed));
+    CallWindowProcW(old, h, msg, wp, lp)
 }
 
 /// Square corners on the window (picture-in-picture), or Windows 11's rounded default.

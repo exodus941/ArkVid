@@ -32,13 +32,14 @@ Status: agreed on 2026-11-26. Built on Windows on 2026-11-26; open items are at 
   3. Compact: one 56 px row, the seek bar between the two button groups.
   4. Compact Glass: Compact's row at the foot of Glass's 112 px fade.
 - Always on top (bar button, right-click menu, T): the window stays above other windows. The setting persists.
-- Picture-in-picture (bar button, right-click menu):
-  - The same window turns borderless, with square corners and the system drop shadow, above every other window (games too).
-  - Its first size is a third of the screen each way, at the bottom right. A move or resize is remembered (`pip_rect`).
-  - A press on the video drags the window; the 8 px edges resize it (smallest 520 x 293).
-  - The bar is Compact Glass, shown on hover: Previous, Play, Next, frame back, frame forward, volume; then Restore full view and the time. The seek bar runs flat along the bottom edge, full width, with a round grab knob; the bottom 16 px take the press ("0:37 / 2:49"; a click switches to the remaining time).
-  - No right-click menu. The OSD sits 32 px from the edges.
-  - Restore full view, a double click on the video, a click on the taskbar button, or a focus from outside (Alt+Tab) brings the full window back as it was.
+- Picture-in-picture (bar button, right-click menu, a double right click; the menu the first click opened closes unused):
+  - The same window turns borderless, with square corners and a light shadow (24 px, 25 % at the edge), above every other window (games too).
+  - It keeps the video's shape: a resize from any edge or corner keeps the width over height, so no black bars show. A new video with another shape keeps the window's larger side.
+  - Its first size is a third of the screen's width (a third of its height for a tall video), at the bottom right. A move or resize is remembered (`pip_rect`): the next one opens at the same gaps from the screen corner it was nearest, with the same larger side as the video's longer side. Example: 640x360 at 40 px from the right and 60 from the bottom opens a 4:3 video at 640x480 and a 9:16 one at 360x640, at those gaps.
+  - A click on the video plays or pauses. A press that moves 4 px drags the window; the 8 px edges resize it (smallest 560 x 315).
+  - The bar is Glass, shown on hover: the seek track across the top; Previous, Play, Next, frame back, frame forward, volume; then Subtitles (steps through the tracks and off), Restore full view and the time ("0:37 / 2:49"; a click switches to the remaining time). The bar's bottom and side 6 px resize the window.
+  - No right-click menu. The OSD is three quarters size (36 px tall, 13.5 px text) and sits 16 px from the edges. Text too wide for the window ends in "…"; the pill stays one line.
+  - Restore full view, a double click (left or right) on the video, a click on the taskbar button, or a focus from outside (Alt+Tab) brings the full window back as it was.
 - The bar shows while the cursor is near the bottom (the bar plus one bar height above) and hides at once when it moves above. It also hides 2 s after the mouse stops, unless the cursor is on the bar.
 
 ### Bottom bar buttons

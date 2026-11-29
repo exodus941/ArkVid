@@ -127,11 +127,11 @@ enum Item {
     Time,
 }
 
-/// Picture-in-picture's bar: previous, play, next, frame steps, volume; Restore Full View and the time.
+/// Picture-in-picture's bar (Glass): previous, play, next, frame steps, volume; subtitles, Restore Full View and the time.
 const PIP_LEFT: &[Item] = &[Item::Btn(Act::Prev), Item::Play, Item::Btn(Act::Next), Item::Btn(Act::FPrev), Item::Btn(Act::FNext), Item::Vol];
-const PIP_RIGHT: &[Item] = &[Item::Btn(Act::Pip), Item::Time];
+const PIP_RIGHT: &[Item] = &[Item::Btn(Act::Sub), Item::Btn(Act::Pip), Item::Time];
 /// Picture-in-picture's smallest window width in design px: its bar fits (pip_fit_tests).
-pub const PIP_MIN_W: f32 = 520.0;
+pub const PIP_MIN_W: f32 = 560.0;
 
 const LEFT: &[Item] = &[
     Item::Btn(Act::Open), Item::Btn(Act::Stop), Item::Btn(Act::Prev), Item::Play, Item::Btn(Act::Next), Item::Sep,
@@ -216,7 +216,26 @@ impl Bar {
     }
 
     pub fn height_px(&self) -> u32 {
-        (self.style.height() * self.scale).round() as u32
+        (self.shown().height() * self.scale).round() as u32
+    }
+
+    /// The style drawn: Compact and Compact Glass give way to Panel and Glass when the
+    /// window leaves their seek track under 48 px between the button groups. The
+    /// chosen style stays as it is.
+    pub fn shown(&self) -> Style {
+        let fallback = match self.style {
+            Style::Compact => Style::Panel,
+            Style::CompactGlass => Style::Glass,
+            other => return other,
+        };
+        if self.pip {
+            return self.style;
+        }
+        let s = self.scale;
+        let gap = 4.0 * s;
+        let sum = |items: &[Item]| items.iter().map(|it| self.item_w_st(it, self.style) * s + gap).sum::<f32>() - gap;
+        let room = self.width - 2.0 * 16.0 * s - sum(LEFT) - sum(RIGHT) - 2.0 * (gap + 8.0 * s);
+        if room < 48.0 * s { fallback } else { self.style }
     }
 
     /// Markers win over the seek track they sit on.
@@ -240,7 +259,11 @@ impl Bar {
     }
 
     fn item_w(&self, it: &Item) -> f32 {
-        let play = if self.style == Style::Panel { 40.0 } else { 32.0 };
+        self.item_w_st(it, self.shown())
+    }
+
+    fn item_w_st(&self, it: &Item, st: Style) -> f32 {
+        let play = if st == Style::Panel { 40.0 } else { 32.0 };
         match it {
             Item::Btn(_) => 32.0,
             Item::Play => play,
@@ -260,10 +283,11 @@ impl Bar {
         let s = self.scale;
         let w = self.width.max(1.0);
         let h = self.height_px() as f32;
+        let st = self.shown();
         let mut pm = Pixmap::new(w as u32, h as u32).unwrap();
         self.hits.clear();
 
-        match self.style {
+        match st {
             Style::Panel | Style::Compact => {
                 fill(&mut pm, rect(0.0, 0.0, w, h), &paint(PANEL, 0.88));
                 fill(&mut pm, rect(0.0, 0.0, w, s.round().max(1.0)), &paint(LINE, 1.0));
@@ -283,12 +307,10 @@ impl Bar {
             }
         }
 
-        let (seek_cy, row_cy) = match self.style {
+        let (seek_cy, row_cy) = match st {
             Style::Panel => (20.0, 56.0),
             Style::Glass => (44.0, 80.0),
             Style::Compact => (28.0, 28.0),
-            // picture-in-picture lifts the row: its seek bar runs along the bottom edge
-            Style::CompactGlass if self.pip => (0.0, 72.0),
             Style::CompactGlass => (84.0, 84.0),
         };
         let pad = 16.0 * s;
@@ -313,7 +335,7 @@ impl Bar {
             x += iw + gap;
         }
 
-        let (sx0, sx1) = match self.style {
+        let (sx0, sx1) = match st {
             Style::Compact | Style::CompactGlass => (left_end + gap + 8.0 * s, right_start - gap - 8.0 * s),
             _ => (pad, w - pad),
         };
@@ -321,10 +343,8 @@ impl Bar {
         // when they do not fit). Compact at a narrow window has no room at all between
         // its button groups (negative at 1048 px), so there the track becomes a line
         // across the bar's top edge, clear of every button.
-        if self.pip {
-            self.draw_seek_pip(&mut pm, w, h, v);
-        } else if matches!(self.style, Style::Compact | Style::CompactGlass) && sx1 - sx0 < 48.0 * s {
-            self.draw_seek_line(&mut pm, pad, w - pad, v);
+        if matches!(st, Style::Compact | Style::CompactGlass) && sx1 - sx0 < 48.0 * s {
+            self.draw_seek_line(&mut pm, pad, w - pad, 4.0 * s, v);
         } else {
             self.draw_seek(&mut pm, sx0, sx1, seek_cy * s, v);
         }
@@ -332,32 +352,13 @@ impl Bar {
     }
 
     /// The seek track as a thin line along the top edge, without times (Compact, narrow).
-    /// Picture-in-picture's seek bar: flat and full width on the bottom edge, square
-    /// ends, with a round grab knob at the position; the bottom 16 px take the press.
-    fn draw_seek_pip(&mut self, pm: &mut Pixmap, w: f32, h: f32, v: &View) {
+    fn draw_seek_line(&mut self, pm: &mut Pixmap, x0: f32, x1: f32, top: f32, v: &View) {
         let s = self.scale;
         let th = 4.0 * s;
-        let tr = rect(0.0, h - th, w, th);
-        self.seek_track = tr;
-        self.hits.push(Hit { act: Act::Seek, r: rect(0.0, h - 16.0 * s, w, 16.0 * s) });
-        let pos = v.drag_seek.unwrap_or(v.pos);
-        let f = if v.dur > 0.0 { (pos / v.dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
-        fill(pm, tr, &paint(S600, 1.0));
-        fill(pm, rect(0.0, tr.top(), w * f, th), &paint(ACCENT_FILL, 1.0));
-        // the knob: 12 px, grows to 14 on hover or drag, inside the bar's bottom edge
-        let kr = if v.hover == Some(Act::Seek) || v.drag_seek.is_some() { 7.0 } else { 6.0 } * s;
-        let kx = (w * f).clamp(kr, w - kr);
-        let ky = h - th / 2.0 - (kr - th / 2.0).max(0.0);
-        rrect(pm, rect(kx - kr, ky - kr, kr * 2.0, kr * 2.0), kr, &paint(S100, 1.0));
-    }
-
-    fn draw_seek_line(&mut self, pm: &mut Pixmap, x0: f32, x1: f32, v: &View) {
-        let s = self.scale;
-        let th = 4.0 * s;
-        let tr = rect(x0, 4.0 * s, x1 - x0, th);
+        let tr = rect(x0, top, x1 - x0, th);
         self.seek_track = tr;
         // the hit band stays above the buttons (they start 12 px down)
-        self.hits.push(Hit { act: Act::Seek, r: rect(x0, 0.0, x1 - x0, 10.0 * s) });
+        self.hits.push(Hit { act: Act::Seek, r: rect(x0, (top - 4.0 * s).max(0.0), x1 - x0, 10.0 * s) });
         let pos = v.drag_seek.unwrap_or(v.pos);
         let f = if v.dur > 0.0 { (pos / v.dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
         rrect(pm, tr, th, &paint(S600, 1.0));
@@ -444,7 +445,7 @@ impl Bar {
                 let r = rect(x, cy - iw / 2.0, iw, iw);
                 self.hits.push(Hit { act: Act::Play, r });
                 let playing = !v.paused;
-                let (fg, isz) = if self.style == Style::Panel {
+                let (fg, isz) = if self.shown() == Style::Panel {
                     let a = 0.92 + 0.08 * v.hot(Act::Play);
                     rrect(pm, r, iw, &paint(S100, a));
                     (PANEL, 20.0)
@@ -491,7 +492,7 @@ impl Bar {
     }
 
     fn fg(&self) -> u32 {
-        if matches!(self.style, Style::Glass | Style::CompactGlass) { S100 } else { S300 }
+        if matches!(self.shown(), Style::Glass | Style::CompactGlass) { S100 } else { S300 }
     }
 
     fn btn_bg(&self, pm: &mut Pixmap, r: Rect, a: Act, on: bool, v: &View) {
@@ -578,7 +579,7 @@ mod pip_fit_tests {
     fn pip_bar_fits_smallest_window() {
         for s in [1.0f32, 1.5] {
             let mut b = Bar::new();
-            b.style = Style::CompactGlass;
+            b.style = Style::Glass;
             b.pip = true;
             b.scale = s;
             b.width = PIP_MIN_W * s;
@@ -612,6 +613,32 @@ mod icon_tests {
                 let ink = pm.pixels().iter().filter(|p| p.alpha() > 128).count();
                 assert!(ink > 20, "{a:?} alt {alt}: {ink} px");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    /// Compact and Compact Glass draw as Panel and Glass where their track would be
+    /// under 48 px, and as themselves where it fits; the chosen style stays.
+    #[test]
+    fn compact_falls_back_when_narrow() {
+        for (chosen, fallback) in [(Style::Compact, Style::Panel), (Style::CompactGlass, Style::Glass)] {
+            let mut b = Bar::new();
+            b.style = chosen;
+            b.scale = 1.0;
+            b.width = 1200.0;
+            assert_eq!(b.shown(), fallback, "{chosen:?} at 1200");
+            assert_eq!(b.height_px() as f32, fallback.height());
+            b.draw(&View { dur: 100.0, ..Default::default() });
+            assert_eq!(b.style, chosen);
+            b.width = 2400.0;
+            assert_eq!(b.shown(), chosen, "{chosen:?} at 2400");
+            b.pip = true;
+            b.width = 600.0;
+            assert_eq!(b.shown(), chosen, "{chosen:?} in picture-in-picture");
         }
     }
 }

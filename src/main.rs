@@ -91,8 +91,45 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, W
 #[derive(Clone, Copy)]
 struct PipBack {
     maximized: bool,
+    /// the window's place and size when not maximized or fullscreen
+    rect: Option<(i32, i32, u32, u32)>,
     fullscreen: bool,
     style: Style,
+}
+
+/// Picture-in-picture's size for a larger side `long` and a video shape `aspect`.
+fn pip_shape(long: u32, aspect: f32) -> (u32, u32) {
+    if aspect >= 1.0 {
+        (long, (long as f32 / aspect).round() as u32)
+    } else {
+        ((long as f32 * aspect).round() as u32, long)
+    }
+}
+
+/// The screen (x, y, w, h) holding the centre of `r`, or the window's own.
+fn monitor_of(w: &Window, r: (i32, i32, u32, u32)) -> (i32, i32, u32, u32) {
+    let (cx, cy) = (r.0 + r.2 as i32 / 2, r.1 + r.3 as i32 / 2);
+    w.available_monitors()
+        .find(|m| {
+            let (p, s) = (m.position(), m.size());
+            cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
+        })
+        .or_else(|| w.current_monitor())
+        .map(|m| (m.position().x, m.position().y, m.size().width, m.size().height))
+        .unwrap_or((0, 0, 1920, 1080))
+}
+
+/// Where a picture-in-picture window of `size` goes so that it keeps `old`'s gaps to
+/// the screen corner `old` was nearest (by its centre); kept on the screen.
+fn pip_anchor(mon: (i32, i32, u32, u32), old: (i32, i32, u32, u32), size: (u32, u32)) -> (i32, i32) {
+    let (mx, my, mw, mh) = (mon.0, mon.1, mon.2 as i32, mon.3 as i32);
+    let (ox, oy, ow, oh) = (old.0, old.1, old.2 as i32, old.3 as i32);
+    let (nw, nh) = (size.0 as i32, size.1 as i32);
+    let right = ox + ow / 2 > mx + mw / 2;
+    let bottom = oy + oh / 2 > my + mh / 2;
+    let x = if right { mx + mw - (mx + mw - (ox + ow)) - nw } else { ox };
+    let y = if bottom { my + mh - (my + mh - (oy + oh)) - nh } else { oy };
+    (x.clamp(mx, (mx + mw - nw).max(mx)), y.clamp(my, (my + mh - nh).max(my)))
 }
 
 /// A remembered picture-in-picture rect still lies mostly on some screen.
@@ -237,8 +274,15 @@ const IDLE_HIDE: Duration = Duration::from_millis(2000);
 /// The speed hold starts after the keys are held alone this long.
 /// Tooltips fade in and out over 125 ms.
 const TIP_FADE: f32 = 0.125;
+/// Picture-in-picture's shadow: width in design px and opacity at the window's edge.
+#[cfg(windows)]
+const PIP_SHADOW_PX: f32 = 24.0;
+#[cfg(windows)]
+const PIP_SHADOW_ALPHA: f32 = 0.25;
+/// The OSD's size in picture-in-picture, against the full window's.
+const PIP_OSD_SCALE: f32 = 0.75;
 /// The OSD's distance from picture-in-picture's top left edges, in design px.
-const PIP_OSD_MARGIN: f32 = 32.0;
+const PIP_OSD_MARGIN: f32 = 16.0;
 const HOLD_DELAY: Duration = Duration::from_millis(250);
 const TIP_DELAY: Duration = Duration::ZERO;
 
@@ -386,8 +430,14 @@ struct App {
     pip_since: Instant,
     pip_focus: Option<Instant>,
     pip_moved: bool,
+    /// the video shape picture-in-picture keeps
+    pip_aspect: f32,
+    #[cfg(windows)]
+    shadow: Option<Overlay>,
     /// where a press on the picture-in-picture video went down, until it drags
     pip_press: Option<(f64, f64)>,
+    /// the last right click, for a double right click
+    last_right: Option<Instant>,
     /// what sub-ass-override is set to now ("scale" is mpv's default)
     sub_override_now: &'static str,
     /// the video height and elevation sub-pos was last set for
@@ -603,6 +653,8 @@ impl App {
         // picture-in-picture has no frame around it: the OSD sits further in
         let margin = if self.pip.is_some() { PIP_OSD_MARGIN } else { osd::MARGIN };
         let p = self.menu_point((margin * s).round() as i32, (margin * s).round() as i32);
+        // picture-in-picture's pill is three quarters size: 36 px tall, 13.5 px text
+        let s = if self.pip.is_some() { s * PIP_OSD_SCALE } else { s };
         // a message over video redraws at most 30 times a second (the video under it
         // moves); the idle hint sits over black and redraws only when it changes
         let fa = (fade * 255.0).round() as u8;
@@ -759,24 +811,31 @@ impl App {
         if self.drawer {
             self.toggle_drawer();
         }
-        let back = PipBack { maximized: w.is_maximized(), fullscreen: w.fullscreen().is_some(), style: self.bar.style };
+        let rect = w.outer_position().ok().map(|p| (p.x, p.y, w.inner_size().width, w.inner_size().height));
+        let back = PipBack { maximized: w.is_maximized(), rect, fullscreen: w.fullscreen().is_some(), style: self.bar.style };
+        log(&format!("picture-in-picture from maximized {} fullscreen {} rect {:?}", back.maximized, back.fullscreen, back.rect));
         w.set_fullscreen(None);
         w.set_maximized(false);
         w.set_min_inner_size(Some(LogicalSize::new(ui::PIP_MIN_W as f64, ui::PIP_MIN_W as f64 * 9.0 / 16.0)));
         w.set_decorations(false);
         w.set_window_level(WindowLevel::AlwaysOnTop);
         overlay_win::square_corners(self.hwnd, true);
-        // a borderless window gets the system's drop shadow back
-        #[cfg(windows)]
-        {
-            use winit::platform::windows::WindowExtWindows;
-            w.set_undecorated_shadow(true);
-        }
+        // the window takes the video's shape: no black bars
+        let aspect = self.video_aspect();
+        self.pip_aspect = aspect;
+        overlay_win::set_aspect(aspect);
         let (x, y, pw, ph) = match self.cfg.pip_rect.filter(|r| pip_on_screen(&w, *r)) {
-            Some(r) => r,
+            // the remembered size's larger side stays; the other follows the video
+            // at the same gaps from the screen corner it was nearest
+            Some((x, y, rw, rh)) => {
+                let (pw, ph) = pip_shape(rw.max(rh), aspect);
+                let (nx, ny) = pip_anchor(monitor_of(&w, (x, y, rw, rh)), (x, y, rw, rh), (pw, ph));
+                (nx, ny, pw, ph)
+            }
             None => {
                 let (mx, my, mw, mh) = w.current_monitor().map(|m| (m.position().x, m.position().y, m.size().width, m.size().height)).unwrap_or((0, 0, 1920, 1080));
-                let (pw, ph) = (mw / 3, mh / 3);
+                // a third of the screen's width (or of its height, for a tall video)
+                let (pw, ph) = if aspect >= 1.0 { (mw / 3, (mw as f32 / 3.0 / aspect).round() as u32) } else { (((mh as f32 / 3.0) * aspect).round() as u32, mh / 3) };
                 let gap = (24.0 * self.bar.scale) as i32;
                 (mx + mw as i32 - pw as i32 - gap, my + mh as i32 - ph as i32 - gap * 3, pw, ph)
             }
@@ -786,8 +845,10 @@ impl App {
         self.pip = Some(back);
         self.pip_since = Instant::now();
         self.pip_focus = None;
-        self.bar.style = Style::CompactGlass;
+        self.bar.style = Style::Glass;
         self.bar.pip = true;
+        overlay_win::set_bar_edge((6.0 * self.bar.scale).round() as i32);
+        self.place_shadow();
         self.place_bar(true);
         log(&format!("picture-in-picture at {x},{y} {pw}x{ph}"));
     }
@@ -802,6 +863,11 @@ impl App {
             w.set_decorations(true);
             w.set_min_inner_size(Some(LogicalSize::new(1200.0, 540.0)));
             w.set_minimized(false);
+            // the window's own size first, then maximized or fullscreen over it
+            if let Some((x, y, rw, rh)) = back.rect.filter(|_| !back.maximized && !back.fullscreen) {
+                let _ = w.request_inner_size(PhysicalSize::new(rw, rh));
+                w.set_outer_position(PhysicalPosition::new(x, y));
+            }
             w.set_maximized(back.maximized);
             if back.fullscreen {
                 w.set_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -811,8 +877,57 @@ impl App {
         self.apply_on_top();
         self.bar.style = back.style;
         self.bar.pip = false;
+        overlay_win::set_bar_edge(0);
+        overlay_win::set_aspect(0.0);
+        #[cfg(windows)]
+        if let Some(sh) = self.shadow.as_mut() {
+            sh.set_visible(false);
+        }
         self.place_bar(true);
         log("picture-in-picture ended");
+    }
+
+    /// The video's display shape (width over height), 16:9 with no video.
+    fn video_aspect(&self) -> f32 {
+        match (self.getf("dwidth"), self.getf("dheight")) {
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w / h) as f32,
+            _ => 16.0 / 9.0,
+        }
+    }
+
+    /// Picture-in-picture's shadow: black, 24 px wide, 25 % at the window's edge and
+    /// fading to nothing (half the width and opacity of Windows' own).
+    fn place_shadow(&mut self) {
+        #[cfg(windows)]
+        {
+            let Some(w) = self.window.clone() else { return };
+            if self.pip.is_none() || w.is_minimized() == Some(true) {
+                return;
+            }
+            let (Ok(p), sz) = (w.outer_position(), w.outer_size()) else { return };
+            let r = (PIP_SHADOW_PX * self.bar.scale).round() as i32;
+            let (ww, wh) = (sz.width as i32, sz.height as i32);
+            let (sw, sh) = (ww + 2 * r, wh + 2 * r);
+            if sw <= 0 || sh <= 0 {
+                return;
+            }
+            let mut px = vec![0u8; (sw * sh * 4) as usize];
+            for y in 0..sh {
+                let dy = if y < r { r - y } else if y >= r + wh { y - (r + wh) + 1 } else { 0 };
+                for x in 0..sw {
+                    let dx = if x < r { r - x } else if x >= r + ww { x - (r + ww) + 1 } else { 0 };
+                    let d = ((dx * dx + dy * dy) as f32).sqrt() / r as f32;
+                    let k = (1.0 - d).max(0.0);
+                    let a = (PIP_SHADOW_ALPHA * k * k * 255.0).round() as u8;
+                    px[((y * sw + x) * 4 + 3) as usize] = a;
+                }
+            }
+            let main = self.hwnd;
+            let sh_win = self.shadow.get_or_insert_with(Overlay::new_shadow);
+            sh_win.present(&px, sw, sh, p.x - r, p.y - r, 255);
+            sh_win.set_visible(true);
+            sh_win.below(main);
+        }
     }
 
     /// Remember where the picture-in-picture window is, for the next time.
@@ -1197,6 +1312,14 @@ impl App {
 
     fn act(&mut self, a: Act, right: bool, x: f32) {
         match a {
+            // picture-in-picture has no room for the subtitle panel: the button steps
+            // through the tracks and off
+            Act::Sub if self.pip.is_some() => {
+                self.cmd(&["cycle", "sub"]);
+                let sid = self.mpv().get("sid").unwrap_or_default();
+                let name = if sid == "no" || sid.is_empty() { "Subtitles off".to_string() } else { format!("Subtitles: track {sid}") };
+                self.osd(name, false);
+            }
             Act::Stop => {
                 self.save_side();
                 self.cmd(&["stop"]);
@@ -1733,6 +1856,27 @@ impl App {
     }
 
     /// Right-click: the menu opens down and right of the cursor, inside the screen.
+    /// A right click within 400 ms of the last one: close the menu unused and go into
+    /// picture-in-picture, or in it, back to the full window (as a double left click).
+    /// Returns whether it did.
+    fn right_double(&mut self) -> bool {
+        let now = Instant::now();
+        if self.last_right.is_some_and(|t| now - t < Duration::from_millis(400)) {
+            self.last_right = None;
+            self.close_menu();
+            if self.pip.is_some() {
+                log("picture-in-picture double right click: back to the full window");
+                self.exit_pip();
+            } else {
+                log("double right click: picture-in-picture");
+                self.enter_pip();
+            }
+            return true;
+        }
+        self.last_right = Some(now);
+        false
+    }
+
     fn open_menu(&mut self) {
         // no right-click menu in picture-in-picture
         if self.pip.is_some() {
@@ -1852,6 +1996,8 @@ impl App {
                 }
             }
             Kind::Leave => self.menu_scrolling = None,
+            // a second right click soon after the one that opened the menu: picture-in-picture
+            Kind::Down(_, _, true) if self.right_double() => {}
             Kind::Up(x, y) => {
                 if let (Some(Pw::Menu(c)), _) = self.menu_hit(i, x, y) {
                     if let Some(item) = menu::Item::from_code(c) {
@@ -3781,6 +3927,7 @@ impl ApplicationHandler<UserEv> for App {
             _ => panic!("unsupported platform"),
         };
         self.hwnd = hwnd;
+        overlay_win::hook_main(hwnd);
         let wid = hwnd.to_string();
         let mut opts = MPV_OPTS.to_vec();
         #[cfg(windows)]
@@ -3989,6 +4136,7 @@ impl ApplicationHandler<UserEv> for App {
                 self.place_osd();
                 if self.pip.is_some() {
                     self.pip_moved = true;
+                    self.place_shadow();
                 }
             }
             // a click on the taskbar button minimizes the picture-in-picture window:
@@ -4000,6 +4148,7 @@ impl ApplicationHandler<UserEv> for App {
             WindowEvent::Resized(s) => {
                 if self.pip.is_some() {
                     self.pip_moved = true;
+                    self.place_shadow();
                 }
                 self.close_menu();
                 self.size = (s.width, s.height);
@@ -4058,7 +4207,9 @@ impl ApplicationHandler<UserEv> for App {
                 }
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
-                self.open_menu();
+                if !self.right_double() {
+                    self.open_menu();
+                }
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if !self.menus.is_empty() => {
                 self.close_menu();
@@ -4066,7 +4217,7 @@ impl ApplicationHandler<UserEv> for App {
             WindowEvent::Focused(false) => self.close_menu(),
             // picture-in-picture took the focus with no click in it (its taskbar button,
             // Alt+Tab): the full window comes back, unless a click follows at once
-            WindowEvent::Focused(true) if self.pip.is_some() && self.pip_since.elapsed() > Duration::from_millis(700) => {
+            WindowEvent::Focused(true) if self.pip.is_some() && self.pip_since.elapsed() > Duration::from_millis(700) && !overlay_win::sizing() => {
                 self.pip_focus = Some(Instant::now());
             }
             // picture-in-picture: the video drags the window, its edges resize it
@@ -4078,6 +4229,10 @@ impl ApplicationHandler<UserEv> for App {
                     self.last_click = None;
                     log("picture-in-picture double click: back to the full window");
                     self.exit_pip();
+                    // undo the first click's play or pause
+                    if !(self.video.is_none() && self.view.dur <= 0.0) {
+                        self.act(Act::Play, false, 0.0);
+                    }
                     return;
                 }
                 self.last_click = Some(now);
@@ -4092,8 +4247,11 @@ impl ApplicationHandler<UserEv> for App {
                     None => self.pip_press = Some(self.cursor_at),
                 }
             }
+            // a click that did not drag plays or pauses
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } if self.pip.is_some() => {
-                self.pip_press = None;
+                if self.pip_press.take().is_some() && !(self.video.is_none() && self.view.dur <= 0.0) {
+                    self.act(Act::Play, false, 0.0);
+                }
             }
             WindowEvent::MouseInput { button: MouseButton::Right, .. } if self.pip.is_some() => {}
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
@@ -4230,9 +4388,32 @@ impl ApplicationHandler<UserEv> for App {
         }
         // picture-in-picture: focus with no click brings the full window back; a moved
         // or resized window is remembered
+        // a resize from the bar's edge activates the window too: not a taskbar click
+        if overlay_win::sizing() {
+            self.pip_focus = None;
+        }
         if self.pip_focus.is_some_and(|t| t.elapsed() > Duration::from_millis(250)) {
             log("picture-in-picture focused from outside: back to the full window");
             self.exit_pip();
+        }
+        // a new video with another shape: the larger side stays, the other follows
+        if self.pip.is_some() {
+            let a = self.video_aspect();
+            if (a - self.pip_aspect).abs() > 0.002 {
+                self.pip_aspect = a;
+                overlay_win::set_aspect(a);
+                if let Some(w) = self.window.clone() {
+                    let s = w.inner_size();
+                    let (pw, ph) = pip_shape(s.width.max(s.height), a);
+                    let _ = w.request_inner_size(PhysicalSize::new(pw, ph));
+                    // it keeps its gaps to the nearest screen corner
+                    if let Ok(p) = w.outer_position() {
+                        let old = (p.x, p.y, s.width, s.height);
+                        let (x, y) = pip_anchor(monitor_of(&w, old), old, (pw, ph));
+                        w.set_outer_position(PhysicalPosition::new(x, y));
+                    }
+                }
+            }
         }
         if self.pip_moved && self.pip.is_some() && self.drag.is_none() {
             self.pip_moved = false;
@@ -4725,6 +4906,10 @@ fn main() {
         pip_focus: None,
         pip_moved: false,
         pip_press: None,
+        pip_aspect: 0.0,
+        #[cfg(windows)]
+        shadow: None,
+        last_right: None,
         sub_override_now: "scale",
         sub_pos_key: (0, 0),
         sub_drag: None,
@@ -4804,5 +4989,26 @@ mod tip_tests {
         assert_eq!(tip_spot(500.0, 20.0, pw, ph, ww, 1.0), (392.0, 52.0));
         assert_eq!(tip_spot(50.0, 20.0, pw, ph, ww, 1.0), (58.0, 52.0));
         assert_eq!(tip_spot(500.0, 500.0, pw, ph, ww, 2.0), (384.0, 456.0));
+    }
+}
+
+#[cfg(test)]
+mod pip_tests {
+    use super::*;
+
+    /// The user's example: 640x360, 40 px from the right and 60 from the bottom of a
+    /// 1920x1080 screen; a 4:3 video opens at 640x480 with the same gaps; a tall one at
+    /// 360x640. Top-left windows keep their top-left.
+    #[test]
+    fn pip_keeps_its_corner_gaps() {
+        let mon = (0, 0, 1920, 1080);
+        let old = (1920 - 40 - 640, 1080 - 60 - 360, 640, 360);
+        assert_eq!(pip_shape(640, 4.0 / 3.0), (640, 480));
+        assert_eq!(pip_shape(640, 9.0 / 16.0), (360, 640));
+        assert_eq!(pip_anchor(mon, old, (640, 480)), (1920 - 40 - 640, 1080 - 60 - 480));
+        assert_eq!(pip_anchor(mon, old, (360, 640)), (1920 - 40 - 360, 1080 - 60 - 640));
+        assert_eq!(pip_anchor(mon, (30, 50, 640, 360), (640, 480)), (30, 50));
+        let mon2 = (1920, 0, 2560, 1440);
+        assert_eq!(pip_anchor(mon2, (1920 + 2560 - 20 - 640, 30, 640, 360), (640, 480)), (1920 + 2560 - 20 - 640, 30));
     }
 }

@@ -313,3 +313,4 @@ impl<K: PartialEq + Copy> Fades<K> {
         self.items.iter().map(|i| (i.0, self.amount(i.0))).collect()
     }
 }
+
