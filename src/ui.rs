@@ -9,6 +9,8 @@ pub enum Style {
     Panel,
     Glass,
     Compact,
+    /// Compact's one row over Glass's vignette
+    CompactGlass,
 }
 
 impl Style {
@@ -16,13 +18,15 @@ impl Style {
         match self {
             Style::Panel => Style::Glass,
             Style::Glass => Style::Compact,
-            Style::Compact => Style::Panel,
+            Style::Compact => Style::CompactGlass,
+            Style::CompactGlass => Style::Panel,
         }
     }
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Style::Glass,
             2 => Style::Compact,
+            3 => Style::CompactGlass,
             _ => Style::Panel,
         }
     }
@@ -35,6 +39,8 @@ impl Style {
             Style::Panel => 88.0,
             Style::Glass => 112.0,
             Style::Compact => 56.0,
+            // the row sits at the foot of Glass's 112 px vignette
+            Style::CompactGlass => 112.0,
         }
     }
 }
@@ -43,7 +49,7 @@ impl Style {
 pub enum Act {
     Stop, Prev, Play, Next, FPrev, FNext, Loop, Ab, Cut,
     Speed, Sub, Zoom, Bars, Hdr, Color, Filter, Snap,
-    Mute, Vol, Seek, Time, Open, Style, List, Full, MarkAdd, Markers,
+    Mute, Vol, Seek, Time, Open, Style, List, Full, MarkAdd, Markers, Top, Pip,
     Marker(usize),
 }
 
@@ -58,7 +64,7 @@ impl Act {
             Act::Bars => "Smart Black Bar Removal", Act::Hdr => "HDR Fixer",
             Act::Color => "Colour Correction", Act::Filter => "Filters", Act::Snap => "Snapshot (S)",
             Act::Mute => "Mute (M)", Act::Vol => "Volume (Up / Down, wheel)", Act::Seek => "Seek (Left / Right)", Act::MarkAdd => "Add a marker here (K)", Act::Markers => "Markers",
-            Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time", Act::Style => concat!("Settings: bar style (", ctrl!(), "+B), updates"), Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Marker(_) => "Marker",
+            Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time", Act::Style => concat!("Settings: bar style (", ctrl!(), "+B), updates"), Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Top => "Always on top (T)", Act::Pip => "Picture-in-picture", Act::Marker(_) => "Marker",
         }
     }
     /// Buttons that open a panel above the bar.
@@ -89,10 +95,20 @@ pub struct View {
     pub zoomed: bool,
     pub subs: bool,
     pub list: bool,
+    pub top: bool,
     pub open: Option<Act>,
     pub markers: Vec<f64>,
     pub hover: Option<Act>,
+    /// hover blends (gfx::Fades::now)
+    pub hov: Vec<(Act, f32)>,
     pub drag_seek: Option<f64>,
+}
+
+impl View {
+    /// How far the hover on `a` has come in (0..1).
+    pub fn hot(&self, a: Act) -> f32 {
+        self.hov.iter().find(|(x, _)| *x == a).map(|(_, t)| *t).unwrap_or(if self.hover == Some(a) { 1.0 } else { 0.0 })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -107,7 +123,15 @@ enum Item {
     Speed,
     Sep,
     Vol,
+    /// "0:37 / 2:49" (or the remaining time): picture-in-picture's time
+    Time,
 }
+
+/// Picture-in-picture's bar: previous, play, next, frame steps, volume; Restore Full View and the time.
+const PIP_LEFT: &[Item] = &[Item::Btn(Act::Prev), Item::Play, Item::Btn(Act::Next), Item::Btn(Act::FPrev), Item::Btn(Act::FNext), Item::Vol];
+const PIP_RIGHT: &[Item] = &[Item::Btn(Act::Pip), Item::Time];
+/// Picture-in-picture's smallest window width in design px: its bar fits (pip_fit_tests).
+pub const PIP_MIN_W: f32 = 520.0;
 
 const LEFT: &[Item] = &[
     Item::Btn(Act::Open), Item::Btn(Act::Stop), Item::Btn(Act::Prev), Item::Play, Item::Btn(Act::Next), Item::Sep,
@@ -117,30 +141,36 @@ const LEFT: &[Item] = &[
 const RIGHT: &[Item] = &[
     Item::Speed, Item::Btn(Act::Sub), Item::Btn(Act::Zoom), Item::Btn(Act::Bars), Item::Sep,
     Item::Btn(Act::Hdr), Item::Btn(Act::Color), Item::Btn(Act::Filter), Item::Btn(Act::Snap), Item::Sep,
-    Item::Vol, Item::Sep, Item::Btn(Act::Style), Item::Btn(Act::List), Item::Btn(Act::Full),
+    Item::Vol, Item::Sep, Item::Btn(Act::Style), Item::Btn(Act::Top), Item::Btn(Act::Pip), Item::Btn(Act::List), Item::Btn(Act::Full),
 ];
 
 pub fn icon_svg(a: Act, alt: bool) -> &'static str {
+    // every icon is Tabler Icons 3.53 (MIT), outline or filled
     match a {
-        Act::Stop => r#"<rect x="6" y="6" width="12" height="12" rx="2" fill="C"/>"#,
-        Act::Prev => r#"<path d="M7 5v14" stroke="C" stroke-width="2" stroke-linecap="round"/><path d="M18 5 9 12l9 7z" fill="C"/>"#,
-        Act::Next => r#"<path d="M17 5v14" stroke="C" stroke-width="2" stroke-linecap="round"/><path d="M6 5l9 7-9 7z" fill="C"/>"#,
-        Act::Play if alt => r#"<rect x="6" y="5" width="4" height="14" rx="1" fill="C"/><rect x="14" y="5" width="4" height="14" rx="1" fill="C"/>"#,
-        Act::Play => r#"<path d="M7 4.5v15a1 1 0 0 0 1.5.9l12-7.5a1 1 0 0 0 0-1.8l-12-7.5A1 1 0 0 0 7 4.5z" fill="C"/>"#,
-        Act::FPrev => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/><path d="M5 6v12"/></g>"#,
-        Act::FNext => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/><path d="M19 6v12"/></g>"#,
-        Act::Loop => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l3 3-3 3"/><path d="M4 11V9a4 4 0 0 1 4-4h12"/><path d="M7 22l-3-3 3-3"/><path d="M20 13v2a4 4 0 0 1-4 4H4"/></g>"#,
-        Act::Ab => r#"<text x="12" y="16" text-anchor="middle" font-family="Segoe UI" font-size="11" font-weight="700" fill="C">A-B</text>"#,
-        Act::Cut => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.1 15.9"/><path d="M14.5 14.5 20 20"/><path d="M8.1 8.1 12 12"/></g>"#,
-        Act::Sub => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 15h4M14 15h3M7 11h2M12 11h5"/></g>"#,
-        Act::Zoom => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></g>"#,
-        Act::Bars => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 8h18M3 16h18"/><path d="M12 10v4"/></g>"#,
-        Act::Hdr => r#"<text x="12" y="15.5" text-anchor="middle" font-family="Segoe UI" font-size="9" font-weight="700" fill="C">HDR</text><rect x="2" y="5" width="20" height="14" rx="3" fill="none" stroke="C" stroke-width="1.5"/>"#,
-        Act::Color => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="C"/></g>"#,
-        Act::Filter => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></g>"#,
-        Act::Snap => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></g>"#,
-        Act::Mute if alt => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z" fill="C"/><path d="M16 9l6 6M22 9l-6 6"/></g>"#,
-        Act::Mute => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z" fill="C"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></g>"#,
+        // "picture-in-picture"; in picture-in-picture, "window-maximize" (Restore Full View)
+        Act::Pip if alt => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17a1 1 0 0 1 1 -1h3a1 1 0 0 1 1 1v3a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1l0 -3"/><path d="M4 12v-6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-6"/><path d="M12 8h4v4"/><path d="M16 8l-5 5"/></g>"#,
+        Act::Pip => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 19h-6a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v4"/><path d="M14 15a1 1 0 0 1 1 -1h5a1 1 0 0 1 1 1v3a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1l0 -3"/></g>"#,
+        Act::Top if alt => r#"<path d="M16 3a1 1 0 0 1 .117 1.993l-.117 .007v4.764l1.894 3.789a1 1 0 0 1 .1 .331l.006 .116v2a1 1 0 0 1 -.883 .993l-.117 .007h-4v4a1 1 0 0 1 -1.993 .117l-.007 -.117v-4h-4a1 1 0 0 1 -.993 -.883l-.007 -.117v-2a1 1 0 0 1 .06 -.34l.046 -.107l1.894 -3.791v-4.762a1 1 0 0 1 -.117 -1.993l.117 -.007h8z" fill="C"/>"#,
+        Act::Top => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4v6l-2 4v2h10v-2l-2 -4v-6"/><path d="M12 16l0 5"/><path d="M8 4l8 0"/></g>"#,
+        Act::Stop => r#"<path d="M17 4h-10a3 3 0 0 0 -3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3 -3v-10a3 3 0 0 0 -3 -3z" fill="C"/>"#,
+        Act::Prev => r#"<path d="M19.496 4.136l-12 7a1 1 0 0 0 0 1.728l12 7a1 1 0 0 0 1.504 -.864v-14a1 1 0 0 0 -1.504 -.864z" fill="C"/><path d="M4 4a1 1 0 0 1 .993 .883l.007 .117v14a1 1 0 0 1 -1.993 .117l-.007 -.117v-14a1 1 0 0 1 1 -1z" fill="C"/>"#,
+        Act::Next => r#"<path d="M3 5v14a1 1 0 0 0 1.504 .864l12 -7a1 1 0 0 0 0 -1.728l-12 -7a1 1 0 0 0 -1.504 .864z" fill="C"/><path d="M20 4a1 1 0 0 1 .993 .883l.007 .117v14a1 1 0 0 1 -1.993 .117l-.007 -.117v-14a1 1 0 0 1 1 -1z" fill="C"/>"#,
+        Act::Play if alt => r#"<path d="M9 4h-2a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h2a2 2 0 0 0 2 -2v-12a2 2 0 0 0 -2 -2z" fill="C"/><path d="M17 4h-2a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h2a2 2 0 0 0 2 -2v-12a2 2 0 0 0 -2 -2z" fill="C"/>"#,
+        Act::Play => r#"<path d="M6 4v16a1 1 0 0 0 1.524 .852l13 -8a1 1 0 0 0 0 -1.704l-13 -8a1 1 0 0 0 -1.524 .852z" fill="C"/>"#,
+        Act::FPrev => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 6v12"/><path d="M18 6l-6 6l6 6"/></g>"#,
+        Act::FNext => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l6 6l-6 6"/><path d="M17 5v13"/></g>"#,
+        Act::Loop => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v-3a3 3 0 0 1 3 -3h13m-3 -3l3 3l-3 3"/><path d="M20 12v3a3 3 0 0 1 -3 3h-13m3 3l-3 -3l3 -3"/></g>"#,
+        Act::Ab => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 16v-5.5a2.5 2.5 0 0 1 5 0v5.5m0 -4h-5"/><path d="M12 6l0 12"/><path d="M16 16v-8h3a2 2 0 0 1 0 4h-3m3 0a2 2 0 0 1 0 4h-3"/></g>"#,
+        Act::Cut => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0"/><path d="M3 17a3 3 0 1 0 6 0a3 3 0 1 0 -6 0"/><path d="M8.6 8.6l10.4 10.4"/><path d="M8.6 15.4l10.4 -10.4"/></g>"#,
+        Act::Sub => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-10"/><path d="M10 10.5a1.5 1.5 0 0 0 -3 0v3a1.5 1.5 0 0 0 3 0"/><path d="M17 10.5a1.5 1.5 0 0 0 -3 0v3a1.5 1.5 0 0 0 3 0"/></g>"#,
+        Act::Zoom => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M7 10l6 0"/><path d="M10 7l0 6"/><path d="M21 21l-6 -6"/></g>"#,
+        Act::Bars => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-10"/><path d="M7 12v-3h3"/><path d="M17 12v3h-3"/></g>"#,
+        Act::Hdr => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 16v-8"/><path d="M7 8v8"/><path d="M3 12h4"/><path d="M10 8v8h2a2 2 0 0 0 2 -2v-4a2 2 0 0 0 -2 -2h-2"/><path d="M17 12h2a2 2 0 1 0 0 -4h-2v8m4 0l-3 -4"/></g>"#,
+        Act::Color => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13.58 13.79c.27 .68 .42 1.43 .42 2.21c0 1.77 -.77 3.37 -2 4.46a5.93 5.93 0 0 1 -4 1.54c-3.31 0 -6 -2.69 -6 -6c0 -2.76 1.88 -5.1 4.42 -5.79"/><path d="M17.58 10.21c2.54 .69 4.42 3.03 4.42 5.79c0 3.31 -2.69 6 -6 6a5.93 5.93 0 0 1 -4 -1.54"/><path d="M6 8a6 6 0 1 0 12 0a6 6 0 1 0 -12 0"/></g>"#,
+        Act::Filter => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"/><path d="M12 17a5 5 0 0 0 0 -10v10"/></g>"#,
+        Act::Snap => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h1a2 2 0 0 0 2 -2a1 1 0 0 1 1 -1h6a1 1 0 0 1 1 1a2 2 0 0 0 2 2h1a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-9a2 2 0 0 1 2 -2"/><path d="M9 13a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"/></g>"#,
+        Act::Mute if alt => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15h-2a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1h2l3.5 -4.5a.8 .8 0 0 1 1.5 .5v14a.8 .8 0 0 1 -1.5 .5l-3.5 -4.5"/><path d="M16 10l4 4m0 -4l-4 4"/></g>"#,
+        Act::Mute => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 8a5 5 0 0 1 0 8"/><path d="M17.7 5a9 9 0 0 1 0 14"/><path d="M6 15h-2a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1h2l3.5 -4.5a.8 .8 0 0 1 1.5 .5v14a.8 .8 0 0 1 -1.5 .5l-3.5 -4.5"/></g>"#,
         // Tabler "bookmark-plus" and "bookmarks"
         Act::MarkAdd => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 7v14l-6 -4l-6 4v-14a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4z"/><path d="M12 8v4M10 10h4"/></g>"#,
         Act::Markers => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 10v11l-5 -3l-5 3v-11a3 3 0 0 1 3 -3h4a3 3 0 0 1 3 3z"/><path d="M11 3h5a3 3 0 0 1 3 3v11"/></g>"#,
@@ -148,8 +178,8 @@ pub fn icon_svg(a: Act, alt: bool) -> &'static str {
         Act::Open => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19l2.757 -7.351a1 1 0 0 1 .936 -.649h12.307a1 1 0 0 1 .986 1.164l-.996 5.211a2 2 0 0 1 -1.964 1.625h-14.026a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2h4l3 3h7a2 2 0 0 1 2 2v2"/></g>"#,
         // Tabler "settings"
         Act::Style => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z"/><circle cx="12" cy="12" r="3"/></g>"#,
-        Act::List => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></g>"#,
-        Act::Full => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></g>"#,
+        Act::List => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l11 0"/><path d="M9 12l11 0"/><path d="M9 18l11 0"/><path d="M5 6l0 .01"/><path d="M5 12l0 .01"/><path d="M5 18l0 .01"/></g>"#,
+        Act::Full => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8v-2a2 2 0 0 1 2 -2h2"/><path d="M4 16v2a2 2 0 0 0 2 2h2"/><path d="M16 4h2a2 2 0 0 1 2 2v2"/><path d="M16 20h2a2 2 0 0 0 2 -2v-2"/></g>"#,
         Act::Speed | Act::Vol | Act::Seek | Act::Time | Act::Marker(_) => "",
     }
 }
@@ -163,12 +193,18 @@ pub struct Bar {
     vol_track: Rect,
     pub fonts: Fonts,
     pub icons: Icons,
+    /// picture-in-picture: its own buttons, Compact Glass
+    pub pip: bool,
+    /// the time item's width in design px, measured each draw
+    time_w: f32,
 }
 
 impl Bar {
     pub fn new() -> Self {
         Bar {
             style: Style::Panel,
+            pip: false,
+            time_w: 96.0,
             scale: 1.0,
             width: 1280.0,
             hits: Vec::new(),
@@ -211,6 +247,7 @@ impl Bar {
             Item::Speed => 48.0,
             Item::Sep => 8.0,
             Item::Vol => 32.0 + 8.0 + self.vol_track_w() + 8.0 + 36.0,
+            Item::Time => self.time_w,
         }
     }
 
@@ -231,7 +268,7 @@ impl Bar {
                 fill(&mut pm, rect(0.0, 0.0, w, h), &paint(PANEL, 0.88));
                 fill(&mut pm, rect(0.0, 0.0, w, s.round().max(1.0)), &paint(LINE, 1.0));
             }
-            Style::Glass => {
+            Style::Glass | Style::CompactGlass => {
                 let grad = LinearGradient::new(
                     Point::from_xy(0.0, 0.0),
                     Point::from_xy(0.0, h),
@@ -250,35 +287,43 @@ impl Bar {
             Style::Panel => (20.0, 56.0),
             Style::Glass => (44.0, 80.0),
             Style::Compact => (28.0, 28.0),
+            // picture-in-picture lifts the row: its seek bar runs along the bottom edge
+            Style::CompactGlass if self.pip => (0.0, 72.0),
+            Style::CompactGlass => (84.0, 84.0),
         };
         let pad = 16.0 * s;
         let gap = 4.0 * s;
 
+        let (left, right) = if self.pip { (PIP_LEFT, PIP_RIGHT) } else { (LEFT, RIGHT) };
+        let t = self.time_text(v);
+        self.time_w = (self.fonts.width(&t.1, 12.0 * s, Face::Mono) / s + 8.0).ceil();
         let mut x = pad;
-        for it in LEFT {
+        for it in left {
             let iw = self.item_w(it) * s;
             self.draw_item(&mut pm, it, x, row_cy * s, iw, v);
             x += iw + gap;
         }
         let left_end = x - gap;
-        let total: f32 = RIGHT.iter().map(|it| self.item_w(it) * s + gap).sum::<f32>() - gap;
+        let total: f32 = right.iter().map(|it| self.item_w(it) * s + gap).sum::<f32>() - gap;
         let mut x = w - pad - total;
         let right_start = x;
-        for it in RIGHT {
+        for it in right {
             let iw = self.item_w(it) * s;
             self.draw_item(&mut pm, it, x, row_cy * s, iw, v);
             x += iw + gap;
         }
 
         let (sx0, sx1) = match self.style {
-            Style::Compact => (left_end + gap + 8.0 * s, right_start - gap - 8.0 * s),
+            Style::Compact | Style::CompactGlass => (left_end + gap + 8.0 * s, right_start - gap - 8.0 * s),
             _ => (pad, w - pad),
         };
         // The track reflows into the room between the controls (draw_seek drops the times
         // when they do not fit). Compact at a narrow window has no room at all between
         // its button groups (negative at 1048 px), so there the track becomes a line
         // across the bar's top edge, clear of every button.
-        if self.style == Style::Compact && sx1 - sx0 < 48.0 * s {
+        if self.pip {
+            self.draw_seek_pip(&mut pm, w, h, v);
+        } else if matches!(self.style, Style::Compact | Style::CompactGlass) && sx1 - sx0 < 48.0 * s {
             self.draw_seek_line(&mut pm, pad, w - pad, v);
         } else {
             self.draw_seek(&mut pm, sx0, sx1, seek_cy * s, v);
@@ -287,6 +332,25 @@ impl Bar {
     }
 
     /// The seek track as a thin line along the top edge, without times (Compact, narrow).
+    /// Picture-in-picture's seek bar: flat and full width on the bottom edge, square
+    /// ends, with a round grab knob at the position; the bottom 16 px take the press.
+    fn draw_seek_pip(&mut self, pm: &mut Pixmap, w: f32, h: f32, v: &View) {
+        let s = self.scale;
+        let th = 4.0 * s;
+        let tr = rect(0.0, h - th, w, th);
+        self.seek_track = tr;
+        self.hits.push(Hit { act: Act::Seek, r: rect(0.0, h - 16.0 * s, w, 16.0 * s) });
+        let pos = v.drag_seek.unwrap_or(v.pos);
+        let f = if v.dur > 0.0 { (pos / v.dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        fill(pm, tr, &paint(S600, 1.0));
+        fill(pm, rect(0.0, tr.top(), w * f, th), &paint(ACCENT_FILL, 1.0));
+        // the knob: 12 px, grows to 14 on hover or drag, inside the bar's bottom edge
+        let kr = if v.hover == Some(Act::Seek) || v.drag_seek.is_some() { 7.0 } else { 6.0 } * s;
+        let kx = (w * f).clamp(kr, w - kr);
+        let ky = h - th / 2.0 - (kr - th / 2.0).max(0.0);
+        rrect(pm, rect(kx - kr, ky - kr, kr * 2.0, kr * 2.0), kr, &paint(S100, 1.0));
+    }
+
     fn draw_seek_line(&mut self, pm: &mut Pixmap, x0: f32, x1: f32, v: &View) {
         let s = self.scale;
         let th = 4.0 * s;
@@ -314,7 +378,8 @@ impl Bar {
         // the times show only with room for them and a 48 px track: in Compact at the
         // smallest window the row between the button groups is shorter, and the right
         // time ran into the A-B button
-        let room = x1 - x0 >= lw + rw + 24.0 * s + 48.0 * s;
+        // picture-in-picture shows the times beside its buttons instead
+        let room = !self.pip && x1 - x0 >= lw + rw + 24.0 * s + 48.0 * s;
         let (tx0, tx1) = if room {
             self.fonts.draw(pm, &lt, fpx, Face::Mono, x0, base, S300);
             // from the slot's left edge: 12 px from the track in both forms
@@ -347,8 +412,7 @@ impl Bar {
         }
         for (i, &t) in v.markers.iter().enumerate() {
             let mx = fx(t);
-            let hot = v.hover == Some(Act::Marker(i));
-            let mw = if hot { 4.0 } else { 2.0 } * s;
+            let mw = (2.0 + 2.0 * v.hot(Act::Marker(i))) * s;
             fill(pm, rect(mx - mw / 2.0, cy - 10.0 * s, mw, 8.0 * s), &paint(ROSE, 1.0));
             self.hits.push(Hit { act: Act::Marker(i), r: rect(mx - 4.0 * s, cy - 12.0 * s, 8.0 * s, 10.0 * s) });
         }
@@ -357,21 +421,37 @@ impl Bar {
         rrect(pm, rect(kx - kr, cy - kr, kr * 2.0, kr * 2.0), kr, &paint(S100, 1.0));
     }
 
+    /// Picture-in-picture's time: what it shows, and its widest form for the slot.
+    fn time_text(&self, v: &View) -> (String, String) {
+        let pos = v.drag_seek.unwrap_or(v.pos);
+        let r = if v.remaining { format!("-{}", fmt_time((v.dur - pos).max(0.0))) } else { fmt_time(v.dur) };
+        (format!("{} / {}", fmt_time(pos), r), format!("{} / -{}", fmt_time(v.dur), fmt_time(v.dur)))
+    }
+
     fn draw_item(&mut self, pm: &mut Pixmap, it: &Item, x: f32, cy: f32, iw: f32, v: &View) {
         let s = self.scale;
         match it {
+            Item::Time => {
+                let (t, _) = self.time_text(v);
+                let fpx = 12.0 * s;
+                let w = self.fonts.width(&t, fpx, Face::Mono);
+                // right-aligned in its slot; a click switches total and remaining
+                self.fonts.draw(pm, &t, fpx, Face::Mono, x + iw - w, cy + 4.0 * s, S100);
+                self.hits.push(Hit { act: Act::Time, r: rect(x, cy - 12.0 * s, iw, 24.0 * s) });
+            }
             Item::Sep => fill(pm, rect(x + iw / 2.0 - 0.5 * s, cy - 10.0 * s, s.max(1.0), 20.0 * s), &paint(LINE, 1.0)),
             Item::Play => {
                 let r = rect(x, cy - iw / 2.0, iw, iw);
                 self.hits.push(Hit { act: Act::Play, r });
                 let playing = !v.paused;
                 let (fg, isz) = if self.style == Style::Panel {
-                    let a = if v.hover == Some(Act::Play) { 1.0 } else { 0.92 };
+                    let a = 0.92 + 0.08 * v.hot(Act::Play);
                     rrect(pm, r, iw, &paint(S100, a));
                     (PANEL, 20.0)
                 } else {
-                    if v.hover == Some(Act::Play) {
-                        rrect(pm, r, 8.0 * s, &paint(PANEL2, 1.0));
+                    let h = v.hot(Act::Play);
+                    if h > 0.0 {
+                        rrect(pm, r, 8.0 * s, &paint(PANEL2, h));
                     }
                     (S100, 24.0)
                 };
@@ -411,15 +491,15 @@ impl Bar {
     }
 
     fn fg(&self) -> u32 {
-        if self.style == Style::Glass { S100 } else { S300 }
+        if matches!(self.style, Style::Glass | Style::CompactGlass) { S100 } else { S300 }
     }
 
     fn btn_bg(&self, pm: &mut Pixmap, r: Rect, a: Act, on: bool, v: &View) {
         let s = self.scale;
         if on || v.open == Some(a) {
             rrect(pm, r, 8.0 * s, &paint(ACCENT, 0.12));
-        } else if v.hover == Some(a) {
-            rrect(pm, r, 8.0 * s, &paint(PANEL2, 1.0));
+        } else if v.hot(a) > 0.0 {
+            rrect(pm, r, 8.0 * s, &paint(PANEL2, v.hot(a)));
         }
     }
 
@@ -437,17 +517,13 @@ impl Bar {
             Act::Filter => v.filter,
             Act::Sub => v.subs,
             Act::List => v.list,
+            Act::Top => v.top,
+            Act::Pip => false,
             _ => false,
         };
         self.btn_bg(pm, r, a, on, v);
-        let c = if on || v.open == Some(a) {
-            ACCENT
-        } else if v.hover == Some(a) {
-            S100
-        } else {
-            self.fg()
-        };
-        let alt = a == Act::Mute && v.mute;
+        let c = if on || v.open == Some(a) { ACCENT } else { mix(self.fg(), S100, v.hot(a)) };
+        let alt = (a == Act::Mute && v.mute) || (a == Act::Pip && self.pip);
         self.icons.draw(pm, icon_svg(a, alt), c, 20.0 * s, x + iw / 2.0, cy);
     }
 }
@@ -456,12 +532,12 @@ impl Bar {
 mod fit_tests {
     use super::*;
 
-    /// At the smallest window (1120 px) and at 1280 px, in every bar style and at 100% and
+    /// At the smallest window (1200 px) and at 1280 px, in every bar style and at 100% and
     /// 150% scale, no two controls overlap and every control lies inside the bar.
     #[test]
     fn bar_fits_smallest_window() {
-        for style in 0..3u8 {
-            for (w, s) in [(1120.0, 1.0), (1680.0, 1.5), (1280.0, 1.0)] {
+        for style in 0..4u8 {
+            for (w, s) in [(1200.0, 1.0), (1800.0, 1.5), (1280.0, 1.0)] {
                 let mut b = Bar::new();
                 b.style = Style::from_u8(style);
                 b.scale = s;
@@ -492,3 +568,50 @@ mod fit_tests {
 
 
 
+
+#[cfg(test)]
+mod pip_fit_tests {
+    use super::*;
+
+    /// Picture-in-picture's bar fits its smallest window (PIP_MIN_W) at 100% and 150%.
+    #[test]
+    fn pip_bar_fits_smallest_window() {
+        for s in [1.0f32, 1.5] {
+            let mut b = Bar::new();
+            b.style = Style::CompactGlass;
+            b.pip = true;
+            b.scale = s;
+            b.width = PIP_MIN_W * s;
+            let v = View { dur: 7200.0, pos: 10.0, speed: 1.0, volume: 100.0, ..Default::default() };
+            b.draw(&v);
+            let hits: Vec<&Hit> = b.hits.iter().filter(|h| h.act != Act::Seek).collect();
+            for (i, a) in hits.iter().enumerate() {
+                assert!(a.r.left() >= 0.0 && a.r.right() <= b.width, "{s}: {:?} outside", a.act);
+                for c in &hits[i + 1..] {
+                    let overlap = a.r.left() < c.r.right() && c.r.left() < a.r.right() && a.r.top() < c.r.bottom() && c.r.top() < a.r.bottom();
+                    assert!(!overlap, "{s}: {:?} overlaps {:?}", a.act, c.act);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    /// Every bar icon draws ink at 24 px (a broken path draws nothing).
+    #[test]
+    fn every_icon_draws() {
+        let mut icons = Icons::new();
+        let acts = [Act::Stop, Act::Prev, Act::Play, Act::Next, Act::FPrev, Act::FNext, Act::Loop, Act::Ab, Act::Cut, Act::Sub, Act::Zoom, Act::Bars, Act::Hdr, Act::Color, Act::Filter, Act::Snap, Act::Mute, Act::Open, Act::Style, Act::List, Act::Full, Act::MarkAdd, Act::Markers, Act::Top, Act::Pip];
+        for a in acts {
+            for alt in [false, true] {
+                let mut pm = Pixmap::new(32, 32).unwrap();
+                icons.draw(&mut pm, icon_svg(a, alt), 0xFFFFFF, 24.0, 16.0, 16.0);
+                let ink = pm.pixels().iter().filter(|p| p.alpha() > 128).count();
+                assert!(ink > 20, "{a:?} alt {alt}: {ink} px");
+            }
+        }
+    }
+}

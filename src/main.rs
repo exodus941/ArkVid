@@ -79,14 +79,31 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ui::{Act, Bar, Style, View};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, WindowLevel};
 
 /// One open menu window. `area` is what shows on screen; a menu taller than the screen's
 /// work area shows part of itself, `scroll` px down its full height.
+/// The full window's state before picture-in-picture.
+#[derive(Clone, Copy)]
+struct PipBack {
+    maximized: bool,
+    fullscreen: bool,
+    style: Style,
+}
+
+/// A remembered picture-in-picture rect still lies mostly on some screen.
+fn pip_on_screen(w: &Window, (x, y, pw, ph): (i32, i32, u32, u32)) -> bool {
+    let (cx, cy) = (x + pw as i32 / 2, y + ph as i32 / 2);
+    w.available_monitors().any(|m| {
+        let (p, s) = (m.position(), m.size());
+        cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
+    })
+}
+
 struct MenuWin {
     level: menu::Level,
     area: menu::Area,
@@ -95,6 +112,7 @@ struct MenuWin {
     /// the rows' hits in full-menu coordinates
     hits: Vec<PHit>,
     hover: Option<Pw>,
+    fades: gfx::Fades<Pw>,
 }
 
 /// The speed slider's stops: 0.25x steps up to 2x, then 0.5x steps up to 4x.
@@ -172,7 +190,9 @@ const SUB_TOP: f32 = 13.0;
 fn sub_num_step(i: u8) -> f32 {
     match i {
         0 | 1 | 2 => 0.25,
-        3 | 6 | 8 => 1.0,
+        // H, S and B each cross their whole range in 200 px
+        3 => 1.8,
+        6 | 8 => 1.0,
         7 | 9 | 10 => 0.05,
         _ => 0.5,
     }
@@ -215,6 +235,10 @@ const ANIM: Duration = Duration::from_millis(250);
 /// The bar hides this long after the mouse stops.
 const IDLE_HIDE: Duration = Duration::from_millis(2000);
 /// The speed hold starts after the keys are held alone this long.
+/// Tooltips fade in and out over 125 ms.
+const TIP_FADE: f32 = 0.125;
+/// The OSD's distance from picture-in-picture's top left edges, in design px.
+const PIP_OSD_MARGIN: f32 = 32.0;
 const HOLD_DELAY: Duration = Duration::from_millis(250);
 const TIP_DELAY: Duration = Duration::ZERO;
 
@@ -336,6 +360,11 @@ struct App {
     open: Option<Open>,
     phits: Vec<PHit>,
     phover: Option<Pw>,
+    /// hover blends of the panel and of the bar (250 ms)
+    pfades: gfx::Fades<Pw>,
+    /// tooltip fade: from, to, start (125 ms each way)
+    tip_fade: (f32, f32, Instant),
+    bfades: gfx::Fades<Act>,
     pdrag: Option<Pw>,
     /// the cursor over the panel, in window pixels (tooltips of cut-off rows)
     pcursor: (f32, f32),
@@ -349,6 +378,16 @@ struct App {
     /// the hue, saturation and brightness last set: white and greys have no hue of their
     /// own, so the colour alone would snap H back to 0 (the user's H drag did nothing)
     sub_hsb: Option<(f32, f32, f32)>,
+    /// the Shift speed the field drag runs at (1 or 5)
+    sub_drag_fast: f32,
+    /// picture-in-picture: how to go back, when it started, a focus waiting for its
+    /// click, and a move or resize to remember
+    pip: Option<PipBack>,
+    pip_since: Instant,
+    pip_focus: Option<Instant>,
+    pip_moved: bool,
+    /// where a press on the picture-in-picture video went down, until it drags
+    pip_press: Option<(f64, f64)>,
     /// what sub-ass-override is set to now ("scale" is mpv's default)
     sub_override_now: &'static str,
     /// the video height and elevation sub-pos was last set for
@@ -561,7 +600,9 @@ impl App {
             return;
         };
         let s = self.bar.scale;
-        let p = self.menu_point((osd::MARGIN * s).round() as i32, (osd::MARGIN * s).round() as i32);
+        // picture-in-picture has no frame around it: the OSD sits further in
+        let margin = if self.pip.is_some() { PIP_OSD_MARGIN } else { osd::MARGIN };
+        let p = self.menu_point((margin * s).round() as i32, (margin * s).round() as i32);
         // a message over video redraws at most 30 times a second (the video under it
         // moves); the idle hint sits over black and redraws only when it changes
         let fa = (fade * 255.0).round() as u8;
@@ -575,7 +616,7 @@ impl App {
         self.osd_last = Some((text.clone(), p.x, p.y, fa, Instant::now()));
         let face = if mono { gfx::Face::Mono } else { gfx::Face::Medium };
         let px = osd::TEXT_PX * s;
-        let max = (self.size.0 as f32 - 2.0 * (osd::MARGIN + osd::PAD) * s).max(40.0 * s);
+        let max = (self.size.0 as f32 - 2.0 * (margin + osd::PAD) * s).max(40.0 * s);
         let text = self.bar.fonts.fit(&text, px, face, max);
         let (w, h) = ((self.bar.fonts.width(&text, px, face) + 2.0 * osd::PAD * s).round() as usize, (osd::H * s).round() as usize);
         // the screen under the pill and a blur radius around it, blurred
@@ -660,12 +701,14 @@ impl App {
             zoomed: self.side.zoom != "fit",
             subs: m.get("sid").map(|s| s != "no" && s != "auto").unwrap_or(false),
             list: self.drawer,
+            top: self.cfg.always_on_top,
             open: match self.open {
                 Some(Open::Act(a)) => Some(a),
                 _ => None,
             },
             markers: self.side.markers.iter().map(|m| m.t).collect(),
             hover: self.view.hover,
+            hov: self.view.hov.clone(),
             drag_seek: self.view.drag_seek,
         };
         // While the speed hold runs, the bar shows the held speed but the
@@ -704,6 +747,117 @@ impl App {
 
     fn is_fullscreen(&self) -> bool {
         self.window.as_ref().map(|w| w.fullscreen().is_some()).unwrap_or(false)
+    }
+
+    /// Picture-in-picture: the same window, borderless with square corners, a third of
+    /// the screen each way (or where the user last left it), above every other window.
+    /// The bar is Compact Glass with its own buttons; the right-click menu is off.
+    fn enter_pip(&mut self) {
+        let Some(w) = self.window.clone() else { return };
+        self.close_menu();
+        self.open_panel(None);
+        if self.drawer {
+            self.toggle_drawer();
+        }
+        let back = PipBack { maximized: w.is_maximized(), fullscreen: w.fullscreen().is_some(), style: self.bar.style };
+        w.set_fullscreen(None);
+        w.set_maximized(false);
+        w.set_min_inner_size(Some(LogicalSize::new(ui::PIP_MIN_W as f64, ui::PIP_MIN_W as f64 * 9.0 / 16.0)));
+        w.set_decorations(false);
+        w.set_window_level(WindowLevel::AlwaysOnTop);
+        overlay_win::square_corners(self.hwnd, true);
+        // a borderless window gets the system's drop shadow back
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowExtWindows;
+            w.set_undecorated_shadow(true);
+        }
+        let (x, y, pw, ph) = match self.cfg.pip_rect.filter(|r| pip_on_screen(&w, *r)) {
+            Some(r) => r,
+            None => {
+                let (mx, my, mw, mh) = w.current_monitor().map(|m| (m.position().x, m.position().y, m.size().width, m.size().height)).unwrap_or((0, 0, 1920, 1080));
+                let (pw, ph) = (mw / 3, mh / 3);
+                let gap = (24.0 * self.bar.scale) as i32;
+                (mx + mw as i32 - pw as i32 - gap, my + mh as i32 - ph as i32 - gap * 3, pw, ph)
+            }
+        };
+        let _ = w.request_inner_size(PhysicalSize::new(pw, ph));
+        w.set_outer_position(PhysicalPosition::new(x, y));
+        self.pip = Some(back);
+        self.pip_since = Instant::now();
+        self.pip_focus = None;
+        self.bar.style = Style::CompactGlass;
+        self.bar.pip = true;
+        self.place_bar(true);
+        log(&format!("picture-in-picture at {x},{y} {pw}x{ph}"));
+    }
+
+    /// Back to the full window as it was.
+    fn exit_pip(&mut self) {
+        let Some(back) = self.pip.take() else { return };
+        self.pip_focus = None;
+        self.save_pip_rect();
+        if let Some(w) = self.window.clone() {
+            overlay_win::square_corners(self.hwnd, false);
+            w.set_decorations(true);
+            w.set_min_inner_size(Some(LogicalSize::new(1200.0, 540.0)));
+            w.set_minimized(false);
+            w.set_maximized(back.maximized);
+            if back.fullscreen {
+                w.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            }
+            w.focus_window();
+        }
+        self.apply_on_top();
+        self.bar.style = back.style;
+        self.bar.pip = false;
+        self.place_bar(true);
+        log("picture-in-picture ended");
+    }
+
+    /// Remember where the picture-in-picture window is, for the next time.
+    fn save_pip_rect(&mut self) {
+        let Some(w) = &self.window else { return };
+        if w.is_minimized() == Some(true) {
+            return;
+        }
+        let (Ok(p), s) = (w.outer_position(), w.outer_size()) else { return };
+        // a size read mid-change (65535 high once) is not kept
+        let fits = w.current_monitor().map(|m| s.width <= m.size().width && s.height <= m.size().height).unwrap_or(true);
+        if s.width >= 160 && s.height >= 90 && fits {
+            self.cfg.pip_rect = Some((p.x, p.y, s.width, s.height));
+            self.cfg.save();
+        }
+    }
+
+    /// Which resize edge the cursor is on in picture-in-picture (8 px from an edge).
+    fn pip_edge(&self) -> Option<ResizeDirection> {
+        let (x, y) = self.cursor_at;
+        let (w, h) = (self.size.0 as f64, self.size.1 as f64);
+        let e = 8.0 * self.bar.scale as f64;
+        let (l, r, t, b) = (x < e, x > w - e, y < e, y > h - e);
+        Some(match (l, r, t, b) {
+            (true, _, true, _) => ResizeDirection::NorthWest,
+            (_, true, true, _) => ResizeDirection::NorthEast,
+            (true, _, _, true) => ResizeDirection::SouthWest,
+            (_, true, _, true) => ResizeDirection::SouthEast,
+            (true, ..) => ResizeDirection::West,
+            (_, true, ..) => ResizeDirection::East,
+            (_, _, true, _) => ResizeDirection::North,
+            (.., true) => ResizeDirection::South,
+            _ => return None,
+        })
+    }
+
+    /// Keep the window above others, or not, as the setting says.
+    fn apply_on_top(&self) {
+        if self.pip.is_some() {
+            return;
+        }
+        if let Some(w) = &self.window {
+            w.set_window_level(if self.cfg.always_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
+        }
+        log(&format!("always on top: {}", self.cfg.always_on_top));
     }
 
     fn toggle_fullscreen(&self) {
@@ -1141,6 +1295,19 @@ impl App {
                 self.place_bar(true);
             }
             Act::List => self.toggle_drawer(),
+            Act::Pip => {
+                if self.pip.is_some() {
+                    self.exit_pip();
+                } else {
+                    self.enter_pip();
+                }
+            }
+            Act::Top => {
+                self.cfg.always_on_top = !self.cfg.always_on_top;
+                self.cfg.save();
+                self.apply_on_top();
+                self.osd(if self.cfg.always_on_top { "Always on top: on" } else { "Always on top: off" }, false);
+            }
             Act::Seek => {
                 let t = self.bar.track_frac(Act::Seek, x) * self.view.dur;
                 if right {
@@ -1402,7 +1569,7 @@ impl App {
         self.place_bar(true);
         // the bar's height changes: the open panel moves with it
         self.pdirty = true;
-        let name = ["Panel", "Glass", "Compact"][v.min(2) as usize];
+        let name = ["Panel", "Glass", "Compact", "Compact Glass"][v.min(3) as usize];
         self.osd(format!("Bar style: {name}"), false);
     }
 
@@ -1423,6 +1590,7 @@ impl App {
             #[cfg(not(windows))]
             installed: true,
             markers: self.side.markers.iter().map(|m| (gfx::fmt_time(m.t), m.name.clone())).collect(),
+            on_top: self.cfg.always_on_top,
         }
     }
 
@@ -1479,6 +1647,7 @@ impl App {
             let m = &self.menus[i];
             (m.level, m.hover, m.area, m.scroll)
         };
+        panel::set_fades(self.menus[i].fades.now());
         let (px, w, full_h, hits) = self.draw_menu(level, hover);
         self.menus[i].full_h = full_h;
         self.menus[i].hits = hits;
@@ -1565,6 +1734,10 @@ impl App {
 
     /// Right-click: the menu opens down and right of the cursor, inside the screen.
     fn open_menu(&mut self) {
+        // no right-click menu in picture-in-picture
+        if self.pip.is_some() {
+            return;
+        }
         self.close_menu();
         self.open_panel(None);
         let p = self.menu_point(self.cursor_at.0 as i32, self.cursor_at.1 as i32);
@@ -1573,7 +1746,7 @@ impl App {
         // taller than the screen: as tall as the work area, and it scrolls
         let h = full_h.min(work.h);
         let (x, y) = menu::place_at_cursor(p.x, p.y, w, h, work);
-        self.menus.push(MenuWin { level: menu::Level::Main, area: menu::Area { x, y, w, h }, full_h, scroll: 0, hits, hover: None });
+        self.menus.push(MenuWin { level: menu::Level::Main, area: menu::Area { x, y, w, h }, full_h, scroll: 0, hits, hover: None, fades: Default::default() });
         self.show_menu(0);
         self.ov[MENU0 as usize].set_visible(true);
         log(&format!("menu at {x},{y} {w}x{h} of {full_h} for a click at {},{}; work area {:?}", p.x, p.y, work));
@@ -1622,7 +1795,7 @@ impl App {
         let h2 = full2.min(work.h);
         let pad = (8.0 * self.bar.scale).round() as i32;
         let (x, y) = menu::place_beside(area, row_y, w2, h2, pad, work);
-        self.menus.push(MenuWin { level: level2, area: menu::Area { x, y, w: w2, h: h2 }, full_h: full2, scroll: 0, hits: hits2, hover: None });
+        self.menus.push(MenuWin { level: level2, area: menu::Area { x, y, w: w2, h: h2 }, full_h: full2, scroll: 0, hits: hits2, hover: None, fades: Default::default() });
         self.show_menu(keep);
         self.ov[MENU0 as usize + keep].set_visible(true);
     }
@@ -1705,6 +1878,8 @@ impl App {
             I::Subtitles => self.menu_panel(Act::Sub),
             I::Mute => self.act(Act::Mute, false, 0.0),
             I::Snapshot => self.act(Act::Snap, false, 0.0),
+            I::OnTop => self.act(Act::Top, false, 0.0),
+            I::Pip => self.act(Act::Pip, false, 0.0),
             I::Playlist => self.toggle_drawer(),
             I::Fullscreen => self.toggle_fullscreen(),
             I::Updates => self.panel_click(Pw::CheckUpdates, 0.0),
@@ -1834,6 +2009,7 @@ impl App {
                 ui.item(Pw::BarStyle(0), "Panel", "dark panel", style == 0);
                 ui.item(Pw::BarStyle(1), "Glass", "fade over the video", style == 1);
                 ui.item(Pw::BarStyle(2), "Compact", "one row", style == 2);
+                ui.item(Pw::BarStyle(3), "Compact Glass", "one row, fade over the video", style == 3);
                 ui.note(concat!(ctrl!(), "+B switches styles too"), gfx::S500);
                 ui.sep();
                 ui.item(Pw::RestoreAsk, "Restore default settings", "", false);
@@ -2008,6 +2184,7 @@ impl App {
             })),
             Open::Act(_) => return,
         };
+        panel::set_fades(self.pfades.now());
         let (pm, hits) = panel::render(width, panel::PANEL_AIR, s, self.phover, &mut self.bar.fonts, &mut self.bar.icons, |ui| build(ui));
         // test hook: the panel's own picture (screen captures can be covered by other windows)
         if let Some(f) = std::env::var_os("ARKVID_DUMP_PANEL") {
@@ -2044,6 +2221,7 @@ impl App {
         self.cfg = self.cfg.restored();
         self.cfg.save();
         self.set_bar_style(self.cfg.bar_style);
+        self.apply_on_top();
         self.set("volume", &format!("{}", self.cfg.volume));
         self.sub_hsb = None;
         self.sub_size_follow();
@@ -2123,6 +2301,46 @@ impl App {
     }
 
     /// Apply what was typed in the style field, or leave the value as it was.
+    /// Tab and Shift+Tab: apply the field in edit and move to the next or previous
+    /// field or menu of the subtitle panel, in reading order.
+    fn sub_tab(&mut self, back: bool) {
+        const ORDER: [Pw; 15] = [
+            Pw::SubFont, Pw::SubNum(0), Pw::SubWeight, Pw::SubNum(1), Pw::SubNum(2), Pw::SubHex,
+            Pw::SubNum(3), Pw::SubNum(4), Pw::SubNum(5), Pw::SubNum(7), Pw::SubNum(8),
+            Pw::SubNum(9), Pw::SubNum(10), Pw::SubNum(6), Pw::SubFont,
+        ];
+        let n = ORDER.len() - 1;
+        let cur = if self.sub_weights_open { Some(Pw::SubWeight) } else { self.sub_edit };
+        let at = cur.and_then(|c| ORDER[..n].iter().position(|w| *w == c));
+        let next = match (at, back) {
+            (None, false) => 0,
+            (None, true) => n - 1,
+            (Some(i), false) => (i + 1) % n,
+            (Some(i), true) => (i + n - 1) % n,
+        };
+        if self.sub_edit == Some(Pw::SubFont) {
+            // a half-typed font search is dropped
+            self.sub_edit = None;
+            self.edit = None;
+        } else {
+            self.sub_commit();
+        }
+        self.sub_weights_open = false;
+        match ORDER[next] {
+            Pw::SubWeight => self.sub_weights_open = true,
+            Pw::SubNum(i) => {
+                self.sub_edit = Some(Pw::SubNum(i));
+                self.edit = Some(substyle::fmt_n(self.sub_num(i).round_to(i), 4));
+                self.edit_fresh = true;
+            }
+            w => self.panel_click(w, 0.0),
+        }
+        if std::env::var_os("ARKVID_HITS").is_some() {
+            log(&format!("tab to {:?}", ORDER[next]));
+        }
+        self.pdirty = true;
+    }
+
     fn sub_commit(&mut self) {
         let (Some(w), Some(t)) = (self.sub_edit.take(), self.edit.take()) else { return };
         match w {
@@ -2916,11 +3134,28 @@ impl App {
         // a cut-off name in a panel list shows in full
         let tip = tip.or_else(|| self.phover.filter(|_| self.open.is_some()).and_then(panel::tip_for).map(|n| (n, Some(self.pcursor))));
         let Some((text, anchor)) = tip else {
-            if self.tip_shown.take().is_some() {
-                self.ov[TIP as usize].set_visible(false);
+            // fade out over 125 ms, then hide
+            if self.tip_fade.1 > 0.0 {
+                self.tip_fade = (self.tip_alpha(), 0.0, Instant::now());
+            }
+            if self.tip_shown.is_some() {
+                let a = self.tip_alpha();
+                if a <= 0.0 {
+                    self.tip_shown = None;
+                    self.ov[TIP as usize].set_visible(false);
+                } else {
+                    self.ov[TIP as usize].fade((a * 255.0).round() as u8);
+                }
+                if std::env::var_os("ARKVID_HITS").is_some() {
+                    log(&format!("tip alpha {:.2}", a.max(0.0)));
+                }
             }
             return;
         };
+        if self.tip_fade.1 < 1.0 {
+            self.tip_fade = (if self.tip_shown.is_some() { self.tip_alpha() } else { 0.0 }, 1.0, Instant::now());
+        }
+        let alpha = (self.tip_alpha() * 255.0).round() as u8;
         let pm = panel::pill(&text, s, &mut self.bar.fonts);
         let (pw, ph) = (pm.width() as f32, pm.height() as f32);
         // A hover tooltip follows the cursor: up and to the left of its hotspot, so the arrow
@@ -2935,6 +3170,12 @@ impl App {
         let y = y.clamp(0.0, (wh - ph).max(0.0));
         let key = Some((text.clone(), x.round() as i32, y.round() as i32));
         if key == self.tip_shown {
+            if self.tip_moving() {
+                self.ov[TIP as usize].fade(alpha);
+                if std::env::var_os("ARKVID_HITS").is_some() {
+                    log(&format!("tip alpha {:.2}", alpha as f32 / 255.0));
+                }
+            }
             return;
         }
         if std::env::var_os("ARKVID_HITS").is_some() {
@@ -2943,7 +3184,18 @@ impl App {
         self.tip_shown = key;
         let o = &mut self.ov[TIP as usize];
         o.set_visible(true);
-        o.present(pm.data(), pw as i32, ph as i32, x.round() as i32, y.round() as i32, 255);
+        o.present(pm.data(), pw as i32, ph as i32, x.round() as i32, y.round() as i32, alpha);
+    }
+
+    /// The tooltip's opacity now (0..1), eased over TIP_FADE.
+    fn tip_alpha(&self) -> f32 {
+        let (from, to, t0) = self.tip_fade;
+        let k = (t0.elapsed().as_secs_f32() / TIP_FADE).min(1.0);
+        from + (to - from) * k
+    }
+
+    fn tip_moving(&self) -> bool {
+        self.tip_fade.2.elapsed().as_secs_f32() < TIP_FADE
     }
 
     // --------------------------------------------------------------- input
@@ -3025,16 +3277,30 @@ impl App {
                 }
                 if let Some((w, x0, v0, moved)) = self.sub_drag {
                     let dx = (x - x0) / self.bar.scale;
+                    let fast = if self.mods.shift_key() { 5.0 } else { 1.0 };
                     if moved || dx.abs() > 3.0 {
-                        let mut v0 = v0;
-                        if !moved && self.sub_edit == Some(w) {
-                            self.sub_commit();
+                        let (mut x0, mut v0) = (x0, v0);
+                        if !moved {
+                            if self.sub_edit == Some(w) {
+                                self.sub_commit();
+                            }
+                            // the value starts moving from where it was, with no jump
+                            // over the 3 px dead zone
+                            x0 = x;
                             if let Pw::SubNum(i) = w {
                                 v0 = self.sub_num(i);
                             }
+                            self.sub_drag_fast = fast;
+                        } else if fast != self.sub_drag_fast {
+                            // Shift pressed or let go mid-drag: go on from here
+                            x0 = x;
+                            if let Pw::SubNum(i) = w {
+                                v0 = self.sub_num(i);
+                            }
+                            self.sub_drag_fast = fast;
                         }
                         self.sub_drag = Some((w, x0, v0, true));
-                        let fast = if self.mods.shift_key() { 5.0 } else { 1.0 };
+                        let dx = (x - x0) / self.bar.scale;
                         if let Pw::SubNum(i) = w {
                             let v = v0 + dx * sub_num_step(i) * fast;
                             // drags snap leading and tracking to 0.25 %; typing keeps 4 decimals
@@ -3266,6 +3532,17 @@ impl App {
     fn key(&mut self, key: &Key) {
         self.hold_cancel();
         let ctrl = self.mods.control_key() || self.mods.super_key();
+        // Tab moves between the subtitle panel's fields
+        if matches!(key, Key::Named(NamedKey::Tab)) && self.open == Some(Open::Act(Act::Sub)) {
+            self.sub_tab(self.mods.shift_key());
+            return;
+        }
+        // Esc closes the weight menu first
+        if matches!(key, Key::Named(NamedKey::Escape)) && self.sub_weights_open {
+            self.sub_weights_open = false;
+            self.pdirty = true;
+            return;
+        }
         // text field first
         if self.edit.is_some() && self.sub_edit.is_some() {
             match key {
@@ -3422,6 +3699,13 @@ impl App {
                     self.pl.sel = (0..self.pl.items.len()).collect();
                     self.ddirty = true;
                 }
+                // F in picture-in-picture goes back to the full window, fullscreen
+                ("f", false) if self.pip.is_some() => {
+                    self.exit_pip();
+                    if let Some(w) = &self.window {
+                        w.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                    }
+                }
                 ("f", false) => self.toggle_fullscreen(),
                 (",", false) => self.act(Act::FPrev, false, 0.0),
                 (".", false) => self.act(Act::FNext, false, 0.0),
@@ -3433,6 +3717,7 @@ impl App {
                     self.add_marker(t, false);
                 }
                 ("p", false) => self.toggle_drawer(),
+                ("t", false) => self.act(Act::Top, false, 0.0),
                 ("q", false) if drawer_keys => {
                     self.pl.queue_selected();
                     self.sync_next();
@@ -3480,7 +3765,8 @@ impl ApplicationHandler<UserEv> for App {
             .with_inner_size(LogicalSize::new(1280.0, 720.0))
             // always opens maximized; 1280x720 is the size it restores to
             .with_maximized(true)
-            .with_min_inner_size(LogicalSize::new(1120.0, 540.0)); // the Panel bar needs 1120 px (ui::fit_tests)
+            .with_min_inner_size(LogicalSize::new(1200.0, 540.0)) // the Panel bar needs 1200 px (ui::fit_tests)
+            .with_window_level(if self.cfg.always_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
         #[cfg(windows)]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -3701,8 +3987,20 @@ impl ApplicationHandler<UserEv> for App {
                 // the menu belongs to where the window was: it closes when the window moves
                 self.close_menu();
                 self.place_osd();
+                if self.pip.is_some() {
+                    self.pip_moved = true;
+                }
+            }
+            // a click on the taskbar button minimizes the picture-in-picture window:
+            // the full window comes back instead
+            WindowEvent::Resized(s) if self.pip.is_some() && (s.width == 0 || self.window.as_ref().and_then(|w| w.is_minimized()) == Some(true)) => {
+                log("picture-in-picture minimized: back to the full window");
+                self.exit_pip();
             }
             WindowEvent::Resized(s) => {
+                if self.pip.is_some() {
+                    self.pip_moved = true;
+                }
                 self.close_menu();
                 self.size = (s.width, s.height);
                 self.place_bar(true);
@@ -3719,6 +4017,27 @@ impl ApplicationHandler<UserEv> for App {
             WindowEvent::CursorLeft { .. } => self.left_window(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_at = (position.x, position.y);
+                if let Some((px, py)) = self.pip_press {
+                    let s = self.bar.scale as f64;
+                    if (position.x - px).abs() > 4.0 * s || (position.y - py).abs() > 4.0 * s {
+                        self.pip_press = None;
+                        self.last_click = None;
+                        if let Some(Err(e)) = self.window.as_ref().map(|w| w.drag_window()) {
+                            log(&format!("picture-in-picture drag: {e}"));
+                        }
+                    }
+                }
+                if self.pip.is_some() {
+                    if let Some(w) = &self.window {
+                        w.set_cursor(match self.pip_edge() {
+                            Some(ResizeDirection::NorthWest | ResizeDirection::SouthEast) => CursorIcon::NwseResize,
+                            Some(ResizeDirection::NorthEast | ResizeDirection::SouthWest) => CursorIcon::NeswResize,
+                            Some(ResizeDirection::West | ResizeDirection::East) => CursorIcon::EwResize,
+                            Some(_) => CursorIcon::NsResize,
+                            None => CursorIcon::Default,
+                        });
+                    }
+                }
                 self.hovering_bar = false;
                 if self.view.hover.is_some() && self.drag.is_none() {
                     self.view.hover = None;
@@ -3745,6 +4064,38 @@ impl ApplicationHandler<UserEv> for App {
                 self.close_menu();
             }
             WindowEvent::Focused(false) => self.close_menu(),
+            // picture-in-picture took the focus with no click in it (its taskbar button,
+            // Alt+Tab): the full window comes back, unless a click follows at once
+            WindowEvent::Focused(true) if self.pip.is_some() && self.pip_since.elapsed() > Duration::from_millis(700) => {
+                self.pip_focus = Some(Instant::now());
+            }
+            // picture-in-picture: the video drags the window, its edges resize it
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if self.pip.is_some() => {
+                self.pip_focus = None;
+                // a double click goes back to the full window as it was
+                let now = Instant::now();
+                if self.pip_edge().is_none() && self.last_click.is_some_and(|t| now - t < Duration::from_millis(400)) {
+                    self.last_click = None;
+                    log("picture-in-picture double click: back to the full window");
+                    self.exit_pip();
+                    return;
+                }
+                self.last_click = Some(now);
+                // an edge resizes at once; the video drags once the cursor moves 4 px,
+                // so a double click is not lost to the drag
+                match self.pip_edge() {
+                    Some(d) => {
+                        if let Some(Err(e)) = self.window.as_ref().map(|w| w.drag_resize_window(d)) {
+                            log(&format!("picture-in-picture resize: {e}"));
+                        }
+                    }
+                    None => self.pip_press = Some(self.cursor_at),
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } if self.pip.is_some() => {
+                self.pip_press = None;
+            }
+            WindowEvent::MouseInput { button: MouseButton::Right, .. } if self.pip.is_some() => {}
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 // with no file open, a click on the empty video opens files; a click that
                 // only closes a panel or the drawer does not
@@ -3877,6 +4228,33 @@ impl ApplicationHandler<UserEv> for App {
         } else {
             self.place_bar(false);
         }
+        // picture-in-picture: focus with no click brings the full window back; a moved
+        // or resized window is remembered
+        if self.pip_focus.is_some_and(|t| t.elapsed() > Duration::from_millis(250)) {
+            log("picture-in-picture focused from outside: back to the full window");
+            self.exit_pip();
+        }
+        if self.pip_moved && self.pip.is_some() && self.drag.is_none() {
+            self.pip_moved = false;
+            self.save_pip_rect();
+        }
+        // hover blends: redraw while one moves
+        let mut hover_moving = false;
+        if self.pfades.follow(self.phover.filter(|_| self.open.is_some())) {
+            self.pdirty = true;
+            hover_moving = true;
+        }
+        if self.bfades.follow(self.view.hover) {
+            hover_moving = true;
+        }
+        self.view.hov = self.bfades.now();
+        for i in 0..self.menus.len() {
+            let h = self.menus[i].hover;
+            if self.menus[i].fades.follow(h) {
+                hover_moving = true;
+                self.show_menu(i);
+            }
+        }
         if self.open.is_some() && self.pdirty {
             self.build_panel();
         }
@@ -3904,7 +4282,7 @@ impl ApplicationHandler<UserEv> for App {
         let osd_live = self.osd_msg.is_some() || self.updating.is_some() || self.menu_scrolling.is_some() || self.back_expect.is_some() || self.play_until.is_some();
         let next = if osd_live {
             now + Duration::from_millis(33)
-        } else if fading || self.drag.is_some() || self.pdrag.is_some() || self.hold.is_some() {
+        } else if fading || hover_moving || self.tip_moving() || self.drag.is_some() || self.pdrag.is_some() || self.hold.is_some() {
             now + Duration::from_millis(16)
         } else if self.show || self.toast.is_some() || self.osd_msg.is_some() || self.tip_act.is_some() {
             // wake at the bar's hide time, unless that is past: the bar is kept up (no file,
@@ -3952,6 +4330,14 @@ impl App {
                 self.pdirty = true;
             }
             Some("arkvid-enter") => self.key(&Key::Named(NamedKey::Enter)),
+            // arkvid-keypress tab|esc|<char>: a key as the window gets it
+            Some("arkvid-keypress") => match a.get(1).map(String::as_str) {
+                Some("tab") => self.key(&Key::Named(NamedKey::Tab)),
+                Some("esc") => self.key(&Key::Named(NamedKey::Escape)),
+                Some(c) => self.key(&Key::Character(c.into())),
+                None => {}
+            },
+            Some("arkvid-pip") => self.act(Act::Pip, false, 0.0),
             Some("arkvid-subsearch") => self.search_subs(false),
             // arkvid-restart: act as if an update was swapped in
             Some("arkvid-restart") => {
@@ -4323,6 +4709,9 @@ fn main() {
         open: None,
         phits: Vec::new(),
         phover: None,
+        pfades: Default::default(),
+        tip_fade: (0.0, 0.0, Instant::now()),
+        bfades: Default::default(),
         pdrag: None,
         pcursor: (0.0, 0.0),
         sub_scroll: 0.0,
@@ -4330,6 +4719,12 @@ fn main() {
         sub_edit: None,
         edit_fresh: false,
         sub_hsb: None,
+        sub_drag_fast: 1.0,
+        pip: None,
+        pip_since: Instant::now(),
+        pip_focus: None,
+        pip_moved: false,
+        pip_press: None,
         sub_override_now: "scale",
         sub_pos_key: (0, 0),
         sub_drag: None,

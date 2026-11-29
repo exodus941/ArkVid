@@ -23,12 +23,22 @@ Status: agreed on 2026-11-26. Built on Windows on 2026-11-26; open items are at 
 - IINA layout: a control bar along the bottom edge, over the video.
 - The playlist is in a side drawer.
 - No large settings window. Most behaviour is fixed.
-- Every UI animation takes 250 ms.
+- Every UI animation takes 250 ms. Hover changes in the bar, panels and menus blend over 250 ms (ease-out).
+- Every icon is from Tabler Icons.
 - All buttons sit in the bottom bar for now. We sort them later.
-- Three bar styles, switched with Ctrl / Cmd + B:
+- Four bar styles, switched with Ctrl / Cmd + B:
   1. Panel: a dark panel, 88 px.
   2. Glass: no panel, white icons over a fade from black, 112 px.
   3. Compact: one 56 px row, the seek bar between the two button groups.
+  4. Compact Glass: Compact's row at the foot of Glass's 112 px fade.
+- Always on top (bar button, right-click menu, T): the window stays above other windows. The setting persists.
+- Picture-in-picture (bar button, right-click menu):
+  - The same window turns borderless, with square corners and the system drop shadow, above every other window (games too).
+  - Its first size is a third of the screen each way, at the bottom right. A move or resize is remembered (`pip_rect`).
+  - A press on the video drags the window; the 8 px edges resize it (smallest 520 x 293).
+  - The bar is Compact Glass, shown on hover: Previous, Play, Next, frame back, frame forward, volume; then Restore full view and the time. The seek bar runs flat along the bottom edge, full width, with a round grab knob; the bottom 16 px take the press ("0:37 / 2:49"; a click switches to the remaining time).
+  - No right-click menu. The OSD sits 32 px from the edges.
+  - Restore full view, a double click on the video, a click on the taskbar button, or a focus from outside (Alt+Tab) brings the full window back as it was.
 - The bar shows while the cursor is near the bottom (the bar plus one bar height above) and hides at once when it moves above. It also hides 2 s after the mouse stops, unless the cursor is on the bar.
 
 ### Bottom bar buttons
@@ -130,6 +140,8 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
   - Left: Load file and Find online in one row; the sync line and its buttons; then one list of Off, the tracks (tagged "embedded" or "file") and the online results. The list scrolls (wheel) and ends where the right column ends. A cut-off name ends in "…" and shows in full in a tooltip.
   - The selected row has a 4 px accent strip at its right edge with a tail fading to the left (screen blend). Other rows get a faint fill on hover. Rows stop 8 px before the scrollbar.
   - Right: Font; Size (pt) and Weight (the weights the font has); Leading and Tracking (percent); Colour (swatch, hex, H S B); Stroke, Shadow opacity, Shadow spread (the blur radius), Shadow distance and Elevation (screen px, -512 to 512, up positive), each a slider with a number field; an "Override SRT formatting" switch.
+  - Tab and Shift+Tab move through the fields and menus in reading order: Font, Size, Weight, Leading, Tracking, hex, H, S, B, Stroke, the three shadow values, Elevation. Tab applies the field it leaves. Esc closes the weight menu.
+  - H, S and B drags each cross their whole range in 200 px. A drag starts from the value as shown, with no jump; Shift (5x) pressed mid-drag goes on from the current value.
   - Sliders snap to their default when the knob comes within 1.25 % of the track or 4 px of it, whichever is wider.
   - A number field away from its default (size, leading, tracking, stroke, the three shadow values, elevation) shows a reset button at its right on hover, in place of its unit. Resetting the size makes it follow the screen again.
   - Defaults (the user's, 2026-11-29): Figtree Regular 400 (built in), leading 100 %, tracking 0 %, white, stroke 2 px, shadow opacity 13 %, spread 0.5 px, distance 1.6 px, elevation 0, override off. Size follows the height of the screen the window is on: 32 at 1080 px, 40 at 1440, 48 at 2160, straight lines between and beyond, rounded to the nearest 4. A value the user changes stays; a set size stops following the screen. Settings from before these defaults (no `sub_style_version = 2`) take them once.
@@ -190,7 +202,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - Playback speed is a slider with 12 stops: 0.25x steps to 2x, then 2.5x, 3x, 3.5x and 4x. A held speed (8x) shows at the top stop.
 - Right-click on the video opens a menu with every bar action: Open; Play/Pause, Stop, Previous and Next video; Loop (submenu: Loop, A-B Looper, Loop Cutter); Speed (submenu of the 12 stops); Subtitles; Mute; Video (submenu: Zoom with its own submenu, Black Bar Removal, HDR Fixer, Colour Correction, Filters); Snapshot; Playlist; Fullscreen; Bar style (submenu); Check for updates. The first row, above a separator, is Install ArkVid on a portable copy and Reinstall ArkVid once installed. Rows show shortcuts and current values; toggles show a tick.
 - Menus are popup windows of their own: they open down and right of the cursor, flip left or move up near an edge, and stay inside the monitor's work area even past the video window's edges. A submenu opens beside its row. Esc, a click elsewhere, leaving the app, or moving or resizing the window closes them. A menu taller than the work area is cut to it and scrolls: a strip at the top or bottom shows only where there is more, and resting the cursor on it scrolls 6 px a frame. The main menu has no tick column (Mute reads Unmute while muted); submenus of choices keep one.
-- Tooltips show at once (no delay) and let the mouse through.
+- Tooltips show at once (no delay), fade in and out over 125 ms, and let the mouse through.
 - A click on the right-hand time switches it between the total and the time left ("-00:40:00"), saved as `show_remaining`.
 - The seek track takes the room between the controls; the times drop out when it would be under 48 px. Compact at a narrow window (no room between its button groups) draws the track as a line along the bar's top edge.
 - The window title always names the app and its version: "ArkVid 0.7.8", or "<video> - ArkVid 0.7.8".
@@ -199,7 +211,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - Media keys and the system media controls work, also with ArkVid in the background: play/pause, play, pause, stop, next and previous (through ArkVid's playlist), forward and rewind (10 s). Volume keys change the system volume, as in every player.
 - A sideways scroll does nothing: no timeline scrubbing on Windows or macOS.
 - A new OSD message over one that shows replaces it at full strength, with no new fade-in.
-- The window is at least 1120 px wide: the Panel bar needs 1120 px with every button.
+- The window is at least 1200 px wide: the Panel bar needs 1200 px with every button.
 - Every bar tooltip names its keyboard shortcut.
 
 ## Open items

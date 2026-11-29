@@ -118,7 +118,11 @@ impl<'a> Ui<'a> {
     fn x1(&self) -> f32 {
         self.cols.map(|c| self.d(c.1)).unwrap_or(self.w - self.d(PAD))
     }
-    fn hot(&self, w: Pw) -> bool {
+    /// How far the hover on `w` has come in (0..1, animated over 250 ms).
+    fn hot(&self, w: Pw) -> f32 {
+        FADES.with(|f| f.borrow().iter().find(|(p, _)| *p == w).map(|(_, a)| *a)).unwrap_or(if self.hover == Some(w) { 1.0 } else { 0.0 })
+    }
+    fn is_hot(&self, w: Pw) -> bool {
         self.hover == Some(w)
     }
     fn text(&mut self, t: &str, px: f32, f: Face, x: f32, base: f32, c: u32) -> f32 {
@@ -191,14 +195,14 @@ impl<'a> Ui<'a> {
         // the X first, so it wins over its row
         self.hits.push(PHit { w: del, r: xr, slide: None });
         let hot_x = self.hot(del);
-        let hot_row = self.hot(id) || hot_x;
+        let hot_row = self.hot(id).max(hot_x);
         let hl = rect(self.d(PAD), y, self.w - self.d(2.0 * PAD), h);
         if let Some(pm) = self.pm.as_mut() {
-            if hot_row {
-                rrect(pm, hl, self.s * 6.0, &paint(PANEL2, 1.0));
+            if hot_row > 0.0 {
+                rrect(pm, hl, self.s * 6.0, &paint(PANEL2, hot_row));
             }
         }
-        let c = if hot_x { S100 } else if hot_row { S300 } else { S500 };
+        let c = mix(mix(S500, S300, hot_row), S100, hot_x);
         if let Some(pm) = self.pm.as_mut() {
             self.icons.draw(pm, X_ICON, c, self.s * 14.0, xr.left() + xr.width() / 2.0, y + h / 2.0);
         }
@@ -225,11 +229,11 @@ impl<'a> Ui<'a> {
         self.hits.push(PHit { w: id, r, slide: None });
         let hot = self.hot(id);
         if let Some(pm) = self.pm.as_mut() {
-            if hot {
-                rrect(pm, r, self.s * 6.0, &paint(PANEL2, 1.0));
+            if hot > 0.0 {
+                rrect(pm, r, self.s * 6.0, &paint(PANEL2, hot));
             }
         }
-        let c = if selected { ACCENT } else if hot { S100 } else { S300 };
+        let c = if selected { ACCENT } else { mix(S300, S100, hot) };
         let base = y + self.d(21.0);
         let rw = if right.is_empty() { 0.0 } else { self.tw(right, 12.0, Face::Mono) + self.d(8.0 + INSET) };
         let lx = if ticks { self.d(PAD + INSET + 20.0) } else { self.d(PAD + INSET) };
@@ -263,7 +267,7 @@ impl<'a> Ui<'a> {
             let on = sel == Some(i);
             let hot = self.hot(*id);
             if let Some(pm) = self.pm.as_mut() {
-                let bg = if on { ACCENT_FILL } else if hot { S600 } else { PANEL2 };
+                let bg = if on { ACCENT_FILL } else { mix(PANEL2, S600, hot) };
                 rrect(pm, r, self.s * 6.0, &paint(bg, 1.0));
             }
             let tw = self.tw(l, 12.0, Face::Ui);
@@ -277,7 +281,7 @@ impl<'a> Ui<'a> {
     pub fn slider(&mut self, id: Pw, label: &str, value: f32, min: f32, max: f32, shown: &str, bipolar: bool) {
         let (x0, x1, y) = (self.x0(), self.x1(), self.y);
         let hot = self.hot(id);
-        self.text(label, 12.0, Face::Ui, x0, y + self.d(16.0), if hot { S100 } else { S300 });
+        self.text(label, 12.0, Face::Ui, x0, y + self.d(16.0), mix(S300, S100, hot));
         let vw = self.tw(shown, 12.0, Face::Mono);
         self.text(shown, 12.0, Face::Mono, x1 - vw, y + self.d(16.0), S400);
         let cy = y + self.d(32.0 + self.air);
@@ -327,12 +331,7 @@ impl<'a> Ui<'a> {
         self.hits.push(PHit { w: id, r, slide: None });
         let hot = self.hot(id);
         if let Some(pm) = self.pm.as_mut() {
-            let bg = match (primary, hot) {
-                (true, false) => ACCENT_FILL,
-                (true, true) => 0x0099D9,
-                (false, false) => PANEL2,
-                (false, true) => S600,
-            };
+            let bg = if primary { mix(ACCENT_FILL, 0x0099D9, hot) } else { mix(PANEL2, S600, hot) };
             rrect(pm, r, self.s * 6.0, &paint(bg, 1.0));
         }
         let tw = self.tw(label, 13.0, Face::Medium);
@@ -413,7 +412,7 @@ impl<'a> Ui<'a> {
         // a changed value shows a reset button at the field's right on hover; it comes
         // before the field, so it wins the click
         let reset = match id {
-            Pw::SubNum(n) if editing.is_none() && self.changed.contains(&id) && (self.hot(id) || self.hot(Pw::SubReset(n))) => Some(Pw::SubReset(n)),
+            Pw::SubNum(n) if editing.is_none() && self.changed.contains(&id) && (self.is_hot(id) || self.is_hot(Pw::SubReset(n))) => Some(Pw::SubReset(n)),
             _ => None,
         };
         let rb = rect(r.right() - self.d(28.0), r.top() + self.d(4.0), self.d(24.0), r.height() - self.d(8.0));
@@ -422,12 +421,12 @@ impl<'a> Ui<'a> {
         }
         self.hits.push(PHit { w: id, r, slide: None });
         let unit = if reset.is_some() { "" } else { unit };
-        let hot = self.hot(id) && drag && editing.is_none();
+        let hot = if drag && editing.is_none() { self.hot(id) } else { 0.0 };
         if let Some(pm) = self.pm.as_mut() {
             if editing.is_some() {
                 rstroke(pm, r, self.s * 6.0, self.s.max(1.0), ACCENT, PANEL2);
             } else {
-                rrect(pm, r, self.s * 6.0, &paint(if hot { S600 } else { PANEL2 }, 1.0));
+                rrect(pm, r, self.s * 6.0, &paint(mix(PANEL2, S600, hot), 1.0));
             }
         }
         let base = r.top() + self.d(21.0);
@@ -461,10 +460,10 @@ impl<'a> Ui<'a> {
         if let Some(rid) = reset {
             let on = self.hot(rid);
             if let Some(pm) = self.pm.as_mut() {
-                if on {
-                    rrect(pm, rb, self.s * 4.0, &paint(PANEL2, 1.0));
+                if on > 0.0 {
+                    rrect(pm, rb, self.s * 4.0, &paint(PANEL2, on));
                 }
-                self.icons.draw(pm, RESET_ICON, if on { S100 } else { S300 }, self.s * 14.0, rb.left() + rb.width() / 2.0, rb.top() + rb.height() / 2.0);
+                self.icons.draw(pm, RESET_ICON, mix(S300, S100, on), self.s * 14.0, rb.left() + rb.width() / 2.0, rb.top() + rb.height() / 2.0);
             }
         }
         if editing.is_some() && !selected {
@@ -506,7 +505,7 @@ impl<'a> Ui<'a> {
         let h = self.d(CONTROL_H);
         self.hits.push(PHit { w: id, r: rect(x0, y, x1 - x0, h), slide: None });
         let hot = self.hot(id);
-        self.text(label, 13.0, Face::Ui, x0, y + self.d(21.0), if hot { S100 } else { S300 });
+        self.text(label, 13.0, Face::Ui, x0, y + self.d(21.0), mix(S300, S100, hot));
         let (sw, sh) = (self.d(36.0), self.d(20.0));
         let r = rect(x1 - sw, y + (h - sh) / 2.0, sw, sh);
         let kr = sh / 2.0 - self.s * 2.0;
@@ -577,12 +576,12 @@ impl<'a> Ui<'a> {
                 let r = rect(0.0, top, rx1 - x0, row);
                 if *sel {
                     selected_strip(l, r, self.s);
-                } else if hot {
-                    rrect(l, r, self.s * 6.0, &paint(PANEL2, 1.0));
+                } else if hot > 0.0 {
+                    rrect(l, r, self.s * 6.0, &paint(PANEL2, hot));
                 }
                 let base = top + self.d(21.0);
                 let nx = self.d(INSET);
-                let w = self.fonts.draw(l, &shown, self.d(13.0), Face::Ui, nx, base, if *sel || hot { S100 } else { S300 });
+                let w = self.fonts.draw(l, &shown, self.d(13.0), Face::Ui, nx, base, if *sel { S100 } else { mix(S300, S100, hot) });
                 if !tag.is_empty() {
                     self.fonts.draw(l, tag, self.d(12.0), Face::Ui, nx + w + self.d(6.0), base, S500);
                 }
@@ -638,12 +637,12 @@ impl<'a> Ui<'a> {
             hits.insert(0, PHit { w: *id, r: rr, slide: None });
             let hot = self.hot(*id);
             if let Some(pm) = self.pm.as_mut() {
-                if hot {
-                    rrect(pm, rr, self.s * 6.0, &paint(S600, 1.0));
+                if hot > 0.0 {
+                    rrect(pm, rr, self.s * 6.0, &paint(S600, hot));
                 }
             }
             let t = self.fonts.fit(label, self.d(13.0), Face::Ui, rr.width() - 2.0 * self.d(INSET));
-            self.text(&t, 13.0, Face::Ui, rr.left() + self.d(INSET), rr.top() + self.d(19.0), if *on { ACCENT } else if hot { S100 } else { S300 });
+            self.text(&t, 13.0, Face::Ui, rr.left() + self.d(INSET), rr.top() + self.d(19.0), if *on { ACCENT } else { mix(S300, S100, hot) });
         }
         // the menu's rows and its box come before every other target
         hits.extend(self.hits.drain(..));
@@ -681,11 +680,11 @@ fn selected_strip(pm: &mut Pixmap, r: Rect, s: f32) {
     pm.draw_pixmap(0, 0, row.as_ref(), &pp, Transform::identity(), None);
 }
 
-const RESET_ICON: &str = r#"<path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4.5h4.5" fill="none" stroke="C" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;
-const CHEVRON: &str = r#"<path d="M6 9l6 6 6-6" fill="none" stroke="C" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>"#;
+const RESET_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14l-4 -4l4 -4"/><path d="M5 10h11a4 4 0 1 1 0 8h-1"/></g>"#; // Tabler "arrow-back-up" (undo)
+const CHEVRON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6l6 -6"/></g>"#;
 
-const X_ICON: &str = r#"<path d="M18 6l-12 12M6 6l12 12" fill="none" stroke="C" stroke-width="2" stroke-linecap="round"/>"#;
-const CHECK: &str = r#"<path d="M5 12.5l4.5 4.5L19 7" fill="none" stroke="C" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>"#;
+pub const X_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></g>"#;
+const CHECK: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5l10 -10"/></g>"#;
 
 /// Run `build` to measure, then again to paint on a panel of the measured height.
 pub fn render(
@@ -714,7 +713,13 @@ pub fn render(
     (ui.pm.take().unwrap(), ui.hits)
 }
 
+/// The hover amounts the next render draws with (gfx::Fades::now).
+pub fn set_fades(f: Vec<(Pw, f32)>) {
+    FADES.with(|x| *x.borrow_mut() = f);
+}
+
 thread_local! {
+    static FADES: std::cell::RefCell<Vec<(Pw, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// the last panel's cut-off rows and their full names
     static TIPS: std::cell::RefCell<Vec<(Pw, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }

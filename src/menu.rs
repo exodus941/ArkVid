@@ -19,6 +19,8 @@ pub enum Item {
     Snapshot,
     Playlist,
     Fullscreen,
+    OnTop,
+    Pip,
     StyleSub,
     MarkersSub,
     Updates,
@@ -80,12 +82,12 @@ impl Item {
     }
 }
 
-const ALL: [Item; 27] = [
+const ALL: [Item; 29] = [
     Item::Open, Item::Play, Item::Stop, Item::Prev, Item::Next, Item::LoopSub, Item::SpeedSub,
     Item::Subtitles, Item::Mute, Item::VideoSub, Item::Snapshot, Item::Playlist, Item::Fullscreen,
     Item::StyleSub, Item::Updates, Item::Install, Item::LoopToggle, Item::AbLoop, Item::Cutter,
     Item::ZoomSub, Item::Bars, Item::Hdr, Item::Color, Item::Filters, Item::FitWindow,
-    Item::MarkersSub, Item::AddMarker,
+    Item::MarkersSub, Item::AddMarker, Item::OnTop, Item::Pip,
 ];
 
 /// Which menu a window shows.
@@ -117,6 +119,7 @@ pub struct State {
     pub installed: bool,
     /// the video's markers: time label and name
     pub markers: Vec<(String, String)>,
+    pub on_top: bool,
 }
 
 pub const SPEEDS: [&str; 12] = ["0.25\u{00D7}", "0.50\u{00D7}", "0.75\u{00D7}", "1.00\u{00D7}", "1.25\u{00D7}", "1.50\u{00D7}", "1.75\u{00D7}", "2.00\u{00D7}", "2.50\u{00D7}", "3.00\u{00D7}", "3.50\u{00D7}", "4.00\u{00D7}"];
@@ -158,6 +161,8 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
                 row(Item::Snapshot, "Snapshot", "S", false),
                 row(Item::Playlist, "Playlist", "P", false),
                 row(Item::Fullscreen, "Fullscreen", "F", false),
+                row(Item::OnTop, if s.on_top { "Always on top: on" } else { "Always on top" }, "T", false),
+                row(Item::Pip, "Picture-in-picture", "", false),
                 row(Item::MarkersSub, "Markers", &if s.markers.is_empty() { SUB.to_string() } else { format!("{} {SUB}", s.markers.len()) }, false),
                 row(Item::StyleSub, "Bar style", SUB, false),
                 None,
@@ -205,6 +210,7 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
             row(Item::Style(0), "Panel", concat!(ctrl!(), "+B"), s.style == 0),
             row(Item::Style(1), "Glass", "", s.style == 1),
             row(Item::Style(2), "Compact", "", s.style == 2),
+            row(Item::Style(3), "Compact Glass", "", s.style == 3),
         ],
     }
 }

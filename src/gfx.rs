@@ -241,3 +241,75 @@ pub fn fmt_short(t: f64) -> String {
         format!("{}:{:02}", s / 60, s % 60)
     }
 }
+
+/// Colour `a` blended toward `b` by `t` (0..1).
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |sh: u32| {
+        let (x, y) = (((a >> sh) & 0xFF) as f32, ((b >> sh) & 0xFF) as f32);
+        ((x + (y - x) * t).round() as u32) << sh
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// Every hover change animates over this time (SPEC: 250 ms).
+pub const HOVER_ANIM: f32 = 0.25;
+
+/// Hover amounts (0..1) per target: the new target rises and the old one falls over
+/// HOVER_ANIM, each from where it was.
+#[derive(Clone)]
+pub struct Fades<K: PartialEq + Copy> {
+    items: Vec<(K, f32, f32, std::time::Instant)>,
+    cur: Option<K>,
+}
+
+impl<K: PartialEq + Copy> Default for Fades<K> {
+    fn default() -> Self {
+        Fades { items: Vec::new(), cur: None }
+    }
+}
+
+impl<K: PartialEq + Copy> Fades<K> {
+    fn at(from: f32, to: f32, t0: std::time::Instant, now: std::time::Instant) -> f32 {
+        let k = ((now - t0).as_secs_f32() / HOVER_ANIM).min(1.0);
+        let e = 1.0 - (1.0 - k) * (1.0 - k);
+        from + (to - from) * e
+    }
+    /// Follow `hover`: true when it changed or is still moving (redraw).
+    pub fn follow(&mut self, hover: Option<K>) -> bool {
+        if hover != self.cur {
+            self.set(hover);
+            return true;
+        }
+        self.moving()
+    }
+    /// The hover moved to `hover`.
+    pub fn set(&mut self, hover: Option<K>) {
+        self.cur = hover;
+        let now = std::time::Instant::now();
+        for it in self.items.iter_mut() {
+            let to = if Some(it.0) == hover { 1.0 } else { 0.0 };
+            if to != it.2 {
+                *it = (it.0, Self::at(it.1, it.2, it.3, now), to, now);
+            }
+        }
+        if let Some(h) = hover {
+            if !self.items.iter().any(|i| i.0 == h) {
+                self.items.push((h, 0.0, 1.0, now));
+            }
+        }
+        self.items.retain(|i| i.2 > 0.0 || Self::at(i.1, i.2, i.3, now) > 0.0);
+    }
+    pub fn amount(&self, k: K) -> f32 {
+        let now = std::time::Instant::now();
+        self.items.iter().find(|i| i.0 == k).map(|i| Self::at(i.1, i.2, i.3, now)).unwrap_or(0.0)
+    }
+    /// Some hover is still moving.
+    pub fn moving(&self) -> bool {
+        let now = std::time::Instant::now();
+        self.items.iter().any(|i| (now - i.3).as_secs_f32() < HOVER_ANIM)
+    }
+    pub fn now(&self) -> Vec<(K, f32)> {
+        self.items.iter().map(|i| (i.0, self.amount(i.0))).collect()
+    }
+}

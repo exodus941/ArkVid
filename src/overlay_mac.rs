@@ -357,3 +357,6 @@ pub fn clipboard_text() -> Option<String> {
 pub fn open_url(url: &str) {
     let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
 }
+
+/// A borderless Mac window has square corners already.
+pub fn square_corners(_hwnd: isize, _square: bool) {}

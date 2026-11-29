@@ -20,6 +20,10 @@ pub struct Config {
     pub export_mode: u8,  // 0 lossless, 1 smart cut
     pub export_scale: u8, // percent: 100, 66, 50, 33, 25
     pub repeat_playlist: bool,
+    /// the window stays above other windows
+    pub always_on_top: bool,
+    /// the picture-in-picture window: x, y, width, height in screen pixels
+    pub pip_rect: Option<(i32, i32, u32, u32)>,
     pub resume_playback: bool,
     pub show_remaining: bool,
     pub install_offered: bool,
@@ -41,6 +45,8 @@ impl Default for Config {
             export_mode: 1,
             export_scale: 100,
             repeat_playlist: false,
+            always_on_top: false,
+            pip_rect: None,
             resume_playback: true,
             show_remaining: false,
             install_offered: false,
@@ -216,7 +222,7 @@ impl Config {
     fn set(&mut self, k: &str, v: &str) {
         let b = |v: &str| v == "1" || v == "true";
         match k {
-            "bar_style" => self.bar_style = v.parse().unwrap_or(0).min(2),
+            "bar_style" => self.bar_style = v.parse().unwrap_or(0).min(3),
             "volume" => self.volume = v.parse().unwrap_or(100.0f64).clamp(0.0, 200.0),
             // a key pasted in plain text is taken, and saved protected from now on
             "opensubtitles_api_key" if !v.is_empty() => self.opensubtitles_api_key = v.to_string(),
@@ -231,6 +237,13 @@ impl Config {
                 self.export_scale = if [100, 66, 50, 33, 25].contains(&s) { s } else { 100 };
             }
             "repeat_playlist" => self.repeat_playlist = b(v),
+            "always_on_top" => self.always_on_top = b(v),
+            "pip_rect" => {
+                let n: Vec<i64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if n.len() == 4 && n[2] >= 160 && n[3] >= 90 {
+                    self.pip_rect = Some((n[0] as i32, n[1] as i32, n[2] as u32, n[3] as u32));
+                }
+            }
             "resume_playback" => self.resume_playback = b(v),
             "show_remaining" => self.show_remaining = b(v),
             "install_offered" => self.install_offered = b(v),
@@ -244,7 +257,7 @@ impl Config {
     pub fn save(&self) {
         let text = format!(
             "; ArkVid settings\n\
-             ; 0 panel, 1 glass, 2 compact (Ctrl+B)\n\
+             ; 0 panel, 1 glass, 2 compact, 3 compact glass (Ctrl+B)\n\
              bar_style = {}\n\
              volume = {}\n\
              ; your own key from opensubtitles.com (Consumers): paste it here, and ArkVid\n\
@@ -258,6 +271,10 @@ impl Config {
              ; clip export size in percent: 100, 66, 50, 33, 25\n\
              export_scale = {}\n\
              repeat_playlist = {}\n\
+             ; the window stays above other windows\n\
+             always_on_top = {}\n\
+             ; the picture-in-picture window: x, y, width, height (empty: a third of the screen)\n\
+             pip_rect = {}\n\
              ; reopen each video where it was left (playlist drawer: Resume)\n\
              resume_playback = {}\n\
              ; the bar's right-hand time: 0 total, 1 remaining (click it to switch)\n\
@@ -275,6 +292,8 @@ impl Config {
             self.export_mode,
             self.export_scale,
             self.repeat_playlist as u8,
+            self.always_on_top as u8,
+            self.pip_rect.map(|(x, y, w, h)| format!("{x},{y},{w},{h}")).unwrap_or_default(),
             self.resume_playback as u8,
             self.show_remaining as u8,
             self.install_offered as u8,

@@ -426,7 +426,7 @@ pub fn drop_index(hits: &[DHit], y: f32, len: usize) -> usize {
     len
 }
 
-pub const X_ICON: &str = r#"<path d="M6 6l12 12M18 6 6 18" fill="none" stroke="C" stroke-width="2" stroke-linecap="round"/>"#;
+pub const X_ICON: &str = crate::panel::X_ICON;
 
 #[cfg(test)]
 mod tests {

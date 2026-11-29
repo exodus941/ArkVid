@@ -328,3 +328,12 @@ pub fn open_url(url: &str) {
     // CREATE_NO_WINDOW: no console flashes up
     let _ = std::process::Command::new("cmd").raw_arg(format!("/C start \"\" \"{url}\"")).creation_flags(0x0800_0000).spawn();
 }
+
+/// Square corners on the window (picture-in-picture), or Windows 11's rounded default.
+pub fn square_corners(hwnd: isize, square: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND};
+    let pref = if square { DWMWCP_DONOTROUND } else { DWMWCP_DEFAULT };
+    unsafe {
+        DwmSetWindowAttribute(hwnd as _, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &pref as *const _ as *const _, std::mem::size_of_val(&pref) as u32);
+    }
+}
