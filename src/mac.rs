@@ -8,7 +8,7 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool, Imp, Sel},
     sel,
 };
-use objc2_foundation::{NSArray, NSPoint, NSRect, NSString, NSURL};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 
 fn window_of(view: isize) -> *mut AnyObject {
     let view = view as *mut AnyObject;
@@ -125,6 +125,148 @@ pub fn hook_terminate(on_quit: Box<dyn Fn() + Send + Sync>) {
     }
 }
 
+/// A window pixel (top left origin, as winit gives it) as a screen point.
+unsafe fn to_screen(view: *mut AnyObject, win: *mut AnyObject, x: f64, y: f64) -> NSPoint {
+    unsafe {
+        let s: f64 = msg_send![win, backingScaleFactor];
+        // the content view fills the window: its height turns top-left pixels into window points
+        let cv: *mut AnyObject = msg_send![win, contentView];
+        let _ = view;
+        let f: NSRect = msg_send![cv, frame];
+        let pw = NSPoint::new(x / s, f.size.height - y / s);
+        let r: NSRect = msg_send![win, convertRectToScreen: NSRect::new(pw, NSSize::new(0.0, 0.0))];
+        r.origin
+    }
+}
+
+/// An edge resize in progress: (left, right, top, bottom) edges, the cursor's screen
+/// point and the window's frame at the press, and the shape to keep (0: free).
+struct Resize {
+    edges: (bool, bool, bool, bool),
+    at: NSPoint,
+    frame: NSRect,
+    aspect: f64,
+    min_w: f64,
+}
+static RESIZE: Mutex<Option<Resize>> = Mutex::new(None);
+
+/// Start resizing the window from its edges (winit's drag_resize_window is not
+/// supported on macOS). `edges` is (left, right, top, bottom); `aspect` is the content's
+/// width over height to keep, or 0; `min_w` is the smallest content width in points.
+pub fn resize_start(view: isize, cursor: (f64, f64), edges: (bool, bool, bool, bool), aspect: f64, min_w: f64) {
+    let win = window_of(view);
+    if win.is_null() {
+        return;
+    }
+    unsafe {
+        let at = to_screen(view as *mut AnyObject, win, cursor.0, cursor.1);
+        let frame: NSRect = msg_send![win, frame];
+        *RESIZE.lock().unwrap() = Some(Resize { edges, at, frame, aspect, min_w });
+    }
+}
+
+/// Follow the cursor while an edge resize runs; false when none runs.
+pub fn resize_move(view: isize, cursor: (f64, f64)) -> bool {
+    let g = RESIZE.lock().unwrap();
+    let Some(r) = g.as_ref() else { return false };
+    let win = window_of(view);
+    if win.is_null() {
+        return true;
+    }
+    unsafe {
+        let p = to_screen(view as *mut AnyObject, win, cursor.0, cursor.1);
+        let (dx, dy) = (p.x - r.at.x, p.y - r.at.y); // screen y grows upward
+        let (l, rt, t, b) = r.edges;
+        let f = r.frame;
+        let mut w = f.size.width + if l { -dx } else if rt { dx } else { 0.0 };
+        let mut h = f.size.height + if t { dy } else if b { -dy } else { 0.0 };
+        if r.aspect > 0.0 {
+            // a side edge sets the width, the top or bottom sets the height, a corner the width
+            if l || rt {
+                h = w / r.aspect;
+            } else {
+                w = h * r.aspect;
+            }
+        }
+        if w < r.min_w {
+            w = r.min_w;
+            if r.aspect > 0.0 {
+                h = w / r.aspect;
+            }
+        }
+        h = h.max(100.0);
+        // the opposite edges stay put
+        let x = if l { f.origin.x + f.size.width - w } else { f.origin.x };
+        let y = if t { f.origin.y } else { f.origin.y + f.size.height - h };
+        let nf = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let _: () = msg_send![win, setFrame: nf, display: true];
+    }
+    true
+}
+
+/// End an edge resize; true when one ran.
+pub fn resize_end() -> bool {
+    RESIZE.lock().unwrap().take().is_some()
+}
+
+static SMART_ZOOM: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// A two-finger double tap is macOS's Smart zoom gesture: it arrives as
+/// `smartMagnifyWithEvent:`, never as two right clicks. `on_zoom` runs for it.
+pub fn on_smart_zoom(on_zoom: Box<dyn Fn() + Send + Sync>) {
+    let _ = SMART_ZOOM.set(on_zoom);
+}
+
+/// Add `smartMagnifyWithEvent:` to the video view's class (winit's view).
+pub fn hook_smart_zoom(view: isize) {
+    unsafe extern "C-unwind" fn smart(_this: *mut AnyObject, _cmd: Sel, _ev: *mut AnyObject) {
+        crate::log("smart zoom: double right click");
+        if let Some(f) = SMART_ZOOM.get() {
+            f();
+        }
+    }
+    let Some(v) = (unsafe { (view as *mut AnyObject).as_ref() }) else { return };
+    unsafe {
+        let cls = v.class() as *const AnyClass as *mut AnyClass;
+        let imp: Imp = std::mem::transmute(smart as unsafe extern "C-unwind" fn(_, _, _));
+        ffi::class_replaceMethod(cls, sel!(smartMagnifyWithEvent:), imp, c"v@:@".as_ptr());
+    }
+}
+
+/// Test hook: the Smart zoom gesture, sent to the view as AppKit sends it.
+pub fn test_smart_zoom(view: isize) {
+    let Some(v) = (unsafe { (view as *mut AnyObject).as_ref() }) else { return };
+    let nil: *mut AnyObject = std::ptr::null_mut();
+    unsafe {
+        let _: () = msg_send![v, smartMagnifyWithEvent: nil];
+    }
+}
+
+static REOPEN: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// A Dock click on the running app (`applicationShouldHandleReopen:hasVisibleWindows:`);
+/// winit gives no event for it. Picture-in-picture ends on it, as a taskbar click does
+/// on Windows.
+pub fn hook_reopen(on_reopen: Box<dyn Fn() + Send + Sync>) {
+    if REOPEN.set(on_reopen).is_err() {
+        return;
+    }
+    unsafe extern "C-unwind" fn reopen(_this: *mut AnyObject, _cmd: Sel, _app: *mut AnyObject, _visible: Bool) -> Bool {
+        if let Some(f) = REOPEN.get() {
+            f();
+        }
+        Bool::YES
+    }
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let del: *mut AnyObject = msg_send![app, delegate];
+        let Some(del) = del.as_ref() else { return };
+        let cls = del.class() as *const AnyClass as *mut AnyClass;
+        let imp: Imp = std::mem::transmute(reopen as unsafe extern "C-unwind" fn(_, _, _, _) -> _);
+        ffi::class_replaceMethod(cls, sel!(applicationShouldHandleReopen:hasVisibleWindows:), imp, c"B@:@B".as_ptr());
+    }
+}
+
 /// The window is in native full screen (NSWindowStyleMaskFullScreen, 1 << 14).
 pub fn is_fullscreen(view: isize) -> bool {
     let win = window_of(view);
@@ -180,6 +322,7 @@ extern "C" {
     fn SecKeychainAddGenericPassword(kc: *const std::ffi::c_void, sl: u32, s: *const u8, al: u32, a: *const u8, pl: u32, p: *const u8, item: *mut *const std::ffi::c_void) -> i32;
     fn SecKeychainFindGenericPassword(kc: *const std::ffi::c_void, sl: u32, s: *const u8, al: u32, a: *const u8, pl: *mut u32, p: *mut *mut std::ffi::c_void, item: *mut *const std::ffi::c_void) -> i32;
     fn SecKeychainItemModifyAttributesAndData(item: *const std::ffi::c_void, attrs: *const std::ffi::c_void, len: u32, data: *const u8) -> i32;
+    fn SecKeychainItemDelete(item: *const std::ffi::c_void) -> i32;
     fn SecKeychainItemFreeContent(attrs: *const std::ffi::c_void, data: *mut std::ffi::c_void) -> i32;
 }
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -210,6 +353,21 @@ pub fn keychain_set(account: &str, secret: &str) -> bool {
             std::ptr::null(), SERVICE.len() as u32, SERVICE.as_ptr(), account.len() as u32, account.as_ptr(),
             secret.len() as u32, secret.as_ptr(), std::ptr::null_mut(),
         ) == 0
+    }
+}
+
+/// Remove the entry under `account` (tests clean up their own).
+pub fn keychain_delete(account: &str) {
+    unsafe {
+        let mut item: *const std::ffi::c_void = std::ptr::null();
+        let rc = SecKeychainFindGenericPassword(
+            std::ptr::null(), SERVICE.len() as u32, SERVICE.as_ptr(), account.len() as u32, account.as_ptr(),
+            std::ptr::null_mut(), std::ptr::null_mut(), &mut item,
+        );
+        if rc == 0 && !item.is_null() {
+            SecKeychainItemDelete(item);
+            CFRelease(item);
+        }
     }
 }
 
@@ -295,6 +453,7 @@ pub fn test_key(view: isize, name: &str) {
         "pgup" => (116, "\u{f72c}"),
         "pgdn" => (121, "\u{f72d}"),
         "esc" => (53, "\u{1b}"),
+        "tab" => (48, "\t"),
         "return" => (36, "\r"),
         "backspace" => (51, "\u{7f}"),
         "delete" => (117, "\u{f728}"),

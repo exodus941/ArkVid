@@ -100,6 +100,10 @@ pub struct Ui<'a> {
 
 /// Side padding, and the gap between stacked controls (4 px read as crammed).
 const PAD: f32 = 16.0;
+/// The Bar style panel's width and its rows (label, hint): every row fits uncut.
+pub const STYLE_PANEL_W: f32 = 384.0;
+pub const STYLE_ROWS: [(&str, &str); 4] =
+    [("Panel", "dark panel"), ("Glass", "fade over the video"), ("Compact", "one row"), ("Compact Glass", "one row, fade over the video")];
 /// From a row's highlight edge to its text.
 const INSET: f32 = 10.0;
 /// Panels (not menus) space their rows this much further apart: the user found the
@@ -764,6 +768,17 @@ mod tests {
             for h in &hits {
                 assert!((h.r.height() - CONTROL_H * s).abs() < 0.01, "{:?} is {} at {s}x", h.w, h.r.height());
             }
+        }
+    }
+
+    /// Every Bar style row shows its label and hint uncut (Compact Glass's label once
+    /// shrank to "..." at 264 px; it needs 383).
+    #[test]
+    fn style_rows_fit() {
+        let f = Fonts::new();
+        for (l, r) in STYLE_ROWS {
+            let need = 2.0 * PAD + 3.0 * INSET + 20.0 + 8.0 + f.width(l, 13.0, Face::Ui) + f.width(r, 12.0, Face::Mono);
+            assert!(need <= STYLE_PANEL_W, "{l} needs {need:.1} px of {STYLE_PANEL_W}");
         }
     }
 }

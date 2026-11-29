@@ -95,6 +95,15 @@ extern "C-unwind" fn hit_test(this: &AnyObject, _: Sel, p: NSPoint) -> *mut AnyO
     let q: NSPoint = unsafe { msg_send![this, convertPoint: p, fromView: sup] };
     let b: NSRect = unsafe { msg_send![this, bounds] };
     let inside = q.x >= b.origin.x && q.y >= b.origin.y && q.x < b.origin.x + b.size.width && q.y < b.origin.y + b.size.height;
+    // picture-in-picture: the bar's bottom and side edges pass the press to the window,
+    // which resizes from its edges (set_bar_edge)
+    let edge = BAR_EDGE.load(std::sync::atomic::Ordering::Relaxed) as f64;
+    if inside && id_of(this) == 0 && edge > 0.0 {
+        let e = edge / unsafe { scale_of(this) };
+        if q.x < b.origin.x + e || q.x >= b.origin.x + b.size.width - e || q.y >= b.origin.y + b.size.height - e {
+            return std::ptr::null_mut();
+        }
+    }
     if inside {
         this as *const AnyObject as *mut AnyObject
     } else {
@@ -358,16 +367,55 @@ pub fn open_url(url: &str) {
     let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
 }
 
-/// A borderless Mac window has square corners already.
-pub fn square_corners(_hwnd: isize, _square: bool) {}
+/// A borderless Mac window has square corners already; picture-in-picture keeps the
+/// system shadow (WinClaude's 24 px shadow replaces Windows' heavier one only).
+pub fn square_corners(hwnd: isize, square: bool) {
+    let view = hwnd as *mut AnyObject;
+    if view.is_null() || !square {
+        return;
+    }
+    unsafe {
+        let win: *mut AnyObject = msg_send![view, window];
+        let Some(win) = win.as_ref() else { return };
+        let _: () = msg_send![win, setHasShadow: true];
+        let _: () = msg_send![win, invalidateShadow];
+        let on: Bool = msg_send![win, hasShadow];
+        crate::log(&format!("picture-in-picture shadow {}", on.as_bool()));
+    }
+}
 
-/// The Mac window resizes at its own edges.
-pub fn set_bar_edge(_px: i32) {}
+/// Picture-in-picture: the bar's bottom and side `px` (window pixels) belong to the
+/// window's resize edges, not the bar (0: off).
+static BAR_EDGE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub fn set_bar_edge(px: i32) {
+    BAR_EDGE.store(px, std::sync::atomic::Ordering::Relaxed);
+}
 
 pub fn sizing() -> bool {
     false
 }
 
-/// The Mac keeps the shape with setContentAspectRatio (MacClaude).
-pub fn set_aspect(_a: f32) {}
-pub fn hook_main(_hwnd: isize) {}
+static MAIN_VIEW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Picture-in-picture keeps the video's shape while the user resizes: the window's
+/// content aspect ratio. 0 clears it (resize increments of 1 replace a ratio).
+pub fn set_aspect(a: f32) {
+    let view = MAIN_VIEW.load(std::sync::atomic::Ordering::Relaxed) as *mut AnyObject;
+    if view.is_null() {
+        return;
+    }
+    unsafe {
+        let win: *mut AnyObject = msg_send![view, window];
+        let Some(win) = win.as_ref() else { return };
+        if a > 0.0 {
+            let _: () = msg_send![win, setContentAspectRatio: NSSize::new(a as f64, 1.0)];
+        } else {
+            let _: () = msg_send![win, setContentResizeIncrements: NSSize::new(1.0, 1.0)];
+        }
+    }
+}
+
+/// Remember the main window's content view for set_aspect.
+pub fn hook_main(hwnd: isize) {
+    MAIN_VIEW.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+}

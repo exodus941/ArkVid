@@ -321,6 +321,10 @@ pub enum UserEv {
     /// macOS: Cmd+Q or Quit from the Dock; quits as the close button does
     #[cfg(target_os = "macos")]
     Quit,
+    /// a Dock click on the running app (macOS): picture-in-picture ends
+    Reopen,
+    /// a two-finger double tap (macOS Smart zoom): a double right click
+    SmartZoom,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -2150,12 +2154,11 @@ impl App {
                 ui.field(Pw::SubKeyField, edit.as_deref().unwrap_or(""), concat!("Paste your API key (", ctrl!(), "+V)"), true);
                 ui.buttons2((Pw::SubKeySave, "Save", true), (Pw::SubKeyLater, "Not now", false));
             })),
-            Open::Act(Act::Style) => (264.0, Box::new(move |ui: &mut Ui| {
+            Open::Act(Act::Style) => (panel::STYLE_PANEL_W, Box::new(move |ui: &mut Ui| {
                 ui.header("Bar style", None);
-                ui.item(Pw::BarStyle(0), "Panel", "dark panel", style == 0);
-                ui.item(Pw::BarStyle(1), "Glass", "fade over the video", style == 1);
-                ui.item(Pw::BarStyle(2), "Compact", "one row", style == 2);
-                ui.item(Pw::BarStyle(3), "Compact Glass", "one row, fade over the video", style == 3);
+                for (i, (l, r)) in panel::STYLE_ROWS.iter().enumerate() {
+                    ui.item(Pw::BarStyle(i as u8), l, r, style == i as u8);
+                }
                 ui.note(concat!(ctrl!(), "+B switches styles too"), gfx::S500);
                 ui.sep();
                 ui.item(Pw::RestoreAsk, "Restore default settings", "", false);
@@ -3928,6 +3931,8 @@ impl ApplicationHandler<UserEv> for App {
         };
         self.hwnd = hwnd;
         overlay_win::hook_main(hwnd);
+        #[cfg(target_os = "macos")]
+        mac::hook_smart_zoom(hwnd);
         let wid = hwnd.to_string();
         let mut opts = MPV_OPTS.to_vec();
         #[cfg(windows)]
@@ -4114,6 +4119,16 @@ impl ApplicationHandler<UserEv> for App {
             }
             #[cfg(target_os = "macos")]
             UserEv::Quit => self.quit(el),
+            UserEv::SmartZoom => {
+                self.last_right = Some(Instant::now());
+                self.right_double();
+            }
+            UserEv::Reopen => {
+                if self.pip.is_some() {
+                    log("Dock click: back to the full window");
+                    self.exit_pip();
+                }
+            }
         }
         // No raise here: this ran on every event (400 a second with the mouse over a
         // panel), and each re-stack under the cursor made Windows send a mouse-leave, so
@@ -4166,6 +4181,10 @@ impl ApplicationHandler<UserEv> for App {
             WindowEvent::CursorLeft { .. } => self.left_window(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_at = (position.x, position.y);
+                #[cfg(target_os = "macos")]
+                if mac::resize_move(self.hwnd, self.cursor_at) {
+                    return;
+                }
                 if let Some((px, py)) = self.pip_press {
                     let s = self.bar.scale as f64;
                     if (position.x - px).abs() > 4.0 * s || (position.y - py).abs() > 4.0 * s {
@@ -4240,6 +4259,16 @@ impl ApplicationHandler<UserEv> for App {
                 // so a double click is not lost to the drag
                 match self.pip_edge() {
                     Some(d) => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            use ResizeDirection as R;
+                            let l = matches!(d, R::West | R::NorthWest | R::SouthWest);
+                            let r = matches!(d, R::East | R::NorthEast | R::SouthEast);
+                            let t = matches!(d, R::North | R::NorthWest | R::NorthEast);
+                            let b = matches!(d, R::South | R::SouthWest | R::SouthEast);
+                            mac::resize_start(self.hwnd, self.cursor_at, (l, r, t, b), self.pip_aspect as f64, ui::PIP_MIN_W as f64);
+                        }
+                        #[cfg(windows)]
                         if let Some(Err(e)) = self.window.as_ref().map(|w| w.drag_resize_window(d)) {
                             log(&format!("picture-in-picture resize: {e}"));
                         }
@@ -4249,6 +4278,11 @@ impl ApplicationHandler<UserEv> for App {
             }
             // a click that did not drag plays or pauses
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } if self.pip.is_some() => {
+                #[cfg(target_os = "macos")]
+                if mac::resize_end() {
+                    self.save_pip_rect();
+                    return;
+                }
                 if self.pip_press.take().is_some() && !(self.video.is_none() && self.view.dur <= 0.0) {
                     self.act(Act::Play, false, 0.0);
                 }
@@ -4518,6 +4552,8 @@ impl App {
                 Some(c) => self.key(&Key::Character(c.into())),
                 None => {}
             },
+            #[cfg(target_os = "macos")]
+            Some("arkvid-smart-zoom") => mac::test_smart_zoom(self.hwnd),
             Some("arkvid-pip") => self.act(Act::Pip, false, 0.0),
             Some("arkvid-subsearch") => self.search_subs(false),
             // arkvid-restart: act as if an update was swapped in
@@ -4850,6 +4886,14 @@ fn main() {
         let p = std::sync::Mutex::new(el.create_proxy());
         mac::hook_terminate(Box::new(move || {
             let _ = p.lock().unwrap().send_event(UserEv::Quit);
+        }));
+        let p = std::sync::Mutex::new(el.create_proxy());
+        let z = std::sync::Mutex::new(el.create_proxy());
+        mac::on_smart_zoom(Box::new(move || {
+            let _ = z.lock().unwrap().send_event(UserEv::SmartZoom);
+        }));
+        mac::hook_reopen(Box::new(move || {
+            let _ = p.lock().unwrap().send_event(UserEv::Reopen);
         }));
     }
     let mut bar = Bar::new();

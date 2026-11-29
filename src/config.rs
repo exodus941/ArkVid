@@ -124,7 +124,9 @@ pub fn unprotect(v: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 pub fn protect(s: &str) -> Option<String> {
     // tests keep their own entry, apart from the user's key
-    let account = if cfg!(test) { "opensubtitles test".to_string() } else { format!("opensubtitles {}", roaming_dir().display()) };
+    // tests use an entry of their own run, deleted after: an entry an older test build
+    // made asks for the login password, and "Always Allow" never holds for a new build
+    let account = if cfg!(test) { format!("opensubtitles test {}", std::process::id()) } else { format!("opensubtitles {}", roaming_dir().display()) };
     crate::mac::keychain_set(&account, s).then(|| format!("keychain:{account}"))
 }
 
@@ -376,6 +378,8 @@ mod tests {
         assert!(!p.contains("Abc123SecretKey"));
         assert_eq!(unprotect(&p).as_deref(), Some("Abc123SecretKey"));
         assert_eq!(unprotect("dpapi:00ff"), None);
+        #[cfg(target_os = "macos")]
+        crate::mac::keychain_delete(p.trim_start_matches("keychain:"));
     }
 
     #[test]
