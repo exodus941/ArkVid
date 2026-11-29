@@ -261,6 +261,8 @@ enum Open {
     Marker(usize),
     /// asks for the user's own OpenSubtitles key; the reason the built-in one failed
     SubKey,
+    /// "Restore default settings?" with Restore and Cancel
+    ConfirmRestore,
 }
 
 struct Hold {
@@ -1770,6 +1772,8 @@ impl App {
         let sub_edit = self.sub_edit;
         let edit_text = self.edit.clone().unwrap_or_default();
         let edit_fresh = self.edit_fresh;
+        // number fields away from their defaults (each gets a reset button on hover)
+        let changed: Vec<Pw> = [0u8, 1, 2, 6, 7, 8, 9, 10].into_iter().filter(|&i| self.sub_changed(i)).map(Pw::SubNum).collect();
         let sub_scroll = self.sub_scroll;
         let scroll_max = self.sub_scroll_max.clone();
         let weights_open = self.sub_weights_open;
@@ -1802,6 +1806,13 @@ impl App {
                 ui.slider(Pw::SpeedSlider, "Speed", speed_stop(speed) as f32, 0.0, last, &format!("{speed:.2}\u{00D7}"), false);
                 ui.note(concat!("Hold ", ctrl!(), " 2\u{00D7} \u{00B7} +Shift 4\u{00D7} \u{00B7} +", alt!(), " 8\u{00D7}"), gfx::S500);
             })),
+            Open::ConfirmRestore => (320.0, Box::new(move |ui: &mut Ui| {
+                ui.header("Restore default settings?", None);
+                ui.note("Every ArkVid setting goes back to its default.", gfx::S300);
+                ui.note("Your own subtitle key stays.", gfx::S400);
+                ui.gap(8.0);
+                ui.buttons2((Pw::RestoreNo, "Cancel", false), (Pw::RestoreYes, "Restore", true));
+            })),
             Open::SubKey => (360.0, Box::new(move |ui: &mut Ui| {
                 ui.header("Subtitle key", None);
                 ui.note(&subkey_reason, gfx::ROSE);
@@ -1825,6 +1836,7 @@ impl App {
                 ui.item(Pw::BarStyle(2), "Compact", "one row", style == 2);
                 ui.note(concat!(ctrl!(), "+B switches styles too"), gfx::S500);
                 ui.sep();
+                ui.item(Pw::RestoreAsk, "Restore default settings", "", false);
                 ui.item(Pw::CheckUpdates, "Check for updates", concat!("v", env!("CARGO_PKG_VERSION")), false);
                 if can_install {
                     ui.item(Pw::Install, "Install ArkVid", "for your user", false);
@@ -1845,6 +1857,7 @@ impl App {
                 let (l, r) = ((16.0, 16.0 + SUB_COL_W), (16.0 + SUB_COL_W + 24.0, 16.0 + 2.0 * SUB_COL_W + 24.0));
                 let top = ui.d(SUB_TOP);
                 ui.sel_all = edit_fresh;
+                ui.changed = changed.clone();
                 let ed = |w: Pw| if sub_edit == Some(w) { Some(edit_text.as_str()) } else { None };
                 ui.y = top;
                 ui.column(r.0, r.1);
@@ -1879,9 +1892,9 @@ impl App {
                 ui.label("Shadow distance");
                 ui.slider_row(Pw::SubSlider(3), st.shadow_distance * 10.0, 0.0, substyle::SHADOW_DISTANCE.1 * 10.0, (Pw::SubNum(10), &dist, "px", ed(Pw::SubNum(10))));
                 ui.gap(8.0);
-                ui.label("Elevation");
+                ui.label("Elevation (up)");
                 let elev = substyle::fmt(st.elevation);
-                ui.fields_row(&[(Pw::SubNum(6), &elev, "px up", ed(Pw::SubNum(6)), true)]);
+                ui.slider_row(Pw::SubSlider(4), st.elevation, substyle::ELEVATION.0, substyle::ELEVATION.1, (Pw::SubNum(6), &elev, "px", ed(Pw::SubNum(6))));
                 ui.gap(8.0);
                 ui.toggle_row(Pw::SubOverride, "Override SRT formatting", st.override_srt);
                 let bottom = ui.y - ui.tail;
@@ -2005,6 +2018,7 @@ impl App {
             Open::Act(a) => self.bar.rect_of(a),
             Open::Marker(i) => self.bar.rect_of(Act::Marker(i)),
             Open::SubKey => self.bar.rect_of(Act::Sub),
+            Open::ConfirmRestore => self.bar.rect_of(Act::Style),
         };
         let bar_top = self.size.1 as f32 - self.bar.height_px() as f32;
         let cx = anchor.map(|r| r.left() + r.width() / 2.0).unwrap_or(self.size.0 as f32 / 2.0);
@@ -2025,6 +2039,36 @@ impl App {
 
     /// The subtitle style's number fields: 0 size, 1 leading, 2 tracking, 3 hue,
     /// 4 saturation, 5 brightness.
+    /// Every app setting back to its default (Config::restored), applied at once.
+    fn restore_defaults(&mut self) {
+        self.cfg = self.cfg.restored();
+        self.cfg.save();
+        self.set_bar_style(self.cfg.bar_style);
+        self.set("volume", &format!("{}", self.cfg.volume));
+        self.sub_hsb = None;
+        self.sub_size_follow();
+        self.apply_sub_style();
+        self.sub_override_follow();
+        log("settings restored to their defaults");
+        self.osd("Settings restored to their defaults", false);
+    }
+
+    /// Number field `i` differs from its default (a size the user set counts as changed).
+    fn sub_changed(&self, i: u8) -> bool {
+        let (st, d) = (&self.cfg.sub, substyle::SubStyle::default());
+        match i {
+            0 => !st.size_auto,
+            1 => st.leading != d.leading,
+            2 => st.tracking != d.tracking,
+            6 => st.elevation != d.elevation,
+            7 => st.stroke != d.stroke,
+            8 => st.shadow_opacity != d.shadow_opacity,
+            9 => st.shadow_spread != d.shadow_spread,
+            10 => st.shadow_distance != d.shadow_distance,
+            _ => false,
+        }
+    }
+
     /// H, S and B as last set while they still give the colour, else from the colour.
     fn sub_hsb(&self) -> (f32, f32, f32) {
         let c = self.cfg.sub.color;
@@ -2312,6 +2356,28 @@ impl App {
             Pw::SubFontPick(i) => self.pick_font(i),
             Pw::SubSlider(_) => self.panel_slide(w, x),
             Pw::SubNum(_) => {}
+            Pw::RestoreAsk => self.open_panel(Some(Open::ConfirmRestore)),
+            Pw::RestoreNo => self.open_panel(Some(Open::Act(Act::Style))),
+            Pw::RestoreYes => {
+                self.open_panel(None);
+                self.restore_defaults();
+            }
+            Pw::SubReset(i) => {
+                let d = substyle::SubStyle::default();
+                let st = &mut self.cfg.sub;
+                match i {
+                    0 => st.size_auto = true,
+                    1 => st.leading = d.leading,
+                    2 => st.tracking = d.tracking,
+                    6 => st.elevation = d.elevation,
+                    7 => st.stroke = d.stroke,
+                    8 => st.shadow_opacity = d.shadow_opacity,
+                    9 => st.shadow_spread = d.shadow_spread,
+                    _ => st.shadow_distance = d.shadow_distance,
+                }
+                self.sub_size_follow();
+                self.apply_sub_style();
+            }
             Pw::SubOverride => {
                 self.cfg.sub.override_srt = !self.cfg.sub.override_srt;
                 self.cfg.save();
@@ -2452,7 +2518,22 @@ impl App {
         let Some(h) = self.phits.iter().find(|h| h.w == w).copied() else { return };
         let Some((min, max, tr)) = h.slide else { return };
         let px = x - self.ov[PANEL as usize].x as f32;
-        let f = ((px - tr.left()) / tr.width()).clamp(0.0, 1.0);
+        let mut f = ((px - tr.left()) / tr.width()).clamp(0.0, 1.0);
+        // subtitle sliders snap to their default within 1.25% of the track or 4 px
+        if let Pw::SubSlider(i) = w {
+            let d = substyle::SubStyle::default();
+            let dv = match i {
+                0 => d.stroke * 10.0,
+                1 => d.shadow_opacity,
+                2 => d.shadow_spread * 10.0,
+                3 => d.shadow_distance * 10.0,
+                _ => d.elevation,
+            };
+            let df = (dv - min) / (max - min);
+            if ((f - df) * tr.width()).abs() <= (0.0125 * tr.width()).max(4.0 * self.bar.scale) {
+                f = df;
+            }
+        }
         let v = (min + (max - min) * f).round() as i32;
         if w == Pw::SpeedSlider {
             let sp = SPEED_STOPS[(v.max(0) as usize).min(SPEED_STOPS.len() - 1)];
@@ -2483,7 +2564,8 @@ impl App {
                     0 => st.stroke = v as f32 / 10.0,
                     1 => st.shadow_opacity = v as f32,
                     2 => st.shadow_spread = v as f32 / 10.0,
-                    _ => st.shadow_distance = v as f32 / 10.0,
+                    3 => st.shadow_distance = v as f32 / 10.0,
+                    _ => st.elevation = v as f32,
                 }
                 self.apply_sub_style_live();
                 return;

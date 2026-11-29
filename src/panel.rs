@@ -56,8 +56,14 @@ pub enum Pw {
     SubFontPick(usize),
     SubWeight,
     SubWeightPick(u16),
-    /// 0 stroke, 1 shadow opacity, 2 shadow spread, 3 shadow distance
+    /// 0 stroke, 1 shadow opacity, 2 shadow spread, 3 shadow distance, 4 elevation
     SubSlider(u8),
+    /// the reset button inside number field SubNum(n)
+    SubReset(u8),
+    /// settings: "Restore default settings", then its Restore and Cancel
+    RestoreAsk,
+    RestoreYes,
+    RestoreNo,
     SubOverride,
 }
 
@@ -88,6 +94,8 @@ pub struct Ui<'a> {
     pub tips: Vec<(Pw, String)>,
     /// the field in edit shows its value selected (the first key replaces it)
     pub sel_all: bool,
+    /// number fields whose value differs from its default: they show a reset button on hover
+    pub changed: Vec<Pw>,
 }
 
 /// Side padding, and the gap between stacked controls (4 px read as crammed).
@@ -402,7 +410,18 @@ impl<'a> Ui<'a> {
 
     /// A filled field: value at the left, unit (or a chevron for a menu) at the right.
     fn value_box(&mut self, id: Pw, r: Rect, value: &str, unit: &str, editing: Option<&str>, drag: bool) {
+        // a changed value shows a reset button at the field's right on hover; it comes
+        // before the field, so it wins the click
+        let reset = match id {
+            Pw::SubNum(n) if editing.is_none() && self.changed.contains(&id) && (self.hot(id) || self.hot(Pw::SubReset(n))) => Some(Pw::SubReset(n)),
+            _ => None,
+        };
+        let rb = rect(r.right() - self.d(28.0), r.top() + self.d(4.0), self.d(24.0), r.height() - self.d(8.0));
+        if let Some(rid) = reset {
+            self.hits.push(PHit { w: rid, r: rb, slide: None });
+        }
         self.hits.push(PHit { w: id, r, slide: None });
+        let unit = if reset.is_some() { "" } else { unit };
         let hot = self.hot(id) && drag && editing.is_none();
         if let Some(pm) = self.pm.as_mut() {
             if editing.is_some() {
@@ -439,6 +458,15 @@ impl<'a> Ui<'a> {
             }
         }
         let w = self.text(&t, 13.0, face, tx, base, S100);
+        if let Some(rid) = reset {
+            let on = self.hot(rid);
+            if let Some(pm) = self.pm.as_mut() {
+                if on {
+                    rrect(pm, rb, self.s * 4.0, &paint(PANEL2, 1.0));
+                }
+                self.icons.draw(pm, RESET_ICON, if on { S100 } else { S300 }, self.s * 14.0, rb.left() + rb.width() / 2.0, rb.top() + rb.height() / 2.0);
+            }
+        }
         if editing.is_some() && !selected {
             let c = rect(tx + w + self.s, r.top() + self.d(8.0), self.s.max(1.0), self.d(16.0));
             if let Some(pm) = self.pm.as_mut() {
@@ -653,6 +681,7 @@ fn selected_strip(pm: &mut Pixmap, r: Rect, s: f32) {
     pm.draw_pixmap(0, 0, row.as_ref(), &pp, Transform::identity(), None);
 }
 
+const RESET_ICON: &str = r#"<path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4.5h4.5" fill="none" stroke="C" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;
 const CHEVRON: &str = r#"<path d="M6 9l6 6 6-6" fill="none" stroke="C" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>"#;
 
 const X_ICON: &str = r#"<path d="M18 6l-12 12M6 6l12 12" fill="none" stroke="C" stroke-width="2" stroke-linecap="round"/>"#;
@@ -669,7 +698,7 @@ pub fn render(
     mut build: impl FnMut(&mut Ui),
 ) -> (Pixmap, Vec<PHit>) {
     let w = (width_dp * s).round();
-    let mut ui = Ui { pm: None, s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false };
+    let mut ui = Ui { pm: None, s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false, changed: Vec::new() };
     ui.y = ui.d(8.0);
     build(&mut ui);
     // 16 px under the last control, as at the sides, whatever gap it left
@@ -678,7 +707,7 @@ pub fn render(
     rrect(&mut pm, rect(0.0, 0.0, w, h), s * 12.0, &paint(LINE, 1.0));
     rrect(&mut pm, rect(s, s, w - 2.0 * s, h - 2.0 * s), s * 11.0, &paint(PANEL, 0.97));
     let Ui { fonts, icons, .. } = ui;
-    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false };
+    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false, changed: Vec::new() };
     ui.y = ui.d(8.0);
     build(&mut ui);
     TIPS.with(|t| *t.borrow_mut() = std::mem::take(&mut ui.tips));

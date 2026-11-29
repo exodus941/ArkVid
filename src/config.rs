@@ -176,6 +176,18 @@ pub fn pick(appdata: PathBuf, exe_dir: Option<PathBuf>) -> PathBuf {
 }
 
 impl Config {
+    /// Every setting at its default, keeping the user's own subtitle key (no reset may
+    /// drop it), the answered install question and the settings folder.
+    pub fn restored(&self) -> Self {
+        Config {
+            opensubtitles_api_key: self.opensubtitles_api_key.clone(),
+            os_key_locked: self.os_key_locked.clone(),
+            install_offered: self.install_offered,
+            dir: self.dir.clone(),
+            ..Default::default()
+        }
+    }
+
     pub fn load() -> Self {
         let dir = pick(roaming_dir(), exe_dir());
         let mut c = Config { dir: dir.clone(), ..Default::default() };
@@ -296,6 +308,17 @@ pub fn parse(text: &str) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Restore puts every setting back, but never drops the user's own subtitle key.
+    #[test]
+    fn restore_keeps_the_users_key() {
+        let mut c = Config { bar_style: 2, volume: 40.0, opensubtitles_api_key: "mine".into(), install_offered: true, ..Default::default() };
+        c.sub.stroke = 5.0;
+        c.sub.size_auto = false;
+        let r = c.restored();
+        assert_eq!((r.bar_style, r.volume, r.sub.stroke, r.sub.size_auto), (0, 100.0, 2.0, true));
+        assert_eq!((r.opensubtitles_api_key.as_str(), r.install_offered), ("mine", true));
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("arkvid-cfg-{name}-{}", std::process::id()));

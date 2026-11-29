@@ -79,10 +79,12 @@ fn os_key(out: &Path) {
 
 /// The Google Fonts family list built into the app: fetched fresh by each build (curl,
 /// on Windows and macOS), else the copy in assets/ (offline). A fresh list also replaces
-/// that copy. Lines: family, a tab, its upright weights.
+/// that copy. Lines: family, a tab, its upright weights; kept zstd-compressed (a quarter
+/// of the size, and no font name reads as text in the repo).
 fn font_list(out: &Path) {
     println!("cargo:rerun-if-env-changed=ARKVID_BUILD_STAMP");
-    let keep = Path::new("assets/google-fonts.txt");
+    let keep = Path::new("assets/google-fonts.txt.zst");
+    let unpack = |p: &Path| std::fs::read(p).ok().and_then(|b| zstd::decode_all(&b[..]).ok()).and_then(|b| String::from_utf8(b).ok());
     let fresh = std::process::Command::new("curl")
         .args(["-s", "--max-time", "30", "https://fonts.google.com/metadata/fonts"])
         .output()
@@ -92,14 +94,14 @@ fn font_list(out: &Path) {
         .and_then(|body| parse_fonts(&body));
     match &fresh {
         Some(text) => {
-            if std::fs::read_to_string(keep).ok().as_deref() != Some(text.as_str()) {
-                let _ = std::fs::write(keep, text);
+            if unpack(keep).as_deref() != Some(text.as_str()) {
+                let _ = std::fs::write(keep, zstd::encode_all(text.as_bytes(), 19).unwrap());
             }
         }
         None => println!("cargo:warning=Google Fonts list not fetched; the copy in assets/ is used"),
     }
-    let text = fresh.or_else(|| std::fs::read_to_string(keep).ok()).unwrap_or_default();
-    std::fs::write(out.join("google-fonts.txt"), text).unwrap();
+    let text = fresh.or_else(|| unpack(keep)).unwrap_or_default();
+    std::fs::write(out.join("google-fonts.txt.zst"), zstd::encode_all(text.as_bytes(), 19).unwrap()).unwrap();
 }
 
 fn parse_fonts(body: &str) -> Option<String> {

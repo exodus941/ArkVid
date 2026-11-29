@@ -18,13 +18,22 @@ fn cache_file() -> PathBuf {
     crate::config::local_dir().join("google-fonts.txt")
 }
 
-/// The list built into this exe (build.rs fetches it at each build).
-const BUNDLED: &str = include_str!(concat!(env!("OUT_DIR"), "/google-fonts.txt"));
+/// The list built into this exe, zstd-compressed (build.rs fetches it at each build).
+const BUNDLED_ZST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/google-fonts.txt.zst"));
+
+fn bundled() -> String {
+    let mut out = String::new();
+    if let Ok(mut d) = ruzstd::decoding::StreamingDecoder::new(BUNDLED_ZST) {
+        use std::io::Read;
+        let _ = d.read_to_string(&mut out);
+    }
+    out
+}
 
 /// The list to show now, without waiting: the local cache when there is one, else the
 /// built-in list.
 pub fn list_now() -> Vec<Family> {
-    read_cache(&cache_file()).unwrap_or_else(|| parse_lines(BUNDLED))
+    read_cache(&cache_file()).unwrap_or_else(|| parse_lines(&bundled()))
 }
 
 /// Fetch a fresh list into the local cache when it is over a week old. Blocking: ArkVid
@@ -224,7 +233,7 @@ mod tests {
         let s: Vec<&str> = search(&v, "inte", 5).iter().map(|f| f.name.as_str()).collect();
         assert_eq!(s, ["Inter", "Inter Tight", "Winter"]);
         assert_eq!(search(&v, "  ", 5).len(), 3);
-        assert!(parse_lines(BUNDLED).len() > 1500, "the built-in list is missing");
+        assert!(parse_lines(&bundled()).len() > 1500, "the built-in list is missing");
         assert_eq!(face_name("Inter", 100), "Inter Thin");
         assert_eq!(face_name("Inter", 700), "Inter");
         assert_eq!(file_name("Plus Jakarta Sans", 600), "PlusJakartaSans-SemiBold.ttf");
