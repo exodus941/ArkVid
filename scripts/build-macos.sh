@@ -15,7 +15,8 @@ if [ -f "$KEYFILE" ]; then export ARKVID_OPENSUBTITLES_KEY=$(tr -d '[:space:]' <
 export MACOSX_DEPLOYMENT_TARGET=11.0
 cargo build --release
 TARGET=$(cargo metadata --format-version 1 --no-deps | python3 -c "import json,sys;print(json.load(sys.stdin)['target_directory'])")
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+# tr: Cargo.toml may come back from Windows with CRLF; a \r once ended up in the version
+VERSION=$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
 # outside the synced source folder: the bundle is large
 DIST=${DIST:-$HOME/Library/Caches/arkvid-dist}
 mkdir -p "$DIST"

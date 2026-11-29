@@ -47,6 +47,17 @@ pub enum Pw {
     /// the markers list: jump to one, or delete it
     MarkerJump(usize),
     MarkerRemove(usize),
+    /// subtitle style: number fields (0 size, 1 leading, 2 tracking, 3 hue, 4 saturation,
+    /// 5 brightness), dragged sideways or typed in
+    SubNum(u8),
+    SubHex,
+    SubSwatch,
+    SubFont,
+    SubFontPick(usize),
+    SubWeight,
+    SubWeightPick(u16),
+    /// 0 stroke, 1 shadow opacity, 2 shadow spread
+    SubSlider(u8),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +81,12 @@ pub struct Ui<'a> {
     pub hover: Option<Pw>,
     pub fonts: &'a mut Fonts,
     pub icons: &'a mut Icons,
+    /// a column's left and right edge in design px (two-column panels); None: full width
+    cols: Option<(f32, f32)>,
+    /// list rows whose names were cut, with the full name, for a tooltip
+    pub tips: Vec<(Pw, String)>,
+    /// the field in edit shows its value selected (the first key replaces it)
+    pub sel_all: bool,
 }
 
 /// Side padding, and the gap between stacked controls (4 px read as crammed).
@@ -83,14 +100,14 @@ const GAP: f32 = 8.0;
 const ROW: f32 = 32.0;
 
 impl<'a> Ui<'a> {
-    fn d(&self, v: f32) -> f32 {
+    pub fn d(&self, v: f32) -> f32 {
         v * self.s
     }
     fn x0(&self) -> f32 {
-        self.d(PAD)
+        self.cols.map(|c| self.d(c.0)).unwrap_or(self.d(PAD))
     }
     fn x1(&self) -> f32 {
-        self.w - self.d(PAD)
+        self.cols.map(|c| self.d(c.1)).unwrap_or(self.w - self.d(PAD))
     }
     fn hot(&self, w: Pw) -> bool {
         self.hover == Some(w)
@@ -225,7 +242,7 @@ impl<'a> Ui<'a> {
 
     /// Equal chips in one row; `sel` is the chosen index.
     pub fn chips(&mut self, ids: &[Pw], labels: &[&str], sel: Option<usize>) {
-        let h = self.d(28.0);
+        let h = self.d(CONTROL_H);
         let gap = self.d(4.0);
         let (x0, x1, y) = (self.x0(), self.x1(), self.y);
         let n = labels.len() as f32;
@@ -241,7 +258,7 @@ impl<'a> Ui<'a> {
                 rrect(pm, r, self.s * 6.0, &paint(bg, 1.0));
             }
             let tw = self.tw(l, 12.0, Face::Ui);
-            self.text(l, 12.0, Face::Ui, x + (cw - tw) / 2.0, y + self.d(18.0), if on { S100 } else { S300 });
+            self.text(l, 12.0, Face::Ui, x + (cw - tw) / 2.0, y + self.d(20.0), if on { S100 } else { S300 });
         }
         self.y += h + self.d(GAP);
         self.tail = self.d(GAP);
@@ -277,7 +294,7 @@ impl<'a> Ui<'a> {
     }
 
     pub fn button(&mut self, id: Pw, label: &str, primary: bool) {
-        let h = self.d(32.0);
+        let h = self.d(CONTROL_H);
         let (x0, x1, y) = (self.x0(), self.x1(), self.y);
         let r = rect(x0, y, x1 - x0, h);
         self.button_at(id, label, primary, r);
@@ -287,7 +304,7 @@ impl<'a> Ui<'a> {
 
     /// Two buttons side by side.
     pub fn buttons2(&mut self, a: (Pw, &str, bool), b: (Pw, &str, bool)) {
-        let h = self.d(32.0);
+        let h = self.d(CONTROL_H);
         let gap = self.d(8.0);
         let (x0, x1, y) = (self.x0(), self.x1(), self.y);
         let cw = (x1 - x0 - gap) / 2.0;
@@ -315,7 +332,7 @@ impl<'a> Ui<'a> {
 
     /// A one-line text field with a caret when focused.
     pub fn field(&mut self, id: Pw, text: &str, placeholder: &str, focused: bool) {
-        let h = self.d(32.0);
+        let h = self.d(CONTROL_H);
         let (x0, x1, y) = (self.x0(), self.x1(), self.y);
         let r = rect(x0, y, x1 - x0, h);
         self.hits.push(PHit { w: id, r, slide: None });
@@ -336,7 +353,270 @@ impl<'a> Ui<'a> {
         self.y += h + self.d(GAP);
         self.tail = self.d(GAP);
     }
+
+    // ------------------------------------------------- two-column panels (subtitles)
+
+    /// Lay the next controls out between `l` and `r` design px from the panel's left.
+    pub fn column(&mut self, l: f32, r: f32) {
+        self.cols = Some((l, r));
+    }
+
+    /// A small label over the control under it (12 px, 8 px above the control).
+    pub fn label(&mut self, t: &str) {
+        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
+        let t = self.fonts.fit(t, self.d(12.0), Face::Ui, x1 - x0);
+        self.text(&t, 12.0, Face::Ui, x0, y + self.d(12.0), S400);
+        self.y += self.d(16.0 + GAP);
+        self.tail = 0.0;
+    }
+
+    /// Two labels side by side, over a pair of controls.
+    pub fn labels2(&mut self, a: &str, b: &str) {
+        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
+        let cw = (x1 - x0 - self.d(GAP)) / 2.0;
+        self.text(a, 12.0, Face::Ui, x0, y + self.d(12.0), S400);
+        self.text(b, 12.0, Face::Ui, x0 + cw + self.d(GAP), y + self.d(12.0), S400);
+        self.y += self.d(16.0 + GAP);
+        self.tail = 0.0;
+    }
+
+    /// Equal fields in one row. Each: id, value, unit at the right, the text being typed
+    /// when it is the one in edit, and whether dragging sideways changes it.
+    pub fn fields_row(&mut self, fields: &[(Pw, &str, &str, Option<&str>, bool)]) -> Vec<Rect> {
+        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
+        let h = self.d(CONTROL_H);
+        let gap = self.d(GAP);
+        let n = fields.len() as f32;
+        let cw = (x1 - x0 - gap * (n - 1.0)) / n;
+        let mut out = Vec::new();
+        for (i, (id, value, unit, editing, drag)) in fields.iter().enumerate() {
+            let r = rect(x0 + i as f32 * (cw + gap), y, cw, h);
+            self.value_box(*id, r, value, unit, *editing, *drag);
+            out.push(r);
+        }
+        self.y += h + gap;
+        self.tail = gap;
+        out
+    }
+
+    /// A filled field: value at the left, unit (or a chevron for a menu) at the right.
+    fn value_box(&mut self, id: Pw, r: Rect, value: &str, unit: &str, editing: Option<&str>, drag: bool) {
+        self.hits.push(PHit { w: id, r, slide: None });
+        let hot = self.hot(id) && drag && editing.is_none();
+        if let Some(pm) = self.pm.as_mut() {
+            if editing.is_some() {
+                rstroke(pm, r, self.s * 6.0, self.s.max(1.0), ACCENT, PANEL2);
+            } else {
+                rrect(pm, r, self.s * 6.0, &paint(if hot { S600 } else { PANEL2 }, 1.0));
+            }
+        }
+        let base = r.top() + self.d(21.0);
+        let tx = r.left() + self.d(INSET);
+        let uw = if unit == "\u{25BE}" {
+            let cx = r.right() - self.d(INSET + 6.0);
+            if let Some(pm) = self.pm.as_mut() {
+                self.icons.draw(pm, CHEVRON, S500, self.s * 12.0, cx, r.top() + r.height() / 2.0);
+            }
+            self.d(12.0 + 6.0)
+        } else if unit.is_empty() {
+            0.0
+        } else {
+            let w = self.tw(unit, 12.0, Face::Ui);
+            self.text(unit, 12.0, Face::Ui, r.right() - self.d(INSET) - w, base, S500);
+            w + self.d(6.0)
+        };
+        let room = r.width() - 2.0 * self.d(INSET) - uw;
+        let shown = editing.unwrap_or(value);
+        let face = if value.starts_with('#') { Face::Mono } else { Face::Ui };
+        let t = if editing.is_some() { shown.to_string() } else { self.fonts.fit(shown, self.d(13.0), face, room) };
+        let selected = editing.is_some() && self.sel_all && !t.is_empty();
+        if selected {
+            let sw = self.tw(&t, 13.0, face);
+            let sel = rect(tx - self.s, r.top() + self.d(7.0), sw + 2.0 * self.s, self.d(18.0));
+            if let Some(pm) = self.pm.as_mut() {
+                rrect(pm, sel, self.s * 2.0, &paint(ACCENT_FILL, 1.0));
+            }
+        }
+        let w = self.text(&t, 13.0, face, tx, base, S100);
+        if editing.is_some() && !selected {
+            let c = rect(tx + w + self.s, r.top() + self.d(8.0), self.s.max(1.0), self.d(16.0));
+            if let Some(pm) = self.pm.as_mut() {
+                fill(pm, c, &paint(S100, 1.0));
+            }
+        }
+    }
+
+    /// One full-width field (font name, weight menu).
+    pub fn field_full(&mut self, id: Pw, value: &str, unit: &str, editing: Option<&str>) -> Rect {
+        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
+        let r = rect(x0, y, x1 - x0, self.d(CONTROL_H));
+        self.value_box(id, r, value, unit, editing, false);
+        self.y += self.d(CONTROL_H + GAP);
+        self.tail = self.d(GAP);
+        r
+    }
+
+    /// The colour swatch and its hex field.
+    pub fn colour_row(&mut self, swatch: Pw, color: u32, hex: Pw, hex_text: &str, editing: Option<&str>) {
+        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
+        let h = self.d(CONTROL_H);
+        let sw = rect(x0, y, h, h);
+        self.hits.push(PHit { w: swatch, r: sw, slide: None });
+        if let Some(pm) = self.pm.as_mut() {
+            rstroke(pm, sw, self.s * 6.0, self.s.max(1.0), S600, color);
+        }
+        let r = rect(x0 + h + self.d(GAP), y, x1 - x0 - h - self.d(GAP), h);
+        self.value_box(hex, r, hex_text, "", editing, false);
+        self.y += h + self.d(GAP);
+        self.tail = self.d(GAP);
+    }
+
+    /// A track with the value at its right (no label of its own: `label` goes above).
+    pub fn slider_row(&mut self, id: Pw, value: f32, min: f32, max: f32, shown: &str) {
+        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
+        let h = self.d(CONTROL_H);
+        let vw = self.d(48.0);
+        let tx1 = x1 - vw - self.d(12.0);
+        let cy = y + h / 2.0;
+        let th = self.d(4.0);
+        let track = rect(x0, cy - th / 2.0, tx1 - x0, th);
+        self.hits.push(PHit { w: id, r: rect(x0 - self.d(6.0), y, tx1 - x0 + self.d(12.0), h), slide: Some((min, max, track)) });
+        let f = ((value - min) / (max - min)).clamp(0.0, 1.0);
+        let vx = x0 + (tx1 - x0) * f;
+        if let Some(pm) = self.pm.as_mut() {
+            rrect(pm, track, th, &paint(S600, 1.0));
+            rrect(pm, rect(x0, track.top(), vx - x0, th), th, &paint(ACCENT_FILL, 1.0));
+            let kr = self.s * 8.0;
+            rrect(pm, rect(vx - kr, cy - kr, kr * 2.0, kr * 2.0), kr, &paint(S100, 1.0));
+        }
+        let w = self.tw(shown, 13.0, Face::Ui);
+        self.text(shown, 13.0, Face::Ui, x1 - w, y + self.d(21.0), S300);
+        self.y += h + self.d(GAP);
+        self.tail = self.d(GAP);
+    }
+
+    /// A scrolling list from the current y down to `bottom` (panel px). Rows: id, name,
+    /// tag, selected. `scroll` is in design px; returns the largest useful scroll.
+    /// A row whose name is cut keeps its full name in `tips` for a tooltip.
+    pub fn list(&mut self, rows: &[(Pw, String, String, bool)], scroll: f32, bottom: f32) -> f32 {
+        let (x0, x1, y0) = (self.x0(), self.x1(), self.y);
+        let lh = (bottom - y0).max(self.d(ROW));
+        let row = self.d(ROW);
+        let content = row * rows.len() as f32;
+        let max_scroll = ((content - lh) / self.s).max(0.0);
+        let off = scroll.clamp(0.0, max_scroll) * self.s;
+        let bar_w = self.d(4.0);
+        let scrolls = content > lh + 0.5;
+        // rows stop 8 px short of the scrollbar's strip
+        let rx1 = if scrolls { x1 - bar_w - self.d(GAP) } else { x1 };
+        let mut layer = self.pm.as_ref().and_then(|_| Pixmap::new((x1 - x0).ceil().max(1.0) as u32, lh.ceil().max(1.0) as u32));
+        for (i, (id, name, tag, sel)) in rows.iter().enumerate() {
+            let top = i as f32 * row - off;
+            if top + row <= 0.0 || top >= lh {
+                continue;
+            }
+            // the visible part of the row is its target
+            let vis = rect(x0, y0 + top.max(0.0), rx1 - x0, (top + row).min(lh) - top.max(0.0));
+            self.hits.push(PHit { w: *id, r: vis, slide: None });
+            let hot = self.hot(*id);
+            let tag_w = if tag.is_empty() { 0.0 } else { self.tw(tag, 12.0, Face::Ui) + self.d(6.0) };
+            let room = rx1 - x0 - 2.0 * self.d(INSET) - tag_w;
+            let shown = self.fonts.fit(name, self.d(13.0), Face::Ui, room);
+            if shown != *name {
+                self.tips.push((*id, name.clone()));
+            }
+            if let Some(l) = layer.as_mut() {
+                let r = rect(0.0, top, rx1 - x0, row);
+                if *sel {
+                    selected_strip(l, r, self.s);
+                } else if hot {
+                    rrect(l, r, self.s * 6.0, &paint(PANEL2, 1.0));
+                }
+                let base = top + self.d(21.0);
+                let nx = self.d(INSET);
+                let w = self.fonts.draw(l, &shown, self.d(13.0), Face::Ui, nx, base, if *sel || hot { S100 } else { S300 });
+                if !tag.is_empty() {
+                    self.fonts.draw(l, tag, self.d(12.0), Face::Ui, nx + w + self.d(6.0), base, S500);
+                }
+            }
+        }
+        let min_th = self.d(24.0);
+        if let (Some(pm), Some(l)) = (self.pm.as_mut(), layer.as_ref()) {
+            pm.draw_pixmap(x0.round() as i32, y0.round() as i32, l.as_ref(), &Default::default(), resvg::tiny_skia::Transform::identity(), None);
+            if scrolls {
+                let th = (lh * lh / content).max(min_th);
+                let ty = y0 + (lh - th) * (off / (content - lh));
+                rrect(pm, rect(x1 - bar_w, ty, bar_w, th), bar_w / 2.0, &paint(S600, 1.0));
+            }
+        }
+        self.y = y0 + lh;
+        self.tail = 0.0;
+        max_scroll
+    }
+
+    /// A menu box under `under`, drawn over what is there; its rows win the clicks.
+    pub fn dropdown(&mut self, under: Rect, rows: &[(Pw, String, bool)]) {
+        if rows.is_empty() {
+            return;
+        }
+        let rh = self.d(28.0);
+        let pad = self.d(4.0);
+        let r = rect(under.left(), under.bottom() + self.d(4.0), under.width(), rh * rows.len() as f32 + 2.0 * pad);
+        let mut hits = vec![PHit { w: Pw::Menu(u16::MAX), r, slide: None }];
+        let drop = rect(r.left(), r.top() + self.d(4.0), r.width(), r.height());
+        if let Some(pm) = self.pm.as_mut() {
+            rrect(pm, drop, self.s * 8.0, &paint(0x000000, 0.35));
+            rstroke(pm, r, self.s * 8.0, self.s.max(1.0), LINE, PANEL2);
+        }
+        for (i, (id, label, on)) in rows.iter().enumerate() {
+            let rr = rect(r.left() + pad, r.top() + pad + i as f32 * rh, r.width() - 2.0 * pad, rh);
+            hits.insert(0, PHit { w: *id, r: rr, slide: None });
+            let hot = self.hot(*id);
+            if let Some(pm) = self.pm.as_mut() {
+                if hot {
+                    rrect(pm, rr, self.s * 6.0, &paint(S600, 1.0));
+                }
+            }
+            let t = self.fonts.fit(label, self.d(13.0), Face::Ui, rr.width() - 2.0 * self.d(INSET));
+            self.text(&t, 13.0, Face::Ui, rr.left() + self.d(INSET), rr.top() + self.d(19.0), if *on { ACCENT } else if hot { S100 } else { S300 });
+        }
+        // the menu's rows and its box come before every other target
+        hits.extend(self.hits.drain(..));
+        self.hits = hits;
+    }
 }
+
+/// The selected list row: a 4 px bright strip at its right edge in the accent, with a
+/// tail fading out to the left, blended as screen.
+fn selected_strip(pm: &mut Pixmap, r: Rect, s: f32) {
+    use resvg::tiny_skia::{BlendMode, GradientStop, LinearGradient, Paint, Point, SpreadMode, Transform};
+    let strip = (4.0 * s).round().max(1.0);
+    let tail = LinearGradient::new(
+        Point::from_xy(r.right() - strip, 0.0),
+        Point::from_xy(r.left() + r.width() * 0.3, 0.0),
+        vec![GradientStop::new(0.0, rgb(ACCENT, 0.45)), GradientStop::new(1.0, rgb(ACCENT, 0.0))],
+        SpreadMode::Pad,
+        Transform::identity(),
+    );
+    let mut p = Paint::default();
+    p.blend_mode = BlendMode::Screen;
+    p.anti_alias = true;
+    if let Some(g) = tail {
+        p.shader = g;
+        rrect(pm, r, s * 6.0, &p);
+    }
+    // the strip: the rounded row in the accent, cut to its right 4 px, so it keeps the
+    // row's rounded corners
+    let (Some(mut row), Some(mut mask)) = (Pixmap::new(pm.width(), pm.height()), resvg::tiny_skia::Mask::new(pm.width(), pm.height())) else { return };
+    rrect(&mut row, r, s * 6.0, &paint(ACCENT, 1.0));
+    let path = resvg::tiny_skia::PathBuilder::from_rect(rect(r.right() - strip, r.top(), strip, r.height()));
+    mask.fill_path(&path, resvg::tiny_skia::FillRule::Winding, true, Transform::identity());
+    row.apply_mask(&mask);
+    let pp = resvg::tiny_skia::PixmapPaint { blend_mode: BlendMode::Screen, ..Default::default() };
+    pm.draw_pixmap(0, 0, row.as_ref(), &pp, Transform::identity(), None);
+}
+
+const CHEVRON: &str = r#"<path d="M6 9l6 6 6-6" fill="none" stroke="C" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>"#;
 
 const X_ICON: &str = r#"<path d="M18 6l-12 12M6 6l12 12" fill="none" stroke="C" stroke-width="2" stroke-linecap="round"/>"#;
 const CHECK: &str = r#"<path d="M5 12.5l4.5 4.5L19 7" fill="none" stroke="C" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -352,7 +632,7 @@ pub fn render(
     mut build: impl FnMut(&mut Ui),
 ) -> (Pixmap, Vec<PHit>) {
     let w = (width_dp * s).round();
-    let mut ui = Ui { pm: None, s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air };
+    let mut ui = Ui { pm: None, s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false };
     ui.y = ui.d(8.0);
     build(&mut ui);
     // 16 px under the last control, as at the sides, whatever gap it left
@@ -361,10 +641,21 @@ pub fn render(
     rrect(&mut pm, rect(0.0, 0.0, w, h), s * 12.0, &paint(LINE, 1.0));
     rrect(&mut pm, rect(s, s, w - 2.0 * s, h - 2.0 * s), s * 11.0, &paint(PANEL, 0.97));
     let Ui { fonts, icons, .. } = ui;
-    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air };
+    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false };
     ui.y = ui.d(8.0);
     build(&mut ui);
+    TIPS.with(|t| *t.borrow_mut() = std::mem::take(&mut ui.tips));
     (ui.pm.take().unwrap(), ui.hits)
+}
+
+thread_local! {
+    /// the last panel's cut-off rows and their full names
+    static TIPS: std::cell::RefCell<Vec<(Pw, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The full name of a cut-off list row, for its tooltip.
+pub fn tip_for(w: Pw) -> Option<String> {
+    TIPS.with(|t| t.borrow().iter().find(|(p, _)| *p == w).map(|(_, n)| n.clone()))
 }
 
 pub fn hit(hits: &[PHit], x: f32, y: f32) -> Option<PHit> {
@@ -381,4 +672,27 @@ pub fn pill(text: &str, s: f32, fonts: &mut Fonts) -> Pixmap {
     rrect(&mut pm, rect(s, s, w - 2.0 * s, h - 2.0 * s), 7.0 * s, &paint(PANEL, 0.97));
     fonts.draw(&mut pm, text, px, Face::Ui, 12.0 * s, 18.0 * s, S100);
     pm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Buttons, fields and chips share one height, so side-by-side rows line up.
+    #[test]
+    fn buttons_and_fields_share_one_height() {
+        let (mut fonts, mut icons) = (Fonts::new(), Icons::new());
+        for s in [1.0f32, 1.5] {
+            let (_, hits) = render(320.0, PANEL_AIR, s, None, &mut fonts, &mut icons, |ui| {
+                ui.button(Pw::CheckUpdates, "Check", false);
+                ui.buttons2((Pw::Install, "A", true), (Pw::SubKeyGet, "B", false));
+                ui.field(Pw::SubKeyField, "", "key", false);
+                ui.chips(&[Pw::BarStyle(0), Pw::BarStyle(1)], &["x", "y"], Some(0));
+            });
+            assert_eq!(hits.len(), 6);
+            for h in &hits {
+                assert!((h.r.height() - CONTROL_H * s).abs() < 0.01, "{:?} is {} at {s}x", h.w, h.r.height());
+            }
+        }
+    }
 }

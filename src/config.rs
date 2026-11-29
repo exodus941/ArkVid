@@ -25,6 +25,8 @@ pub struct Config {
     pub install_offered: bool,
     /// macOS: the window was full screen at the last quit, so it opens full screen
     pub fullscreen: bool,
+    /// the look of plain subtitles (subtitle panel)
+    pub sub: crate::substyle::SubStyle,
     pub dir: PathBuf,
 }
 
@@ -43,6 +45,7 @@ impl Default for Config {
             show_remaining: false,
             install_offered: false,
             fullscreen: false,
+            sub: Default::default(),
             dir: PathBuf::new(),
         }
     }
@@ -215,7 +218,9 @@ impl Config {
             "show_remaining" => self.show_remaining = b(v),
             "install_offered" => self.install_offered = b(v),
             "fullscreen" => self.fullscreen = b(v),
-            _ => {}
+            _ => {
+                self.sub.set(k, v);
+            }
         }
     }
 
@@ -242,7 +247,10 @@ impl Config {
              show_remaining = {}\n\
              install_offered = {}\n\
              ; macOS: full screen at the last quit (it opens full screen)\n\
-             fullscreen = {}\n",
+             fullscreen = {}\n\
+             ; plain subtitles (subtitle panel): font, size, weight 100-900, leading and\n\
+             ; tracking in percent, colour, stroke, shadow opacity (percent) and spread\n\
+             {}",
             self.bar_style,
             self.volume,
             self.protected_key(),
@@ -254,6 +262,7 @@ impl Config {
             self.show_remaining as u8,
             self.install_offered as u8,
             self.fullscreen as u8,
+            self.sub.ini(),
         );
         let path = self.dir.join(INI);
         if fs::write(&path, text.as_bytes()).is_err() {

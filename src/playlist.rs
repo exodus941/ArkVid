@@ -287,13 +287,13 @@ pub fn draw(pl: &Playlist, st: &DrawState, s: f32, w: f32, h: f32, fonts: &mut F
     fonts.draw(&mut pm, "Playlist", d(16.0), Face::Medium, x0, d(32.0), S100);
     let info = format!("{} files \u{00B7} {}", pl.items.len(), fmt_short(pl.total()));
     let iw = fonts.width(&info, d(12.0), Face::Mono);
-    let close = rect(x1 - d(28.0), d(12.0), d(28.0), d(28.0));
+    let close = rect(x1 - d(CONTROL_H), d(10.0), d(CONTROL_H), d(CONTROL_H));
     hits.push(DHit { w: Dw::Close, r: close });
     if hot(Dw::Close) {
         rrect(&mut pm, close, d(6.0), &paint(PANEL2, 1.0));
     }
     icons.draw(&mut pm, X_ICON, S300, d(16.0), close.left() + close.width() / 2.0, close.top() + close.height() / 2.0);
-    fonts.draw(&mut pm, &info, d(12.0), Face::Mono, x1 - d(36.0) - iw, d(31.0), S400);
+    fonts.draw(&mut pm, &info, d(12.0), Face::Mono, x1 - d(CONTROL_H + 8.0) - iw, d(31.0), S400);
 
     // tool row
     let tools = [(Dw::Add, "Add"), (Dw::Shuffle, "Shuffle"), (Dw::Repeat, "Repeat"), (Dw::Resume, "Resume"), (Dw::Clear, "Clear")];
@@ -301,15 +301,15 @@ pub fn draw(pl: &Playlist, st: &DrawState, s: f32, w: f32, h: f32, fonts: &mut F
     let n = tools.len() as f32;
     let tw = (x1 - x0 - gap * (n - 1.0)) / n;
     for (k, (id, label)) in tools.iter().enumerate() {
-        let r = rect(x0 + k as f32 * (tw + gap), d(48.0), tw, d(28.0));
+        let r = rect(x0 + k as f32 * (tw + gap), d(48.0), tw, d(CONTROL_H));
         hits.push(DHit { w: *id, r });
         let on = (*id == Dw::Repeat && pl.repeat) || (*id == Dw::Resume && st.resume);
         let bg = if on { ACCENT_FILL } else if hot(*id) { S600 } else { PANEL2 };
         rrect(&mut pm, r, d(6.0), &paint(bg, 1.0));
         let lw = fonts.width(label, d(12.0), Face::Ui);
-        fonts.draw(&mut pm, label, d(12.0), Face::Ui, r.left() + (tw - lw) / 2.0, r.top() + d(18.0), S100);
+        fonts.draw(&mut pm, label, d(12.0), Face::Ui, r.left() + (tw - lw) / 2.0, r.top() + d(20.0), S100);
     }
-    let mut y = d(88.0);
+    let mut y = d(92.0);
 
     // Up next
     let qz_top = y;
@@ -481,5 +481,23 @@ mod tests {
         assert_eq!(p.sel, [1, 2, 3].into());
         p.click(2, true, false);
         assert_eq!(p.sel, [1, 3].into());
+    }
+}
+
+#[cfg(test)]
+mod height_tests {
+    use super::*;
+
+    /// The drawer's tool buttons and close button match the panels' buttons.
+    #[test]
+    fn drawer_buttons_are_control_height() {
+        let (mut fonts, mut icons) = (Fonts::new(), Icons::new());
+        let pl = Playlist::default();
+        let st = DrawState { hover: None, drop_at: None, drop_queue: false, resume: false };
+        for s in [1.0f32, 1.5] {
+            let (_, hits) = draw(&pl, &st, s, 360.0 * s, 600.0 * s, &mut fonts, &mut icons);
+            let n = hits.iter().filter(|h| matches!(h.w, Dw::Close | Dw::Add | Dw::Shuffle | Dw::Repeat | Dw::Resume | Dw::Clear)).inspect(|h| assert!((h.r.height() - CONTROL_H * s).abs() < 0.01, "{:?} is {} at {s}x", h.w, h.r.height())).count();
+            assert_eq!(n, 6);
+        }
     }
 }

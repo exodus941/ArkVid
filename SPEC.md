@@ -126,11 +126,18 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 
 ## Subtitles
 
+- The subtitle panel has two columns, 600 px wide, 16 px padding, 24 px between columns. Small labels name each control; the first label's capitals sit 16 px from the top.
+  - Left: Load file and Find online in one row; the sync line and its buttons; then one list of Off, the tracks (tagged "embedded" or "file") and the online results. The list scrolls (wheel) and ends where the right column ends. A cut-off name ends in "…" and shows in full in a tooltip.
+  - The selected row has a 4 px accent strip at its right edge with a tail fading to the left (screen blend). Other rows get a faint fill on hover. Rows stop 8 px before the scrollbar.
+  - Right: Font (type to search Google Fonts, names only); Size (pt) and Weight (the weights the font has); Leading and Tracking (percent); Colour (swatch, hex, H S B); Stroke; Shadow opacity; Shadow spread.
+  - Number fields change by dragging sideways (Shift: 5 times faster) or by typing: a click selects the value, Enter or a click elsewhere applies it, Esc cancels.
+- Picking a font or weight downloads that weight's static file from Google Fonts (libass draws only the default weight of a variable font), installs it for the user, overwriting an older copy, and keeps a copy in ArkVid's font folder. The OSD says "Downloading Inter Thin…", then "Inter Thin installed". Installed fonts stay.
+- The look applies to plain subtitles only; styled .ass files keep their own. It is stored in ArkVid.ini (`sub_font` to `sub_shadow_spread`).
 - Sync: the subtitle panel says in words how far the subtitles run early or late ("Sync: subtitles 100 ms later"), with "< Earlier 50 ms" and "Later 50 ms >" buttons; < and > do the same. Each new file starts on time.
 
 - The user's own key is stored encrypted for their Windows account (DPAPI) as `opensubtitles_key_protected`; a key pasted into `opensubtitles_api_key` is encrypted on the next start. One that cannot be unlocked (another PC or user) is kept as it was, and the built-in key fills in.
 - When the key is refused (401, 403) or its daily limit is used up (406, 429), a panel asks for the user's own key: a button opens opensubtitles.com/consumers, a field takes the pasted key (Ctrl+V), Save stores it in ArkVid.ini and searches again. The automatic search on load asks once a session; a search the user starts always asks.
-- Panels: 16 px side and bottom padding, 8 px between stacked controls.
+- Panels: 16 px side and bottom padding, 8 px between stacked controls. Every button and field in the app is 32 px tall (`gfx::CONTROL_H`), so controls side by side line up; tests in `panel.rs` and `playlist.rs` check it.
 - Releases carry ArkVid's own OpenSubtitles key, scrambled (XOR with a pad made at build time), so the finder works without setup. A key in ArkVid.ini takes its place. The public source has no key.
 
 - Automatic finder: match the file by hash on OpenSubtitles, then by file name. This is the same method as Stremio's.

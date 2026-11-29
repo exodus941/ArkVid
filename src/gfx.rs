@@ -8,6 +8,8 @@ use std::collections::HashMap;
 pub const PANEL: u32 = 0x141925;
 pub const PANEL2: u32 = 0x1C2230;
 pub const LINE: u32 = 0x2A3142;
+/// Height of every button and field, so they line up side by side (the user's rule).
+pub const CONTROL_H: f32 = 32.0;
 pub const S100: u32 = 0xF1F5F9;
 pub const S300: u32 = 0xCBD5E1;
 pub const S400: u32 = 0x94A3B8;

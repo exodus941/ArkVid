@@ -62,6 +62,8 @@ mod panel;
 mod playlist;
 mod sidecar;
 mod subs;
+mod substyle;
+mod gfonts;
 mod ui;
 
 use config::Config;
@@ -112,8 +114,6 @@ static APP_TITLE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 });
 
 /// Fixed playback behaviour from SPEC.md.
-/// Space between a separator and the group under it (design px).
-const GAP_GROUP: f32 = 8.0;
 
 const MPV_OPTS: &[(&str, &str)] = &[
     ("vo", "gpu-next"),
@@ -151,19 +151,58 @@ const MPV_OPTS: &[(&str, &str)] = &[
     ("screenshot-format", "png"),
     ("screenshot-template", "%F %wH-%wM-%wS"),
     ("sub-auto", "fuzzy"),
-    // Plain subtitles (SRT and the like; styled .ass files keep their own look): Plus
-    // Jakarta Sans Regular in pure white, a thin soft outline and a slight drop shadow.
-    // The user found mpv's default too grey with a harsh outline.
-    ("sub-font", "Plus Jakarta Sans"),
-    ("sub-color", "#FFFFFFFF"),
-    ("sub-border-size", "1.6"),
+    // Plain subtitles (SRT and the like; styled .ass files keep their own look): the
+    // outline colour and softness here; font, size, colour, stroke and shadow come from
+    // the subtitle panel (substyle.rs, ArkVid.ini). The user found mpv's default too grey
+    // with a harsh outline.
     ("sub-border-color", "#E6000000"),
     ("sub-blur", "0.4"),
-    ("sub-shadow-offset", "1.6"),
-    ("sub-back-color", "#73000000"),
     // subtitles skip the video's colour, HDR and shader steps, so white stays white
     ("blend-subtitles", "no"),
 ];
+
+/// The subtitle panel: 16 px sides, two 272 px columns 24 px apart.
+const SUB_COL_W: f32 = 272.0;
+const SUB_PANEL_W: f32 = 16.0 + SUB_COL_W + 24.0 + SUB_COL_W + 16.0;
+/// Where its first label line starts, so the label's capitals sit 16 px from the top.
+const SUB_TOP: f32 = 13.0;
+
+/// How far one design px of drag moves each style number.
+fn sub_num_step(i: u8) -> f32 {
+    match i {
+        0 => 0.25,
+        3 => 1.0,
+        _ => 0.5,
+    }
+}
+
+trait RoundTo {
+    fn round_to(self, i: u8) -> f32;
+}
+
+/// Size and tracking keep one decimal; the rest are whole numbers.
+impl RoundTo for f32 {
+    fn round_to(self, i: u8) -> f32 {
+        if i == 0 || i == 2 { (self * 10.0).round() / 10.0 } else { self.round() }
+    }
+}
+
+/// "Regular 400" and the like.
+fn weight_name(w: u16) -> String {
+    let n = match w {
+        100 => "Thin",
+        200 => "ExtraLight",
+        300 => "Light",
+        400 => "Regular",
+        500 => "Medium",
+        600 => "SemiBold",
+        700 => "Bold",
+        800 => "ExtraBold",
+        900 => "Black",
+        _ => "",
+    };
+    if n.is_empty() { w.to_string() } else { format!("{n} {w}") }
+}
 
 /// Every UI animation takes 250 ms (SPEC).
 const ANIM: Duration = Duration::from_millis(250);
@@ -198,6 +237,10 @@ pub enum UserEv {
     InstallAnswer(bool),
     /// a snapshot's file, or why it failed
     Snapshot(Result<String, String>),
+    /// Google Fonts' family list, or why it failed
+    FontList(Result<Vec<gfonts::Family>, String>),
+    /// one weight of a font family downloaded and installed, or why not
+    FontInstalled(String, u16, Result<(), String>),
     /// macOS: files Finder sent (double-click, Open With, a drop on the Dock icon)
     #[cfg(target_os = "macos")]
     FinderOpen(Vec<String>),
@@ -286,6 +329,24 @@ struct App {
     phits: Vec<PHit>,
     phover: Option<Pw>,
     pdrag: Option<Pw>,
+    /// the cursor over the panel, in window pixels (tooltips of cut-off rows)
+    pcursor: (f32, f32),
+    /// the subtitle list's scroll in design px, and the most it can scroll
+    sub_scroll: f32,
+    sub_scroll_max: std::rc::Rc<std::cell::Cell<f32>>,
+    /// the subtitle style field being typed in (its text is `edit`)
+    sub_edit: Option<Pw>,
+    /// its value is still selected: the first key replaces it
+    edit_fresh: bool,
+    /// a number field pressed: the field, the press x, its value then, and whether it moved
+    sub_drag: Option<(Pw, f32, f32, bool)>,
+    /// the weight menu is open
+    sub_weights_open: bool,
+    /// Google Fonts' families, once loaded; true while loading
+    gfonts: Option<Vec<gfonts::Family>>,
+    gfonts_loading: bool,
+    /// the font folder was last named with a trailing "." (see FontInstalled)
+    fonts_dir_flip: bool,
     pdirty: bool,
     // drawer
     pl: Playlist,
@@ -309,7 +370,10 @@ struct App {
     osd_last: Option<(String, i32, i32, u8, Instant)>,
     /// the position at the last poll, to tell a seek from playback
     last_pos: (f64, Instant),
-    tip_shown: Option<String>,
+    /// what the tooltip shows and where, so it moves with the cursor
+    tip_shown: Option<(String, i32, i32)>,
+    /// the cursor over the bar, in bar pixels: hover tooltips follow it
+    tip_cursor: (f32, f32),
     // per-video
     video: Option<PathBuf>,
     /// why the subtitle key prompt is open
@@ -1161,7 +1225,15 @@ impl App {
 
     fn open_panel(&mut self, o: Option<Open>) {
         if self.open != o {
+            if self.sub_edit.is_some() {
+                self.sub_commit();
+            }
+            self.sub_weights_open = false;
+            self.sub_drag = None;
             self.open = o;
+            if o == Some(Open::Act(Act::Sub)) {
+                self.load_gfonts();
+            }
             self.phover = None;
             self.pdrag = None;
             if !matches!(o, Some(Open::Marker(_))) {
@@ -1664,6 +1736,19 @@ impl App {
         let subs_results: Vec<(String, String)> = self.subs.results.iter().map(|f| (f.name.clone(), f.lang.clone())).collect();
         let subs_status = self.subs.status.clone();
         let sub_delay = self.getf("sub-delay").unwrap_or(0.0);
+        let st = self.cfg.sub.clone();
+        let hsb = substyle::to_hsb(st.color);
+        let sub_edit = self.sub_edit;
+        let edit_text = self.edit.clone().unwrap_or_default();
+        let edit_fresh = self.edit_fresh;
+        let sub_scroll = self.sub_scroll;
+        let scroll_max = self.sub_scroll_max.clone();
+        let weights_open = self.sub_weights_open;
+        let weights = self.font_weights();
+        let font_hits: Vec<String> = match (&self.gfonts, sub_edit == Some(Pw::SubFont)) {
+            (Some(all), true) => gfonts::search(all, &edit_text, 6).into_iter().map(|f| f.name.clone()).collect(),
+            _ => Vec::new(),
+        };
         let edit = self.edit.clone();
         let style = self.bar.style.to_u8();
         let subkey_reason = self.subkey_reason.clone();
@@ -1717,28 +1802,78 @@ impl App {
                 ui.sep();
                 ui.item(Pw::Zoom(99), "Fit window to video", "", false);
             })),
-            Open::Act(Act::Sub) => (320.0, Box::new(move |ui: &mut Ui| {
-                ui.header("Subtitles", None);
-                ui.item(Pw::SubOff, "Off", "", sid == "no" || sid.is_empty());
-                for (id, label) in &tracks {
-                    ui.item(Pw::SubTrack(*id), label, "", sid == id.to_string());
-                }
-                // the two ways to get a file are one group of buttons, apart from the
-                // track list (a "Load file" row sat flush on the button)
-                // sync: the subtitles' delay, 50 ms a step (also < and >)
-                // the user asked for the words: which way each button moves them
+            Open::Act(Act::Sub) => (SUB_PANEL_W, Box::new(move |ui: &mut Ui| {
+                // Two columns (the user's design, 2026-11-29): the right one holds the
+                // look; the left one the ways to get subtitles, sync, and the list,
+                // which scrolls and ends where the right column ends.
+                let (l, r) = ((16.0, 16.0 + SUB_COL_W), (16.0 + SUB_COL_W + 24.0, 16.0 + 2.0 * SUB_COL_W + 24.0));
+                let top = ui.d(SUB_TOP);
+                ui.sel_all = edit_fresh;
+                let ed = |w: Pw| if sub_edit == Some(w) { Some(edit_text.as_str()) } else { None };
+                ui.y = top;
+                ui.column(r.0, r.1);
+                ui.label("Font");
+                let font_r = ui.field_full(Pw::SubFont, &st.font, "\u{25BE}", ed(Pw::SubFont));
+                ui.gap(8.0);
+                ui.labels2("Size", "Weight");
+                let size = substyle::fmt(st.size);
+                let wname = weight_name(st.weight);
+                let rs = ui.fields_row(&[(Pw::SubNum(0), &size, "pt", ed(Pw::SubNum(0)), true), (Pw::SubWeight, &wname, "\u{25BE}", None, false)]);
+                ui.gap(8.0);
+                ui.labels2("Leading", "Tracking");
+                let (lead, track) = (substyle::fmt(st.leading), substyle::fmt(st.tracking));
+                ui.fields_row(&[(Pw::SubNum(1), &lead, "%", ed(Pw::SubNum(1)), true), (Pw::SubNum(2), &track, "%", ed(Pw::SubNum(2)), true)]);
+                ui.gap(8.0);
+                ui.label("Colour");
+                ui.colour_row(Pw::SubSwatch, st.color, Pw::SubHex, &st.hex(), ed(Pw::SubHex));
+                let (hh, ss, bb) = hsb;
+                let (hh, ss, bb) = (format!("{:.0}", hh), format!("{:.0}", ss), format!("{:.0}", bb));
+                ui.fields_row(&[(Pw::SubNum(3), &hh, "\u{00B0} H", ed(Pw::SubNum(3)), true), (Pw::SubNum(4), &ss, "% S", ed(Pw::SubNum(4)), true), (Pw::SubNum(5), &bb, "% B", ed(Pw::SubNum(5)), true)]);
+                ui.gap(8.0);
+                ui.label("Stroke");
+                ui.slider_row(Pw::SubSlider(0), st.stroke * 10.0, 0.0, substyle::STROKE.1 * 10.0, &format!("{} px", substyle::fmt(st.stroke)));
+                ui.gap(8.0);
+                ui.label("Shadow opacity");
+                ui.slider_row(Pw::SubSlider(1), st.shadow_opacity, 0.0, 100.0, &format!("{:.0}%", st.shadow_opacity));
+                ui.gap(8.0);
+                ui.label("Shadow spread");
+                ui.slider_row(Pw::SubSlider(2), st.shadow_spread * 10.0, 0.0, substyle::SHADOW_SPREAD.1 * 10.0, &format!("{} px", substyle::fmt(st.shadow_spread)));
+                let bottom = ui.y - ui.tail;
+
+                ui.y = top;
+                ui.column(l.0, l.1);
+                ui.label("Subtitles");
+                ui.buttons2((Pw::SubLoadFile, "Load file\u{2026}", false), (Pw::SubSearch, "Find online", true));
+                ui.gap(8.0);
+                // sync: the subtitles' delay, 50 ms a step (also < and >); the user asked
+                // for the words: which way each button moves them
                 let ms = (sub_delay * 1000.0).round();
                 let now = if ms == 0.0 { "Sync: on time".to_string() } else if ms > 0.0 { format!("Sync: subtitles {ms:.0} ms later") } else { format!("Sync: subtitles {:.0} ms earlier", -ms) };
-                ui.note(&now, gfx::S400);
+                ui.label(&now);
                 ui.buttons2((Pw::SubSyncMinus, "< Earlier 50 ms", false), (Pw::SubSyncPlus, "Later 50 ms >", false));
-                ui.sep();
-                ui.gap(GAP_GROUP);
-                ui.buttons2((Pw::SubLoadFile, "Load file\u{2026}", false), (Pw::SubSearch, "Find online", true));
+                ui.gap(8.0);
+                let mut rows: Vec<(Pw, String, String, bool)> = vec![(Pw::SubOff, "Off".into(), String::new(), sid == "no" || sid.is_empty())];
+                for (id, name, ext) in &tracks {
+                    rows.push((Pw::SubTrack(*id), name.clone(), if *ext { "file" } else { "embedded" }.into(), sid == id.to_string()));
+                }
                 for (i, (name, lang)) in subs_results.iter().enumerate() {
-                    ui.item(Pw::SubResult(i), name, lang, false);
+                    let tag = if lang.is_empty() { "OpenSubtitles".to_string() } else { format!("OpenSubtitles \u{00B7} {lang}") };
+                    rows.push((Pw::SubResult(i), name.clone(), tag, false));
                 }
                 if !subs_status.is_empty() {
-                    ui.note(&subs_status, gfx::S400);
+                    rows.push((Pw::Menu(u16::MAX - 1), subs_status.clone(), String::new(), false));
+                }
+                scroll_max.set(ui.list(&rows, sub_scroll, bottom));
+                ui.y = bottom;
+                ui.tail = 0.0;
+
+                // menus last: they draw over the controls and win the clicks
+                if weights_open {
+                    let rows: Vec<(Pw, String, bool)> = weights.iter().map(|&w| (Pw::SubWeightPick(w), weight_name(w), w == st.weight)).collect();
+                    ui.dropdown(rs[1], &rows);
+                } else if sub_edit == Some(Pw::SubFont) {
+                    let rows: Vec<(Pw, String, bool)> = font_hits.iter().enumerate().map(|(i, n)| (Pw::SubFontPick(i), n.clone(), *n == st.font)).collect();
+                    ui.dropdown(font_r, &rows);
                 }
             })),
             Open::Act(Act::Cut) => (296.0, Box::new(move |ui: &mut Ui| {
@@ -1843,7 +1978,129 @@ impl App {
         self.pdirty = false;
     }
 
-    fn sub_tracks(&self) -> Vec<(i64, String)> {
+    /// The subtitle style's number fields: 0 size, 1 leading, 2 tracking, 3 hue,
+    /// 4 saturation, 5 brightness.
+    fn sub_num(&self, i: u8) -> f32 {
+        let st = &self.cfg.sub;
+        let (h, s, b) = substyle::to_hsb(st.color);
+        match i {
+            0 => st.size,
+            1 => st.leading,
+            2 => st.tracking,
+            3 => h,
+            4 => s,
+            _ => b,
+        }
+    }
+
+    fn set_sub_num(&mut self, i: u8, v: f32) {
+        let st = &mut self.cfg.sub;
+        let v = v.round_to(i);
+        match i {
+            0 => st.size = v.clamp(substyle::SIZE.0, substyle::SIZE.1),
+            1 => st.leading = v.clamp(substyle::LEADING.0, substyle::LEADING.1),
+            2 => st.tracking = v.clamp(substyle::TRACKING.0, substyle::TRACKING.1),
+            _ => {
+                let (mut h, mut s, mut b) = substyle::to_hsb(st.color);
+                match i {
+                    3 => h = v.rem_euclid(360.0),
+                    4 => s = v.clamp(0.0, 100.0),
+                    _ => b = v.clamp(0.0, 100.0),
+                }
+                st.color = substyle::from_hsb(h, s, b);
+            }
+        }
+        self.apply_sub_style_live();
+    }
+
+    /// Apply what was typed in the style field, or leave the value as it was.
+    fn sub_commit(&mut self) {
+        let (Some(w), Some(t)) = (self.sub_edit.take(), self.edit.take()) else { return };
+        match w {
+            Pw::SubNum(i) => {
+                if let Ok(v) = t.trim().parse::<f32>() {
+                    self.set_sub_num(i, v);
+                }
+            }
+            Pw::SubHex => {
+                if let Some(c) = substyle::SubStyle::parse_hex(&t) {
+                    self.cfg.sub.color = c;
+                }
+            }
+            _ => {}
+        }
+        self.apply_sub_style();
+    }
+
+    /// Send the style to mpv and redraw the panel (no save: drags save at the end).
+    fn apply_sub_style_live(&mut self) {
+        for (k, v) in self.cfg.sub.mpv_options() {
+            self.set(k, &v);
+        }
+        self.pdirty = true;
+    }
+
+    fn apply_sub_style(&mut self) {
+        self.apply_sub_style_live();
+        self.cfg.save();
+    }
+
+    /// The weights the chosen font has (Google's list), or the nine steps.
+    fn font_weights(&self) -> Vec<u16> {
+        let font = &self.cfg.sub.font;
+        self.gfonts.as_ref().and_then(|all| all.iter().find(|f| f.name.eq_ignore_ascii_case(font))).map(|f| f.weights.clone()).unwrap_or_else(|| (1..=9).map(|i| i * 100).collect())
+    }
+
+    fn load_gfonts(&mut self) {
+        if self.gfonts.is_some() || self.gfonts_loading {
+            return;
+        }
+        self.gfonts_loading = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(UserEv::FontList(gfonts::list()));
+        });
+    }
+
+    /// Download the `i`th search hit and install it; it becomes the subtitle font then.
+    fn pick_font(&mut self, i: usize) {
+        let q = self.edit.clone().unwrap_or_default();
+        let name = self.gfonts.as_ref().and_then(|all| gfonts::search(all, &q, 6).get(i).map(|f| f.name.clone()));
+        self.sub_edit = None;
+        self.edit = None;
+        self.pdirty = true;
+        let Some(name) = name else { return };
+        // keep the weight if the new family has it, else the nearest it has
+        let mut weight = self.cfg.sub.weight;
+        if let Some(f) = self.gfonts.as_ref().and_then(|all| all.iter().find(|f| f.name == name)) {
+            if let Some(&n) = f.weights.iter().min_by_key(|&&x| (x as i32 - weight as i32).abs()) {
+                weight = n;
+            }
+        }
+        self.use_face(name, weight);
+    }
+
+    /// Switch subtitles to one weight of a family: at once when its file is here, else
+    /// after downloading and installing it (Google Fonts, about 100 to 400 KB).
+    fn use_face(&mut self, name: String, weight: u16) {
+        let dir = config::local_dir().join("fonts");
+        let bundled = name == "Plus Jakarta Sans" && (weight == 400 || weight == 700);
+        if bundled || dir.join(gfonts::file_name(&name, weight)).exists() {
+            self.cfg.sub.font = name;
+            self.cfg.sub.weight = weight;
+            self.apply_sub_style();
+            return;
+        }
+        self.osd(format!("Downloading {}\u{2026}", gfonts::face_name(&name, weight)), false);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            // libass reads ArkVid's font folder too: a copy there works at once
+            let r = gfonts::download_weight(&name, weight).and_then(|f| std::fs::copy(&f, dir.join(gfonts::file_name(&name, weight))).map(|_| ()).map_err(|_| "ArkVid couldn't keep a copy of the font.".to_string()));
+            let _ = proxy.send_event(UserEv::FontInstalled(name, weight, r));
+        });
+    }
+
+    fn sub_tracks(&self) -> Vec<(i64, String, bool)> {
         let m = self.mpv();
         let n = m.get("track-list/count").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
         let mut v = Vec::new();
@@ -1859,10 +2116,7 @@ impl App {
             if label.is_empty() {
                 label = format!("Track {id}");
             }
-            if ext {
-                label.push_str(" (file)");
-            }
-            v.push((id, label));
+            v.push((id, label, ext));
         }
         v
     }
@@ -1926,6 +2180,32 @@ impl App {
                 }
             }
             Pw::SubSearch => self.search_subs(false),
+            Pw::SubHex | Pw::SubFont => {
+                self.sub_edit = Some(w);
+                // the font field starts empty: what is typed searches Google Fonts
+                self.edit = Some(if w == Pw::SubHex { self.cfg.sub.hex() } else { String::new() });
+                self.edit_fresh = w == Pw::SubHex;
+                if w == Pw::SubFont {
+                    self.load_gfonts();
+                }
+            }
+            Pw::SubSwatch => {
+                self.sub_edit = Some(Pw::SubHex);
+                self.edit = Some(self.cfg.sub.hex());
+                self.edit_fresh = true;
+            }
+            Pw::SubWeight => {
+                self.sub_weights_open = !self.sub_weights_open;
+                self.load_gfonts();
+            }
+            Pw::SubWeightPick(wt) => {
+                self.sub_weights_open = false;
+                let font = self.cfg.sub.font.clone();
+                self.use_face(font, wt);
+            }
+            Pw::SubFontPick(i) => self.pick_font(i),
+            Pw::SubSlider(_) => self.panel_slide(w, x),
+            Pw::SubNum(_) => {}
             Pw::SubSyncMinus => self.sub_sync(-0.05),
             Pw::SubSyncPlus => self.sub_sync(0.05),
             Pw::SubResult(i) => self.download_sub(i),
@@ -2084,6 +2364,16 @@ impl App {
                 };
                 // snap to 0 near the middle
                 *slot = if v.abs() <= 2 { 0 } else { v };
+            }
+            Pw::SubSlider(i) => {
+                let st = &mut self.cfg.sub;
+                match i {
+                    0 => st.stroke = v as f32 / 10.0,
+                    1 => st.shadow_opacity = v as f32,
+                    _ => st.shadow_spread = v as f32 / 10.0,
+                }
+                self.apply_sub_style_live();
+                return;
             }
             Pw::FilterSlider(i) => {
                 let f = &mut self.side.filter;
@@ -2423,33 +2713,42 @@ impl App {
                     }).unwrap_or_default(),
                     _ => a.name().to_string(),
                 };
-                Some((name, self.bar.rect_of(a)))
+                let top = self.size.1 as f32 - self.bar.height_px() as f32;
+                Some((name, Some((self.tip_cursor.0, top + self.tip_cursor.1))))
             }
             _ => None,
         });
-        let key = tip.as_ref().map(|t| t.0.clone());
+        // a cut-off name in a panel list shows in full
+        let tip = tip.or_else(|| self.phover.filter(|_| self.open.is_some()).and_then(panel::tip_for).map(|n| (n, Some(self.pcursor))));
+        let Some((text, anchor)) = tip else {
+            if self.tip_shown.take().is_some() {
+                self.ov[TIP as usize].set_visible(false);
+            }
+            return;
+        };
+        let pm = panel::pill(&text, s, &mut self.bar.fonts);
+        let (pw, ph) = (pm.width() as f32, pm.height() as f32);
+        // A hover tooltip follows the cursor: up and to the left of its hotspot, so the arrow
+        // never covers it. Where the left edge would cut it, it goes to the right; where the
+        // top edge would, it goes below, clear of the 32 px arrow. A toast sits top centre.
+        let (ww, wh) = (self.size.0 as f32, self.size.1 as f32);
+        let (x, y) = match anchor {
+            Some((cx, cy)) => tip_spot(cx, cy, pw, ph, ww, s),
+            None => (ww / 2.0 - pw / 2.0, 24.0 * s),
+        };
+        let x = x.clamp(8.0 * s, (ww - pw - 8.0 * s).max(0.0));
+        let y = y.clamp(0.0, (wh - ph).max(0.0));
+        let key = Some((text.clone(), x.round() as i32, y.round() as i32));
         if key == self.tip_shown {
             return;
         }
+        if std::env::var_os("ARKVID_HITS").is_some() {
+            log(&format!("tip {:?} at {},{}", text, x.round(), y.round()));
+        }
         self.tip_shown = key;
         let o = &mut self.ov[TIP as usize];
-        match tip {
-            None => o.set_visible(false),
-            Some((text, anchor)) => {
-                let pm = panel::pill(&text, s, &mut self.bar.fonts);
-                let (pw, ph) = (pm.width() as f32, pm.height() as f32);
-                let (x, y) = match anchor {
-                    Some(r) => {
-                        let top = self.size.1 as f32 - self.bar.height_px() as f32 + r.top();
-                        (r.left() + r.width() / 2.0 - pw / 2.0, top - ph - 8.0 * s)
-                    }
-                    None => (self.size.0 as f32 / 2.0 - pw / 2.0, 24.0 * s),
-                };
-                let x = x.clamp(8.0 * s, (self.size.0 as f32 - pw - 8.0 * s).max(0.0));
-                o.set_visible(true);
-                o.present(pm.data(), pw as i32, ph as i32, x.round() as i32, y.round() as i32, 255);
-            }
-        }
+        o.set_visible(true);
+        o.present(pm.data(), pw as i32, ph as i32, x.round() as i32, y.round() as i32, 255);
     }
 
     // --------------------------------------------------------------- input
@@ -2473,6 +2772,7 @@ impl App {
         match k {
             Kind::Move(x, y) => {
                 self.hovering_bar = true;
+                self.tip_cursor = (x, y);
                 self.poke();
                 if let Some(d @ (Act::Seek | Act::Vol)) = self.drag {
                     self.act(d, false, x);
@@ -2524,8 +2824,19 @@ impl App {
         self.poke();
         match k {
             Kind::Move(x, y) => {
+                self.pcursor = (x + ox, y + oy);
                 if let Some(w) = self.pdrag {
                     self.panel_slide(w, x + ox);
+                }
+                if let Some((w, x0, v0, moved)) = self.sub_drag {
+                    let dx = (x - x0) / self.bar.scale;
+                    if moved || dx.abs() > 3.0 {
+                        self.sub_drag = Some((w, x0, v0, true));
+                        let fast = if self.mods.shift_key() { 5.0 } else { 1.0 };
+                        if let Pw::SubNum(i) = w {
+                            self.set_sub_num(i, v0 + dx * sub_num_step(i) * fast);
+                        }
+                    }
                 }
                 let h = panel::hit(&self.phits, x, y).map(|h| h.w);
                 if h != self.phover {
@@ -2535,20 +2846,60 @@ impl App {
                 self.hovering_bar = true;
             }
             Kind::Down(x, y, _) => {
-                if let Some(h) = panel::hit(&self.phits, x, y) {
+                let hit = panel::hit(&self.phits, x, y);
+                if std::env::var_os("ARKVID_HITS").is_some() {
+                    log(&format!("panel down at {},{}: {:?}", (x + ox).round(), (y + oy).round(), hit.map(|h| h.w)));
+                }
+                // a click away from the field being typed in applies it; a click away
+                // from the weight menu closes it
+                if self.sub_edit.is_some() && hit.map(|h| h.w) != self.sub_edit && !matches!(hit.map(|h| h.w), Some(Pw::SubFontPick(_))) {
+                    self.sub_commit();
+                }
+                if self.sub_weights_open && !matches!(hit.map(|h| h.w), Some(Pw::SubWeight | Pw::SubWeightPick(_))) {
+                    self.sub_weights_open = false;
+                    self.pdirty = true;
+                }
+                if let Some(h) = hit {
                     if h.slide.is_some() {
                         self.pdrag = Some(h.w);
                     }
-                    self.panel_click(h.w, x + ox);
+                    if let Pw::SubNum(i) = h.w {
+                        if self.sub_edit != Some(h.w) {
+                            self.sub_drag = Some((h.w, x, self.sub_num(i), false));
+                        }
+                    } else {
+                        self.panel_click(h.w, x + ox);
+                    }
                 }
-                let _ = oy;
             }
             Kind::Up(..) => {
-                if self.pdrag.take().is_some() {
-                    self.save_side();
+                if let Some((w, _, _, moved)) = self.sub_drag.take() {
+                    if moved {
+                        self.cfg.save();
+                    } else if let Pw::SubNum(i) = w {
+                        // a click without a drag types a value
+                        self.sub_edit = Some(w);
+                        self.edit = Some(substyle::fmt(self.sub_num(i).round_to(i)));
+                        self.edit_fresh = true;
+                        self.pdirty = true;
+                    }
+                }
+                if let Some(w) = self.pdrag.take() {
+                    if matches!(w, Pw::SubSlider(_)) {
+                        self.cfg.save();
+                    } else {
+                        self.save_side();
+                    }
                 }
             }
-            Kind::Wheel(_) => {}
+            Kind::Wheel(d) => {
+                if self.open == Some(Open::Act(Act::Sub)) {
+                    self.sub_scroll = (self.sub_scroll - d * 32.0).clamp(0.0, self.sub_scroll_max.get());
+                    self.pdirty = true;
+                    // the rows moved under the cursor: the next move finds the new one
+                    self.phover = None;
+                }
+            }
             Kind::Leave => {
                 if self.pdrag.is_none() {
                     self.phover = None;
@@ -2705,6 +3056,67 @@ impl App {
         self.hold_cancel();
         let ctrl = self.mods.control_key() || self.mods.super_key();
         // text field first
+        if self.edit.is_some() && self.sub_edit.is_some() {
+            match key {
+                Key::Named(NamedKey::Enter) => {
+                    if self.sub_edit == Some(Pw::SubFont) {
+                        self.pick_font(0);
+                    } else {
+                        self.sub_commit();
+                    }
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.sub_edit = None;
+                    self.edit = None;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(e) = &mut self.edit {
+                        if self.edit_fresh {
+                            e.clear();
+                        } else {
+                            e.pop();
+                        }
+                    }
+                    self.edit_fresh = false;
+                }
+                Key::Named(NamedKey::Space) if self.sub_edit == Some(Pw::SubFont) => {
+                    if let Some(e) = &mut self.edit {
+                        e.push(' ');
+                    }
+                }
+                Key::Character(c) if ctrl && c.to_lowercase() == "v" => {
+                    if let (Some(e), Some(t)) = (&mut self.edit, overlay_win::clipboard_text()) {
+                        if self.edit_fresh {
+                            e.clear();
+                        }
+                        e.push_str(t.trim());
+                    }
+                    self.edit_fresh = false;
+                }
+                Key::Character(c) if !ctrl => {
+                    if self.edit_fresh {
+                        if let Some(e) = &mut self.edit {
+                            e.clear();
+                        }
+                        self.edit_fresh = false;
+                    }
+                    // numbers take digits, a dot and a minus; the hex field hex digits
+                    let ok = match self.sub_edit {
+                        Some(Pw::SubFont) => true,
+                        Some(Pw::SubHex) => c.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '#'),
+                        _ => c.chars().all(|ch| ch.is_ascii_digit() || ch == '.' || ch == '-'),
+                    };
+                    if let Some(e) = &mut self.edit {
+                        if ok && e.chars().count() < 48 {
+                            e.push_str(c.as_str());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.pdirty = true;
+            return;
+        }
         if self.edit.is_some() {
             match key {
                 Key::Named(NamedKey::Enter) => {
@@ -2889,6 +3301,10 @@ impl ApplicationHandler<UserEv> for App {
         let fonts = write_sub_fonts();
         let fonts = fonts.to_string_lossy();
         opts.push(("sub-fonts-dir", &fonts));
+        let style = self.cfg.sub.mpv_options();
+        for (k, v) in &style {
+            opts.push((k, v.as_str()));
+        }
         let back = rewind_cache();
         log(&format!("rewind cache {back}"));
         opts.push(("demuxer-max-back-bytes", back));
@@ -2977,6 +3393,29 @@ impl ApplicationHandler<UserEv> for App {
             UserEv::Update(update::Outcome::UpToDate, true) => self.osd(format!("ArkVid {} is up to date", env!("CARGO_PKG_VERSION")), false),
             UserEv::Update(..) => {}
             UserEv::InstallAnswer(yes) => self.on_install_answer(yes),
+            UserEv::FontList(r) => {
+                self.gfonts_loading = false;
+                match r {
+                    Ok(v) => self.gfonts = Some(v),
+                    Err(e) => self.osd(e, false),
+                }
+                self.pdirty = true;
+            }
+            UserEv::FontInstalled(name, weight, r) => match r {
+                Ok(()) => {
+                    self.osd(format!("{} installed", gfonts::face_name(&name, weight)), false);
+                    // libass reads its font folder when it starts: naming the folder again
+                    // (written another way, so mpv sees a change) makes it read the new file
+                    self.fonts_dir_flip = !self.fonts_dir_flip;
+                    let dir = config::local_dir().join("fonts");
+                    let dir = if self.fonts_dir_flip { dir.join(".") } else { dir };
+                    self.set("sub-fonts-dir", &dir.to_string_lossy());
+                    self.cfg.sub.font = name;
+                    self.cfg.sub.weight = weight;
+                    self.apply_sub_style();
+                }
+                Err(e) => self.osd(e, false),
+            },
             UserEv::FileLoaded => self.on_file_loaded(),
             UserEv::EndFile => self.save_side(),
             UserEv::Message(a) if a.first().map(String::as_str) == Some("arkvid-media") => match a.get(1).map(String::as_str) {
@@ -3328,6 +3767,25 @@ impl App {
                 let n = |i: usize| a.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
                 mac::test_mouse(self.hwnd, n(1), n(2), a.get(3).map(String::as_str).unwrap_or("left"));
             }
+            // a cursor move over the bar, in window pixels as ARKVID_HITS logs them: posted
+            // moves get an instant mouse-leave
+            Some("arkvid-bar-move") => {
+                let n = |i: usize| a.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+                let top = self.size.1 as f32 - self.bar.height_px() as f32;
+                self.bar_event(Kind::Move(n(1), n(2) - top));
+            }
+            // a cursor move or press in the open panel, in window pixels
+            Some("arkvid-panel") => {
+                let n = |i: usize| a.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+                let (ox, oy) = (self.ov[PANEL as usize].x as f32, self.ov[PANEL as usize].y as f32);
+                let (x, y) = (n(1) - ox, n(2) - oy);
+                match a.get(3).map(String::as_str) {
+                    Some("down") => self.panel_event(Kind::Down(x, y, false)),
+                    Some("up") => self.panel_event(Kind::Up(x, y)),
+                    Some("wheel") => self.panel_event(Kind::Wheel(n(4))),
+                    _ => self.panel_event(Kind::Move(x, y)),
+                }
+            }
             Some("arkvid-wheel") => {
                 let n: f32 = a.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
                 self.wheel(n);
@@ -3500,6 +3958,17 @@ fn write_sub_fonts() -> PathBuf {
     dir
 }
 
+/// Where a tooltip of `pw` x `ph` goes for a cursor hotspot at `cx`,`cy` in a window
+/// `ww` wide: upper left, else upper right, and below the arrow when the top is too close.
+fn tip_spot(cx: f32, cy: f32, pw: f32, ph: f32, ww: f32, s: f32) -> (f32, f32) {
+    let (gap, edge, arrow) = (8.0 * s, 8.0 * s, 32.0 * s);
+    let left = cx - gap - pw;
+    let x = if left >= edge || cx + gap + pw > ww - edge { left } else { cx + gap };
+    let above = cy - gap - ph;
+    let y = if above >= edge { above } else { cy + arrow };
+    (x, y)
+}
+
 fn main() {
     let _ = START.set(Instant::now());
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -3635,6 +4104,16 @@ fn main() {
         phits: Vec::new(),
         phover: None,
         pdrag: None,
+        pcursor: (0.0, 0.0),
+        sub_scroll: 0.0,
+        sub_scroll_max: Default::default(),
+        sub_edit: None,
+        edit_fresh: false,
+        sub_drag: None,
+        sub_weights_open: false,
+        gfonts: None,
+        gfonts_loading: false,
+        fonts_dir_flip: false,
         pdirty: false,
         pl,
         drawer: false,
@@ -3652,6 +4131,7 @@ fn main() {
         osd_last: None,
         last_pos: (0.0, Instant::now()),
         tip_shown: None,
+        tip_cursor: (0.0, 0.0),
         video: None,
         subkey_reason: String::new(),
         subkey_asked: false,
@@ -3683,4 +4163,20 @@ fn main() {
     }
     app.guard = backup::Guard::start(takeover.as_ref().map(|t| t.crashes).unwrap_or(0));
     el.run_app(&mut app).expect("run");
+}
+
+#[cfg(test)]
+mod tip_tests {
+    use super::tip_spot;
+
+    /// Upper left by default; right side at the left edge; below the arrow at the top.
+    #[test]
+    fn tooltip_keeps_clear_of_the_cursor_and_the_edges() {
+        let (pw, ph, ww) = (100.0, 28.0, 1000.0);
+        assert_eq!(tip_spot(500.0, 500.0, pw, ph, ww, 1.0), (392.0, 464.0));
+        assert_eq!(tip_spot(50.0, 500.0, pw, ph, ww, 1.0), (58.0, 464.0));
+        assert_eq!(tip_spot(500.0, 20.0, pw, ph, ww, 1.0), (392.0, 52.0));
+        assert_eq!(tip_spot(50.0, 20.0, pw, ph, ww, 1.0), (58.0, 52.0));
+        assert_eq!(tip_spot(500.0, 500.0, pw, ph, ww, 2.0), (384.0, 456.0));
+    }
 }
