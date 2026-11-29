@@ -37,6 +37,8 @@ mod export;
 mod filters;
 mod icon;
 mod delta;
+#[cfg(target_os = "macos")]
+mod macpatch;
 mod menu;
 #[cfg_attr(target_os = "macos", path = "osd_mac.rs")]
 mod osd;
@@ -4825,6 +4827,25 @@ fn main() {
                 println!("patch {n} bytes");
                 std::process::exit(0)
             }
+            Err(e) => fatal(&e),
+        }
+    }
+    // --make-mac-patch <old .app> <new .app> <patch>: the Mac release step (scripts/mac-release.sh)
+    #[cfg(target_os = "macos")]
+    if args.first().map(String::as_str) == Some("--make-mac-patch") && args.len() >= 4 {
+        match macpatch::make(Path::new(&args[1]), Path::new(&args[2])).and_then(|p| std::fs::write(&args[3], &p).map(|_| p.len()).map_err(|e| e.to_string())) {
+            Ok(n) => {
+                println!("patch {n} bytes");
+                std::process::exit(0)
+            }
+            Err(e) => fatal(&e),
+        }
+    }
+    // --apply-mac-patch <old .app> <patch> <out .app>: checks a patch as the updater runs it
+    #[cfg(target_os = "macos")]
+    if args.first().map(String::as_str) == Some("--apply-mac-patch") && args.len() >= 4 {
+        match std::fs::read(&args[2]).map_err(|e| e.to_string()).and_then(|p| macpatch::apply(Path::new(&args[1]), &p, Path::new(&args[3]))) {
+            Ok(()) => std::process::exit(0),
             Err(e) => fatal(&e),
         }
     }

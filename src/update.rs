@@ -12,7 +12,9 @@
 //! macOS: the release carries `ArkVid-macOS.zip`, the .app zipped with ditto. The update
 //! unpacks it beside the running bundle, renames the running bundle to a hidden
 //! `.ArkVid.app.old` (a running bundle can be renamed) and moves the new one into its
-//! place; the restart then starts the new bundle's program. No patches on the Mac.
+//! place; the restart then starts the new bundle's program. A release may carry
+//! `ArkVid-macOS-<from>-to-<to>.zpatch` (macpatch.rs): from exactly that published app,
+//! the update rebuilds the new app from it, and downloads the zip only when that fails.
 //!
 //! A development build (run from the cargo target folder) does not check, so a test copy
 //! is never replaced. ARKVID_UPDATE_URL overrides the release list URL and forces a check.
@@ -376,13 +378,33 @@ mod mac {
         }
     }
 
-    pub fn install(a: &ureq::Agent, rel: &serde_json::Value, tag: &str, on_found: &dyn Fn(&str)) -> Result<Outcome, String> {
-        let app = bundle().ok_or("Updates install only into ArkVid.app.")?;
+    /// The new app from a patch of this exact app, in `work`; every failure says why.
+    fn patched(a: &ureq::Agent, rel: &serde_json::Value, app: &Path, work: &Path, tagv: &str, on_found: &dyn Fn(&str)) -> Result<PathBuf, String> {
+        let current = env!("CARGO_PKG_VERSION");
+        let name = format!("ArkVid-macOS-{current}-to-{tagv}.zpatch");
+        let asset = rel["assets"].as_array().and_then(|v| v.iter().find(|x| x["name"].as_str() == Some(name.as_str()))).ok_or_else(|| format!("no patch from {current}"))?;
+        let url = asset["browser_download_url"].as_str().ok_or("no patch link")?;
+        let size = asset["size"].as_u64().unwrap_or(0);
+        on_found(&format!("{tagv} ({})", size_text(size)));
+        let mut patch = Vec::with_capacity(size as usize);
+        a.get(url).call().map_err(|e| format!("patch: {e}"))?.into_body().with_config().limit(1 << 30).reader().read_to_end(&mut patch).map_err(|e| format!("patch: {e}"))?;
+        if let Some(want) = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")) {
+            if crate::delta::sha256(&patch) != want.to_ascii_lowercase() {
+                return Err("patch checksum mismatch".into());
+            }
+        }
+        let new = work.join("ArkVid.app");
+        crate::macpatch::apply(app, &patch, &new)?;
+        crate::log(&format!("update: patched {current} to {tagv} with {} bytes", patch.len()));
+        Ok(new)
+    }
+
+    /// The new app from the full zip, in `work`.
+    fn unzipped(a: &ureq::Agent, rel: &serde_json::Value, work: &Path, tagv: &str, on_found: &dyn Fn(&str)) -> Result<PathBuf, String> {
         let asset = rel["assets"].as_array().and_then(|v| v.iter().find(|x| x["name"].as_str() == Some(ASSET))).ok_or(format!("The release has no {ASSET}."))?;
         let url = asset["browser_download_url"].as_str().ok_or("No download link.")?;
         let size = asset["size"].as_u64().unwrap_or(0);
         let digest = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase);
-        let tagv = tag.trim_start_matches('v');
         on_found(&format!("{tagv} ({:.0} MB)", size as f64 / 1e6));
         let mut bytes = Vec::with_capacity(size as usize);
         a.get(url)
@@ -405,16 +427,39 @@ mod mac {
         if bytes.len() < 4 || &bytes[..2] != b"PK" {
             return Err("Download is not a zip file.".into());
         }
-        let work = side(&app, ".ArkVid-update").ok_or("No folder for the update.")?;
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work).map_err(|e| format!("Can't write next to the app ({}): {e}", work.display()))?;
         let zip = work.join(ASSET);
         std::fs::write(&zip, &bytes).map_err(|e| format!("Can't write the download: {e}"))?;
-        let ok = std::process::Command::new("/usr/bin/ditto").arg("-x").arg("-k").arg(&zip).arg(&work).status().is_ok_and(|s| s.success());
+        let ok = std::process::Command::new("/usr/bin/ditto").arg("-x").arg("-k").arg(&zip).arg(work).status().is_ok_and(|s| s.success());
         let new = work.join("ArkVid.app");
         if !ok || !new.join("Contents/MacOS/ArkVid").exists() {
             return Err("The download did not hold ArkVid.app.".into());
         }
+        Ok(new)
+    }
+
+    /// 8.6 KB, 512 KB, 1.2 MB: a patch can be far under 0.1 MB.
+    fn size_text(n: u64) -> String {
+        if n < 1_000_000 { format!("{} KB", (n as f64 / 1e3).ceil()) } else { format!("{:.1} MB", n as f64 / 1e6) }
+    }
+
+    fn fresh(work: &Path) -> Result<(), String> {
+        let _ = std::fs::remove_dir_all(work);
+        std::fs::create_dir_all(work).map_err(|e| format!("Can't write next to the app ({}): {e}", work.display()))
+    }
+
+    pub fn install(a: &ureq::Agent, rel: &serde_json::Value, tag: &str, on_found: &dyn Fn(&str)) -> Result<Outcome, String> {
+        let app = bundle().ok_or("Updates install only into ArkVid.app.")?;
+        let tagv = tag.trim_start_matches('v');
+        let work = side(&app, ".ArkVid-update").ok_or("No folder for the update.")?;
+        fresh(&work)?;
+        let new = match patched(a, rel, &app, &work, tagv, on_found) {
+            Ok(n) => n,
+            Err(e) => {
+                crate::log(&format!("update: no patch ({e}): full download"));
+                fresh(&work)?;
+                unzipped(a, rel, &work, tagv, on_found)?
+            }
+        };
         let old = side(&app, ".ArkVid.app.old").ok_or("No folder for the update.")?;
         let _ = std::fs::remove_dir_all(&old);
         std::fs::rename(&app, &old).map_err(|e| format!("Can't replace the app: {e}"))?;
