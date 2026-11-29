@@ -37,7 +37,8 @@ Status: agreed on 2026-11-26. Built on Windows on 2026-11-26; open items are at 
   - It keeps the video's shape: a resize from any edge or corner keeps the width over height, so no black bars show. A new video with another shape keeps the window's larger side.
   - Its first size is a third of the screen's width (a third of its height for a tall video), at the bottom right. A move or resize is remembered (`pip_rect`): the next one opens at the same gaps from the screen corner it was nearest, with the same larger side as the video's longer side. Example: 640x360 at 40 px from the right and 60 from the bottom opens a 4:3 video at 640x480 and a 9:16 one at 360x640, at those gaps.
   - A click on the video plays or pauses. A press that moves 4 px drags the window; the 8 px edges resize it (smallest 560 x 315).
-  - The bar is Glass, shown on hover: the seek track across the top; Previous, Play, Next, frame back, frame forward, volume; then Subtitles (steps through the tracks and off), Restore full view and the time ("0:37 / 2:49"; a click switches to the remaining time). The bar's bottom and side 6 px resize the window.
+  - The bar is Glass, shown on hover: the seek track across the top; Previous, Play, Next, 5 s back, 5 s forward (Tabler chevrons), volume; then Subtitles (steps through the tracks and off), Restore full view and the time ("0:37 / 2:49"; a click switches to the remaining time). The bar's bottom and side 6 px resize the window.
+  - Subtitle elevation scales with the window: it keeps the share of the full window's height it had there.
   - No right-click menu. The OSD is three quarters size (36 px tall, 13.5 px text) and sits 16 px from the edges. Text too wide for the window ends in "…"; the pill stays one line.
   - Restore full view, a double click (left or right) on the video, a click on the taskbar button, or a focus from outside (Alt+Tab) brings the full window back as it was.
 - The bar shows while the cursor is near the bottom (the bar plus one bar height above) and hides at once when it moves above. It also hides 2 s after the mouse stops, unless the cursor is on the bar.
@@ -194,6 +195,10 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - Windows: starting the same exe again opens a new window. Starting a different ArkVid exe hands its files to the open window, which plays them in place of the current video. A file opened from File Explorer always opens a new window: of the installed copy if there is one, else of the exe Explorer starts.
 - A bar button opens files (Ctrl+O); the drawer's Add button adds them to the playlist.
 - Resume (playlist drawer, `resume_playback` in the ini): each video reopens where it was left. On by default.
+- Several windows share one settings file with no manager process. A save writes only the settings that window changed, so the last change from any window wins and new windows inherit it.
+  - Bar style and the subtitle look follow live: every open window takes them within a second.
+  - Every other setting waits: open windows keep their value until they start again.
+  - Per-file settings (HDR Fixer, zoom, crop, colour, filters, markers, position) stay with each file, never shared.
 - Crash recovery: a hidden backup process gets the playlist, file, position, pause and window place 4 times a second. A crash, or 15 s without answering, reopens them at that position. Three crashes in a row stop the chain.
 - A watchdog writes the main thread's stack to `freeze.log` (local app folder) after 3 s without a beat. A modal dialog does not count.
 - Updates: at launch, the newest GitHub release with `arkvid.exe` downloads, is checked, replaces the exe and restarts it at the same position. While it downloads, the OSD shows "Downloading ArkVid x.x.x…" until it ends; a failed download says so.

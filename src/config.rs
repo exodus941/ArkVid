@@ -32,6 +32,9 @@ pub struct Config {
     /// the look of plain subtitles (subtitle panel)
     pub sub: crate::substyle::SubStyle,
     pub dir: PathBuf,
+    /// this window's own settings when it last saved (`values`): a save writes only
+    /// what differs from them, and keeps what other windows wrote
+    base: std::cell::RefCell<BTreeMap<String, String>>,
 }
 
 impl Default for Config {
@@ -53,6 +56,7 @@ impl Default for Config {
             fullscreen: false,
             sub: Default::default(),
             dir: PathBuf::new(),
+            base: Default::default(),
         }
     }
 }
@@ -198,7 +202,14 @@ impl Config {
 
     pub fn load() -> Self {
         let dir = pick(roaming_dir(), exe_dir());
-        let mut c = Config { dir: dir.clone(), ..Default::default() };
+        let c = Self::read(&dir);
+        c.save();
+        c
+    }
+
+    /// The settings in `dir`'s file as they are now.
+    pub fn read(dir: &Path) -> Self {
+        let mut c = Config { dir: dir.to_path_buf(), ..Default::default() };
         c.sub.version = 0;
         if let Ok(text) = fs::read_to_string(dir.join(INI)) {
             for (k, v) in parse(&text) {
@@ -209,8 +220,34 @@ impl Config {
         if c.sub.version != crate::substyle::STYLE_VERSION {
             c.sub = Default::default();
         }
-        c.save();
         c
+    }
+
+    /// Every setting as `key -> value`, the subtitle key in the clear (its stored form
+    /// changes with each encryption).
+    pub fn values(&self) -> BTreeMap<String, String> {
+        let mut m = parse(&self.text(String::new()));
+        m.remove("opensubtitles_key_protected");
+        m.remove("opensubtitles_api_key");
+        m.insert("\u{1}key".into(), format!("{}\u{1}{}", self.opensubtitles_api_key, self.os_key_locked));
+        m
+    }
+
+    /// This window's own settings when it last saved.
+    pub fn base_values(&self) -> BTreeMap<String, String> {
+        self.base.borrow().clone()
+    }
+
+    /// Take the file's value of `keys` as this window's own, as if it had read them.
+    /// (A Restore defaults Config starts with no base, so it writes every setting.)
+    pub fn adopt(&mut self, disk: &Config, keys: &[&str]) {
+        let d = disk.values();
+        let mut base = self.base.borrow_mut();
+        for k in keys {
+            if let Some(v) = d.get(*k) {
+                base.insert(k.to_string(), v.clone());
+            }
+        }
     }
 
     /// The user's key as stored: encrypted for this Windows account, or a locked one as it was.
@@ -256,8 +293,40 @@ impl Config {
         }
     }
 
+    /// Write the settings this window changed since it last read or wrote the file;
+    /// every other setting keeps the file's value, so the last change from any window
+    /// wins and new windows inherit it. This window keeps its own values.
     pub fn save(&self) {
-        let text = format!(
+        let disk = Self::read(&self.dir);
+        let (mine, d) = (self.values(), disk.values());
+        let base = self.base.borrow().clone();
+        let mut merged = disk;
+        for (k, v) in &mine {
+            if base.get(k) == Some(v) || d.get(k) == Some(v) {
+                continue;
+            }
+            if k == "\u{1}key" {
+                merged.opensubtitles_api_key = self.opensubtitles_api_key.clone();
+                merged.os_key_locked = self.os_key_locked.clone();
+            } else {
+                merged.set(k, v);
+            }
+        }
+        let text = merged.text(merged.protected_key());
+        let path = self.dir.join(INI);
+        if fs::write(&path, text.as_bytes()).is_err() {
+            let d = roaming_dir();
+            let _ = fs::create_dir_all(&d);
+            let _ = fs::write(d.join(INI), text.as_bytes());
+        }
+        // the baseline is this window's own values: a later save writes only what it
+        // changed after now, never an old value over another window's change
+        *self.base.borrow_mut() = mine;
+    }
+
+    /// The file's text, with the subtitle key stored as `key`.
+    fn text(&self, key: String) -> String {
+        format!(
             "; ArkVid settings\n\
              ; 0 panel, 1 glass, 2 compact, 3 compact glass (Ctrl+B)\n\
              bar_style = {}\n\
@@ -289,7 +358,7 @@ impl Config {
              {}",
             self.bar_style,
             self.volume,
-            self.protected_key(),
+            key,
             self.sub_languages,
             self.export_mode,
             self.export_scale,
@@ -301,13 +370,7 @@ impl Config {
             self.install_offered as u8,
             self.fullscreen as u8,
             self.sub.ini(),
-        );
-        let path = self.dir.join(INI);
-        if fs::write(&path, text.as_bytes()).is_err() {
-            let d = roaming_dir();
-            let _ = fs::create_dir_all(&d);
-            let _ = fs::write(d.join(INI), text.as_bytes());
-        }
+        )
     }
 }
 
@@ -390,3 +453,40 @@ mod tests {
         assert_eq!(m.len(), 2);
     }
 }
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    /// Two windows save different settings: the file keeps both. A window's own later
+    /// change wins over the other's; a value it never touched is never written back.
+    #[test]
+    fn saves_keep_other_windows_changes() {
+        let dir = std::env::temp_dir().join(format!("arkvid-merge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = Config::read(&dir);
+        a.save();
+        let mut b = Config::read(&dir);
+        b.save();
+        let mut a = a;
+        a.volume = 55.0;
+        a.save();
+        b.bar_style = 2;
+        b.sub.stroke = 4.0;
+        b.save();
+        let d = Config::read(&dir);
+        assert_eq!((d.volume, d.bar_style, d.sub.stroke), (55.0, 2, 4.0));
+        // b still holds volume 100 but never changed it: a later save keeps 55
+        b.export_scale = 50;
+        b.save();
+        let d = Config::read(&dir);
+        assert_eq!((d.volume, d.export_scale), (55.0, 50));
+        // a sets bar style again: the newest change wins
+        a.bar_style = 1;
+        a.save();
+        assert_eq!(Config::read(&dir).bar_style, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+

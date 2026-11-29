@@ -438,6 +438,11 @@ struct App {
     pip_moved: bool,
     /// the video shape picture-in-picture keeps
     pip_aspect: f32,
+    /// the full window's video height when picture-in-picture began (elevation scale)
+    pip_full_h: f32,
+    /// the settings file as last seen (live bar style and subtitle look)
+    cfg_check: Instant,
+    cfg_mtime: Option<std::time::SystemTime>,
     #[cfg(windows)]
     shadow: Option<Overlay>,
     /// where a press on the picture-in-picture video went down, until it drags
@@ -818,6 +823,7 @@ impl App {
             self.toggle_drawer();
         }
         let rect = w.outer_position().ok().map(|p| (p.x, p.y, w.inner_size().width, w.inner_size().height));
+        self.pip_full_h = self.getf("osd-dimensions/h").unwrap_or(0.0) as f32;
         let back = PipBack { maximized: w.is_maximized(), rect, fullscreen: w.fullscreen().is_some(), style: self.bar.style };
         log(&format!("picture-in-picture from maximized {} fullscreen {} rect {:?}", back.maximized, back.fullscreen, back.rect));
         w.set_fullscreen(None);
@@ -1424,6 +1430,8 @@ impl App {
                 self.place_bar(true);
             }
             Act::List => self.toggle_drawer(),
+            Act::Back5 => self.cmd(&["seek", "-5", "relative+exact"]),
+            Act::Fwd5 => self.cmd(&["seek", "5", "relative+exact"]),
             Act::Pip => {
                 if self.pip.is_some() {
                     self.exit_pip();
@@ -2368,6 +2376,51 @@ impl App {
     /// The subtitle style's number fields: 0 size, 1 leading, 2 tracking, 3 hue,
     /// 4 saturation, 5 brightness.
     /// Every app setting back to its default (Config::restored), applied at once.
+    /// Once a second: when another window saved the settings file, take its bar style
+    /// and subtitle look at once (the user's choice: those two follow live). Other
+    /// settings stay as this window has them until it starts again.
+    fn settings_follow(&mut self) {
+        if self.cfg_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.cfg_check = Instant::now();
+        let ini = self.cfg.dir.join(config::INI);
+        let Ok(m) = std::fs::metadata(&ini).and_then(|m| m.modified()) else { return };
+        if self.cfg_mtime == Some(m) {
+            return;
+        }
+        self.cfg_mtime = Some(m);
+        let disk = config::Config::read(&self.cfg.dir);
+        let (d, base) = (disk.values(), self.cfg.base_values());
+        let differs = |k: &str| d.get(k) != base.get(k);
+        if differs("bar_style") {
+            self.cfg.bar_style = disk.bar_style;
+            self.cfg.adopt(&disk, &["bar_style"]);
+            let st = Style::from_u8(disk.bar_style);
+            match self.pip.as_mut() {
+                Some(back) => back.style = st,
+                None => {
+                    self.bar.style = st;
+                    self.place_bar(true);
+                    self.pdirty = true;
+                }
+            }
+            log(&format!("settings: bar style {} from another window", disk.bar_style));
+        }
+        let sub_keys: Vec<String> = config::parse(&substyle::SubStyle::default().ini()).into_keys().collect();
+        if sub_keys.iter().any(|k| differs(k)) {
+            self.cfg.sub = disk.sub.clone();
+            let keys: Vec<&str> = sub_keys.iter().map(String::as_str).collect();
+            self.cfg.adopt(&disk, &keys);
+            self.sub_hsb = None;
+            self.sub_size_follow();
+            self.apply_sub_style();
+            self.sub_override_follow();
+            self.pdirty = true;
+            log("settings: subtitle look from another window");
+        }
+    }
+
     fn restore_defaults(&mut self) {
         self.cfg = self.cfg.restored();
         self.cfg.save();
@@ -2550,6 +2603,12 @@ impl App {
     /// set again when the height changes (a resize, full screen).
     fn sub_pos_follow(&mut self, force: bool) {
         let h = self.getf("osd-dimensions/h").unwrap_or(0.0) as f32;
+        // picture-in-picture scales the elevation with the window: it keeps the share
+        // of the full window's height it had there
+        let h = match (&self.pip, self.pip_full_h) {
+            (Some(_), full) if full > 0.0 => full,
+            _ => h,
+        };
         let key = (h.round() as i32, self.cfg.sub.elevation.round() as i32);
         if force || key != self.sub_pos_key {
             self.sub_pos_key = key;
@@ -4451,6 +4510,7 @@ impl ApplicationHandler<UserEv> for App {
                 }
             }
         }
+        self.settings_follow();
         if self.pip_moved && self.pip.is_some() && self.drag.is_none() {
             self.pip_moved = false;
             self.save_pip_rect();
@@ -4972,6 +5032,9 @@ fn main() {
         pip_moved: false,
         pip_press: None,
         pip_aspect: 0.0,
+        pip_full_h: 0.0,
+        cfg_check: Instant::now(),
+        cfg_mtime: None,
         #[cfg(windows)]
         shadow: None,
         last_right: None,

@@ -49,7 +49,7 @@ impl Style {
 pub enum Act {
     Stop, Prev, Play, Next, FPrev, FNext, Loop, Ab, Cut,
     Speed, Sub, Zoom, Bars, Hdr, Color, Filter, Snap,
-    Mute, Vol, Seek, Time, Open, Style, List, Full, MarkAdd, Markers, Top, Pip,
+    Mute, Vol, Seek, Time, Open, Style, List, Full, MarkAdd, Markers, Top, Pip, Back5, Fwd5,
     Marker(usize),
 }
 
@@ -64,7 +64,7 @@ impl Act {
             Act::Bars => "Smart Black Bar Removal", Act::Hdr => "HDR Fixer",
             Act::Color => "Colour Correction", Act::Filter => "Filters", Act::Snap => "Snapshot (S)",
             Act::Mute => "Mute (M)", Act::Vol => "Volume (Up / Down, wheel)", Act::Seek => "Seek (Left / Right)", Act::MarkAdd => "Add a marker here (K)", Act::Markers => "Markers",
-            Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time", Act::Style => concat!("Settings: bar style (", ctrl!(), "+B), updates"), Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Top => "Always on top (T)", Act::Pip => "Picture-in-picture", Act::Marker(_) => "Marker",
+            Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time", Act::Style => concat!("Settings: bar style (", ctrl!(), "+B), updates"), Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Top => "Always on top (T)", Act::Pip => "Picture-in-picture", Act::Back5 => "Back 5 s (Left)", Act::Fwd5 => "Forward 5 s (Right)", Act::Marker(_) => "Marker",
         }
     }
     /// Buttons that open a panel above the bar.
@@ -127,8 +127,8 @@ enum Item {
     Time,
 }
 
-/// Picture-in-picture's bar (Glass): previous, play, next, frame steps, volume; subtitles, Restore Full View and the time.
-const PIP_LEFT: &[Item] = &[Item::Btn(Act::Prev), Item::Play, Item::Btn(Act::Next), Item::Btn(Act::FPrev), Item::Btn(Act::FNext), Item::Vol];
+/// Picture-in-picture's bar (Glass): previous, play, next, 5 s back and forward, volume; subtitles, Restore Full View and the time.
+const PIP_LEFT: &[Item] = &[Item::Btn(Act::Prev), Item::Play, Item::Btn(Act::Next), Item::Btn(Act::Back5), Item::Btn(Act::Fwd5), Item::Vol];
 const PIP_RIGHT: &[Item] = &[Item::Btn(Act::Sub), Item::Btn(Act::Pip), Item::Time];
 /// Picture-in-picture's smallest window width in design px: its bar fits (pip_fit_tests).
 pub const PIP_MIN_W: f32 = 560.0;
@@ -150,6 +150,9 @@ pub fn icon_svg(a: Act, alt: bool) -> &'static str {
         // "picture-in-picture"; in picture-in-picture, "window-maximize" (Restore Full View)
         Act::Pip if alt => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17a1 1 0 0 1 1 -1h3a1 1 0 0 1 1 1v3a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1l0 -3"/><path d="M4 12v-6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-6"/><path d="M12 8h4v4"/><path d="M16 8l-5 5"/></g>"#,
         Act::Pip => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 19h-6a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v4"/><path d="M14 15a1 1 0 0 1 1 -1h5a1 1 0 0 1 1 1v3a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1l0 -3"/></g>"#,
+        // "chevrons-left" and "chevrons-right"
+        Act::Back5 => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 7l-5 5l5 5"/><path d="M17 7l-5 5l5 5"/></g>"#,
+        Act::Fwd5 => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7l5 5l-5 5"/><path d="M13 7l5 5l-5 5"/></g>"#,
         Act::Top if alt => r#"<path d="M16 3a1 1 0 0 1 .117 1.993l-.117 .007v4.764l1.894 3.789a1 1 0 0 1 .1 .331l.006 .116v2a1 1 0 0 1 -.883 .993l-.117 .007h-4v4a1 1 0 0 1 -1.993 .117l-.007 -.117v-4h-4a1 1 0 0 1 -.993 -.883l-.007 -.117v-2a1 1 0 0 1 .06 -.34l.046 -.107l1.894 -3.791v-4.762a1 1 0 0 1 -.117 -1.993l.117 -.007h8z" fill="C"/>"#,
         Act::Top => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4v6l-2 4v2h10v-2l-2 -4v-6"/><path d="M12 16l0 5"/><path d="M8 4l8 0"/></g>"#,
         Act::Stop => r#"<path d="M17 4h-10a3 3 0 0 0 -3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3 -3v-10a3 3 0 0 0 -3 -3z" fill="C"/>"#,
@@ -605,7 +608,7 @@ mod icon_tests {
     #[test]
     fn every_icon_draws() {
         let mut icons = Icons::new();
-        let acts = [Act::Stop, Act::Prev, Act::Play, Act::Next, Act::FPrev, Act::FNext, Act::Loop, Act::Ab, Act::Cut, Act::Sub, Act::Zoom, Act::Bars, Act::Hdr, Act::Color, Act::Filter, Act::Snap, Act::Mute, Act::Open, Act::Style, Act::List, Act::Full, Act::MarkAdd, Act::Markers, Act::Top, Act::Pip];
+        let acts = [Act::Stop, Act::Prev, Act::Play, Act::Next, Act::FPrev, Act::FNext, Act::Loop, Act::Ab, Act::Cut, Act::Sub, Act::Zoom, Act::Bars, Act::Hdr, Act::Color, Act::Filter, Act::Snap, Act::Mute, Act::Open, Act::Style, Act::List, Act::Full, Act::MarkAdd, Act::Markers, Act::Top, Act::Pip, Act::Back5, Act::Fwd5];
         for a in acts {
             for alt in [false, true] {
                 let mut pm = Pixmap::new(32, 32).unwrap();
