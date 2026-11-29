@@ -56,8 +56,9 @@ pub enum Pw {
     SubFontPick(usize),
     SubWeight,
     SubWeightPick(u16),
-    /// 0 stroke, 1 shadow opacity, 2 shadow spread
+    /// 0 stroke, 1 shadow opacity, 2 shadow spread, 3 shadow distance
     SubSlider(u8),
+    SubOverride,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -471,12 +472,32 @@ impl<'a> Ui<'a> {
         self.tail = self.d(GAP);
     }
 
-    /// A track with the value at its right (no label of its own: `label` goes above).
-    pub fn slider_row(&mut self, id: Pw, value: f32, min: f32, max: f32, shown: &str) {
+    /// A label with an on/off switch at its right; the whole row is the target.
+    pub fn toggle_row(&mut self, id: Pw, label: &str, on: bool) {
         let (x0, x1, y) = (self.x0(), self.x1(), self.y);
         let h = self.d(CONTROL_H);
-        let vw = self.d(48.0);
-        let tx1 = x1 - vw - self.d(12.0);
+        self.hits.push(PHit { w: id, r: rect(x0, y, x1 - x0, h), slide: None });
+        let hot = self.hot(id);
+        self.text(label, 13.0, Face::Ui, x0, y + self.d(21.0), if hot { S100 } else { S300 });
+        let (sw, sh) = (self.d(36.0), self.d(20.0));
+        let r = rect(x1 - sw, y + (h - sh) / 2.0, sw, sh);
+        let kr = sh / 2.0 - self.s * 2.0;
+        let kx = if on { r.right() - sh / 2.0 } else { r.left() + sh / 2.0 };
+        if let Some(pm) = self.pm.as_mut() {
+            rrect(pm, r, sh, &paint(if on { ACCENT_FILL } else { S600 }, 1.0));
+            rrect(pm, rect(kx - kr, r.top() + sh / 2.0 - kr, kr * 2.0, kr * 2.0), kr, &paint(S100, 1.0));
+        }
+        self.y += h + self.d(GAP);
+        self.tail = self.d(GAP);
+    }
+
+    /// A track with a value field at its right (no label of its own: `label` goes above).
+    /// The field: id, value, unit, and the text being typed when it is in edit.
+    pub fn slider_row(&mut self, id: Pw, value: f32, min: f32, max: f32, field: (Pw, &str, &str, Option<&str>)) {
+        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
+        let h = self.d(CONTROL_H);
+        let vw = self.d(80.0);
+        let tx1 = x1 - vw - self.d(16.0);
         let cy = y + h / 2.0;
         let th = self.d(4.0);
         let track = rect(x0, cy - th / 2.0, tx1 - x0, th);
@@ -489,8 +510,7 @@ impl<'a> Ui<'a> {
             let kr = self.s * 8.0;
             rrect(pm, rect(vx - kr, cy - kr, kr * 2.0, kr * 2.0), kr, &paint(S100, 1.0));
         }
-        let w = self.tw(shown, 13.0, Face::Ui);
-        self.text(shown, 13.0, Face::Ui, x1 - w, y + self.d(21.0), S300);
+        self.value_box(field.0, rect(x1 - vw, y, vw, h), field.1, field.2, field.3, true);
         self.y += h + self.d(GAP);
         self.tail = self.d(GAP);
     }
@@ -552,6 +572,23 @@ impl<'a> Ui<'a> {
         self.y = y0 + lh;
         self.tail = 0.0;
         max_scroll
+    }
+
+    /// A menu of `total` rows showing `rows` from `first`, with a scrollbar.
+    pub fn dropdown_scrolled(&mut self, under: Rect, rows: &[(Pw, String, bool)], total: usize, first: usize) {
+        self.dropdown(under, rows);
+        if total <= rows.len() || rows.is_empty() {
+            return;
+        }
+        let (rh, pad) = (self.d(28.0), self.d(4.0));
+        let top = under.bottom() + self.d(4.0) + pad;
+        let h = rh * rows.len() as f32;
+        let th = (h * rows.len() as f32 / total as f32).max(self.d(16.0));
+        let ty = top + (h - th) * first as f32 / (total - rows.len()) as f32;
+        let bar = rect(under.right() - pad - self.d(4.0), ty, self.d(4.0), th);
+        if let Some(pm) = self.pm.as_mut() {
+            rrect(pm, bar, self.s * 2.0, &paint(S500, 1.0));
+        }
     }
 
     /// A menu box under `under`, drawn over what is there; its rows win the clicks.

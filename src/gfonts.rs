@@ -18,37 +18,42 @@ fn cache_file() -> PathBuf {
     crate::config::local_dir().join("google-fonts.txt")
 }
 
-/// The family list: the cache when it is under a week old, else a fresh download (the
-/// old cache when that fails). Blocking: call it from a thread.
-pub fn list() -> Result<Vec<Family>, String> {
+/// The list built into this exe (build.rs fetches it at each build).
+const BUNDLED: &str = include_str!(concat!(env!("OUT_DIR"), "/google-fonts.txt"));
+
+/// The list to show now, without waiting: the local cache when there is one, else the
+/// built-in list.
+pub fn list_now() -> Vec<Family> {
+    read_cache(&cache_file()).unwrap_or_else(|| parse_lines(BUNDLED))
+}
+
+/// Fetch a fresh list into the local cache when it is over a week old. Blocking: ArkVid
+/// calls it from a thread at launch, silently. Returns the new list when it fetched one.
+pub fn refresh() -> Option<Vec<Family>> {
     let f = cache_file();
     let fresh = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|age| age < WEEK);
     if fresh {
-        if let Some(v) = read_cache(&f) {
-            return Ok(v);
-        }
+        return None;
     }
-    match fetch_list() {
-        Ok(v) => {
-            let text: String = v.iter().map(|f| format!("{}\t{}\n", f.name, f.weights.iter().map(u16::to_string).collect::<Vec<_>>().join(","))).collect();
-            let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new(".")));
-            let _ = std::fs::write(&f, text);
-            Ok(v)
-        }
-        Err(e) => read_cache(&f).ok_or(e),
-    }
+    let v = fetch_list().ok()?;
+    let text: String = v.iter().map(|f| format!("{}\t{}\n", f.name, f.weights.iter().map(u16::to_string).collect::<Vec<_>>().join(","))).collect();
+    let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new(".")));
+    let _ = std::fs::write(&f, text);
+    Some(v)
 }
 
-fn read_cache(f: &Path) -> Option<Vec<Family>> {
-    let text = std::fs::read_to_string(f).ok()?;
-    let v: Vec<Family> = text
-        .lines()
+fn parse_lines(text: &str) -> Vec<Family> {
+    text.lines()
         .filter_map(|l| {
             let (n, w) = l.split_once('\t')?;
             Some(Family { name: n.to_string(), weights: w.split(',').filter_map(|x| x.parse().ok()).collect() })
         })
-        .collect();
-    (!v.is_empty()).then_some(v)
+        .collect()
+}
+
+fn read_cache(f: &Path) -> Option<Vec<Family>> {
+    let v = parse_lines(&std::fs::read_to_string(f).ok()?);
+    (v.len() > 500).then_some(v)
 }
 
 fn fetch_list() -> Result<Vec<Family>, String> {
@@ -76,11 +81,12 @@ pub fn parse_list(body: &str) -> Result<Vec<Family>, String> {
     Ok(v)
 }
 
-/// Families whose name holds `q` (any case): names that start with it first.
+/// Families whose name holds `q` (any case): names that start with it first. An empty
+/// `q` gives every family, in name order.
 pub fn search<'a>(all: &'a [Family], q: &str, max: usize) -> Vec<&'a Family> {
     let q = q.trim().to_lowercase();
     if q.is_empty() {
-        return Vec::new();
+        return all.iter().take(max).collect();
     }
     let mut hits: Vec<(bool, &Family)> = all.iter().filter_map(|f| {
         let n = f.name.to_lowercase();
@@ -217,7 +223,8 @@ mod tests {
         assert_eq!(v[1].weights, vec![400, 700]);
         let s: Vec<&str> = search(&v, "inte", 5).iter().map(|f| f.name.as_str()).collect();
         assert_eq!(s, ["Inter", "Inter Tight", "Winter"]);
-        assert!(search(&v, "  ", 5).is_empty());
+        assert_eq!(search(&v, "  ", 5).len(), 3);
+        assert!(parse_lines(BUNDLED).len() > 1500, "the built-in list is missing");
         assert_eq!(face_name("Inter", 100), "Inter Thin");
         assert_eq!(face_name("Inter", 700), "Inter");
         assert_eq!(file_name("Plus Jakarta Sans", 600), "PlusJakartaSans-SemiBold.ttf");

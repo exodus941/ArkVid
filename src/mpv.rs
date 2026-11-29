@@ -30,6 +30,7 @@ pub struct Mpv {
     get_property_string: unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char,
     free: unsafe extern "C" fn(*mut c_void),
     command: unsafe extern "C" fn(Handle, *mut *const c_char) -> c_int,
+    command_async: unsafe extern "C" fn(Handle, u64, *mut *const c_char) -> c_int,
     wait_event: unsafe extern "C" fn(Handle, f64) -> *mut RawEvent,
     wakeup: unsafe extern "C" fn(Handle),
     error_string: unsafe extern "C" fn(c_int) -> *const c_char,
@@ -91,6 +92,7 @@ impl Mpv {
                 get_property_string: sym!("mpv_get_property_string"),
                 free: sym!("mpv_free"),
                 command: sym!("mpv_command"),
+                command_async: sym!("mpv_command_async"),
                 wait_event: sym!("mpv_wait_event"),
                 wakeup: sym!("mpv_wakeup"),
                 error_string: sym!("mpv_error_string"),
@@ -128,6 +130,14 @@ impl Mpv {
         let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         self.check(unsafe { (self.command)(self.h, ptrs.as_mut_ptr()) }, args[0])
+    }
+
+    /// Set a property without waiting for mpv to apply it.
+    pub fn set_async(&self, name: &str, value: &str) -> Result<(), String> {
+        let owned = [cs("set"), cs(name), cs(value)];
+        let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        self.check(unsafe { (self.command_async)(self.h, 0, ptrs.as_mut_ptr()) }, name)
     }
 
     pub fn set(&self, name: &str, value: &str) -> Result<(), String> {

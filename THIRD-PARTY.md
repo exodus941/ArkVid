@@ -8,6 +8,7 @@ Release builds of `arkvid.exe` pack these programs inside and unpack them on fir
 | FFmpeg (`ffmpeg.exe`, `ffprobe.exe` and their DLLs), GPL build | GPL-3.0-or-later | [FFmpeg](https://ffmpeg.org); builds from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) |
 | Folder icon (`src/ui.rs`, Open button) | MIT | [Tabler Icons](https://github.com/tabler/tabler-icons) |
 | Plus Jakarta Sans font (subtitles) | SIL Open Font License 1.1 (`assets/fonts/subs/OFL-PlusJakartaSans.txt`) | [tokotype/PlusJakartaSans](https://github.com/tokotype/PlusJakartaSans) |
+| Figtree font (subtitles, the default) | SIL Open Font License 1.1 (`assets/fonts/subs/OFL-Figtree.txt`) | [erikdkennedy/figtree](https://github.com/erikdkennedy/figtree) |
 | Geist and Geist Mono fonts | SIL Open Font License 1.1 (`assets/fonts/OFL-Geist.txt`) | [vercel/geist-font](https://github.com/vercel/geist-font) |
 
 The Rust crates ArkVid uses are listed in `Cargo.toml` and `Cargo.lock`, each with its

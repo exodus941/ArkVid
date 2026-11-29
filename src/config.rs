@@ -179,10 +179,15 @@ impl Config {
     pub fn load() -> Self {
         let dir = pick(roaming_dir(), exe_dir());
         let mut c = Config { dir: dir.clone(), ..Default::default() };
+        c.sub.version = 0;
         if let Ok(text) = fs::read_to_string(dir.join(INI)) {
             for (k, v) in parse(&text) {
                 c.set(&k, &v);
             }
+        }
+        // an ini from before the user's defaults (0.8.5 wrote its own) takes the new ones
+        if c.sub.version != crate::substyle::STYLE_VERSION {
+            c.sub = Default::default();
         }
         c.save();
         c

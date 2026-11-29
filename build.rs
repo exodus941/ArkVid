@@ -77,8 +77,50 @@ fn os_key(out: &Path) {
     std::fs::write(out.join("oskey.rs"), text).unwrap();
 }
 
+/// The Google Fonts family list built into the app: fetched fresh by each build (curl,
+/// on Windows and macOS), else the copy in assets/ (offline). A fresh list also replaces
+/// that copy. Lines: family, a tab, its upright weights.
+fn font_list(out: &Path) {
+    println!("cargo:rerun-if-env-changed=ARKVID_BUILD_STAMP");
+    let keep = Path::new("assets/google-fonts.txt");
+    let fresh = std::process::Command::new("curl")
+        .args(["-s", "--max-time", "30", "https://fonts.google.com/metadata/fonts"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|body| parse_fonts(&body));
+    match &fresh {
+        Some(text) => {
+            if std::fs::read_to_string(keep).ok().as_deref() != Some(text.as_str()) {
+                let _ = std::fs::write(keep, text);
+            }
+        }
+        None => println!("cargo:warning=Google Fonts list not fetched; the copy in assets/ is used"),
+    }
+    let text = fresh.or_else(|| std::fs::read_to_string(keep).ok()).unwrap_or_default();
+    std::fs::write(out.join("google-fonts.txt"), text).unwrap();
+}
+
+fn parse_fonts(body: &str) -> Option<String> {
+    let j: serde_json::Value = serde_json::from_str(&body[body.find('{')?..]).ok()?;
+    let mut v: Vec<(String, Vec<u16>)> = j["familyMetadataList"]
+        .as_array()?
+        .iter()
+        .filter_map(|f| {
+            let mut w: Vec<u16> = f["fonts"].as_object()?.keys().filter_map(|k| k.parse().ok()).collect();
+            w.sort();
+            w.dedup();
+            (!w.is_empty()).then(|| (f["family"].as_str().unwrap_or_default().to_string(), w))
+        })
+        .collect();
+    v.sort_by_key(|(n, _)| n.to_lowercase());
+    (v.len() > 500).then(|| v.iter().map(|(n, w)| format!("{n}\t{}\n", w.iter().map(u16::to_string).collect::<Vec<_>>().join(","))).collect())
+}
+
 fn main() {
     os_key(&std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()));
+    font_list(&std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()));
     println!("cargo:rustc-check-cfg=cfg(arkvid_embed_mpv)");
     println!("cargo:rustc-check-cfg=cfg(arkvid_embed_ffmpeg)");
     println!("cargo:rerun-if-changed=build.rs");
