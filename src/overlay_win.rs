@@ -387,6 +387,36 @@ pub fn open_files(owner: isize, title: &str, filter: &[(&str, &str)], multi: boo
     }
 }
 
+/// The save-file dialog, opened in `dir` with `name` filled in; it asks before it
+/// replaces a file. A typed name without ".png" gets it. None: cancelled.
+pub fn save_file(owner: isize, title: &str, dir: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let _quiet = crate::stackdump::Quiet::new();
+    let filter: Vec<u16> = "PNG image\0*.png\0\0".encode_utf16().collect();
+    let title = wide(title);
+    let dir = wide(dir);
+    let ext = wide("png");
+    let mut buf = vec![0u16; 32768];
+    for (i, c) in name.encode_utf16().take(buf.len() - 1).enumerate() {
+        buf[i] = c;
+    }
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner as HWND;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrInitialDir = dir.as_ptr();
+    ofn.lpstrDefExt = ext.as_ptr();
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
 /// Open Explorer with `path` selected.
 pub fn reveal(path: &str) {
     let _ = std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn();

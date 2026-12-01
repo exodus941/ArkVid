@@ -140,6 +140,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 
 - Holds music and video together.
 - A list in the style of foobar2000: sortable columns, drag to reorder, multi-select.
+- Files dropped on the window: the first plays at once; the others of the same drop join the list after it.
 - An "Up next" queue above it, in the style of Spotify. Queued files play next and leave the playlist as it is.
 - No album art. No tag editor.
 
@@ -190,7 +191,9 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 | I / O | Add In Point / Add Out Point |
 | K | Marker at the current time |
 | M | Mute |
-| S | Snapshot to Pictures\ArkVid |
+| S | Snapshot menu: Unfiltered (Actual) Frame or Filtered Onscreen Output. A save dialog follows, in the folder used last (first time: Pictures\ArkVid), with the name filled in. |
+| Ctrl+I (Cmd+I) | Unfiltered snapshot, no menu |
+| Enter / Esc | In a question (delete, restore defaults, preset delete): confirm / cancel |
 | P | Playlist drawer |
 | T | Always on top |
 | U | Picture-in-picture |

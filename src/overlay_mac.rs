@@ -342,6 +342,28 @@ pub fn open_files(_owner: isize, title: &str, filter: &[(&str, &str)], multi: bo
     }
 }
 
+/// The save panel, opened in `dir` with `name` filled in; it asks before it replaces a
+/// file and keeps the ".png" ending. None: cancelled.
+pub fn save_file(_owner: isize, title: &str, dir: &str, name: &str) -> Option<String> {
+    unsafe {
+        let p: *mut AnyObject = msg_send![class!(NSSavePanel), savePanel];
+        let _: () = msg_send![p, setMessage: &*NSString::from_str(title)];
+        let exts = NSArray::from_retained_slice(&[NSString::from_str("png")]);
+        let _: () = msg_send![p, setAllowedFileTypes: &*exts];
+        let _: () = msg_send![p, setNameFieldStringValue: &*NSString::from_str(name)];
+        if !dir.is_empty() {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(dir));
+            let _: () = msg_send![p, setDirectoryURL: &*url];
+        }
+        let r: isize = msg_send![p, runModal];
+        if r != 1 {
+            return None;
+        }
+        let url: *mut NSURL = msg_send![p, URL];
+        url.as_ref().and_then(|u| u.path()).map(|s| s.to_string())
+    }
+}
+
 /// Select `path` in a Finder window.
 pub fn reveal(path: &str) {
     let url = NSURL::fileURLWithPath(&NSString::from_str(path));

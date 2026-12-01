@@ -338,7 +338,8 @@ pub enum UserEv {
     /// the answer to the install question (asked on its own thread)
     InstallAnswer(bool),
     /// a snapshot's file, or why it failed
-    Snapshot(Result<String, String>),
+    /// a snapshot taken: its temporary file and the name the save dialog suggests
+    Snapshot(Result<(String, String), String>),
     /// a file deleted from the bin (true: for good), or why not
     Deleted(String, bool, Result<(), String>),
     /// Google Fonts' family list, or why it failed
@@ -460,6 +461,10 @@ struct App {
     filter_press: Option<(usize, Instant)>,
     /// when Save was pressed: its check shows for 2.5 s
     filter_saved_at: Option<Instant>,
+    /// the last dropped file: a drop of several files arrives as one event each
+    drop_at: Option<Instant>,
+    /// a seek-bar drag silenced the sound: the release brings it back
+    scrub_play: bool,
     /// The user's presets when the Filters panel opened: a changed value box offers
     /// undo to them.
     filter_snap: Vec<filters::Preset>,
@@ -1618,6 +1623,13 @@ impl App {
                 if right {
                     return;
                 }
+                // each seek of a drag sounded a short burst of the new spot: the frames go on
+                // as usual, the sound goes silent until the release (a filter of its own, so
+                // the volume and mute stay the user's)
+                if self.view.drag_seek.is_none() && !self.scrub_play {
+                    self.scrub_play = true;
+                    self.cmd(&["af", "add", "@arkscrub:lavfi=[volume=0]"]);
+                }
                 self.view.drag_seek = Some(t);
                 self.cmd(&["seek", &format!("{t:.3}"), "absolute+keyframes"]);
             }
@@ -1651,18 +1663,14 @@ impl App {
     fn snapshot(&mut self, onscreen: bool) {
         let Some(src) = self.mpv().get("path").filter(|p| !p.is_empty()) else { return };
         let t = self.getf("time-pos").unwrap_or(0.0);
-        let dir = dirs::picture_dir().unwrap_or_else(|| PathBuf::from(".")).join("ArkVid");
-        let _ = std::fs::create_dir_all(&dir);
         let stem = Path::new(&src).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let ms = (t * 1000.0).round() as u64;
-        let name = format!("{stem} {:02}-{:02}-{:02}.{:03}{}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000, if onscreen { " onscreen" } else { "" });
-        let mut out = dir.join(format!("{name}.png"));
-        for i in 2.. {
-            if !out.exists() {
-                break;
-            }
-            out = dir.join(format!("{name} ({i}).png"));
-        }
+        let name = format!("{stem} {:02}-{:02}-{:02}.{:03}{}.png", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000, if onscreen { " onscreen" } else { "" });
+        // the frame is taken now, into a temporary file; the save dialog follows
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let out = std::env::temp_dir().join(format!("arkvid-snap-{}-{n}.png", std::process::id()));
+        let _ = std::fs::remove_file(&out);
         let proxy = self.proxy.clone();
         let mpv = self.mpv.clone().unwrap();
         // the whole frame: zoom, pan and crop step aside for the one render
@@ -1709,8 +1717,55 @@ impl App {
                 export::snapshot(Path::new(&src), t, &out).map(|_| out.display().to_string())
             };
             log(&format!("snapshot: {r:?}"));
-            let _ = proxy.send_event(UserEv::Snapshot(r));
+            let _ = proxy.send_event(UserEv::Snapshot(r.map(|p| (p, name))));
         });
+    }
+
+    /// A file dropped on the window: the first of a drop plays; the rest of the same
+    /// drop (one event each, within 300 ms) join the list.
+    fn drop_file(&mut self, s: String) {
+        let first = self.drop_at.is_none_or(|t| t.elapsed() > Duration::from_millis(300));
+        self.drop_at = Some(Instant::now());
+        log(&format!("dropped {s}, play {first}"));
+        self.add_files(vec![s], first);
+    }
+
+    /// Ask where the snapshot goes, in the folder used last (first time: Pictures/ArkVid),
+    /// with its name filled in; then move it there. Cancel drops it.
+    fn snapshot_save(&mut self, tmp: &str, name: &str) {
+        let mut dir = self.cfg.snapshot_dir.clone();
+        if dir.is_empty() || !Path::new(&dir).is_dir() {
+            let d = dirs::picture_dir().unwrap_or_else(|| PathBuf::from(".")).join("ArkVid");
+            let _ = std::fs::create_dir_all(&d);
+            dir = d.display().to_string();
+        }
+        log(&format!("snapshot dialog in {dir} as {name}"));
+        // ARKVID_TEST_SAVE_AS=<folder>|cancel answers for the dialog, which never shows: a
+        // test dialog came up in front of the user's work
+        let answer = match std::env::var("ARKVID_TEST_SAVE_AS") {
+            Ok(a) if a == "cancel" => None,
+            Ok(a) => Some(Path::new(&a).join(name).display().to_string()),
+            Err(_) => overlay_win::save_file(self.hwnd, "Save Snapshot", &dir, name),
+        };
+        let Some(to) = answer else {
+            log("snapshot dialog cancelled");
+            let _ = std::fs::remove_file(tmp);
+            return;
+        };
+        // a move across drives is a copy and a delete
+        let r = std::fs::rename(tmp, &to).or_else(|_| std::fs::copy(tmp, &to).map(|_| ()));
+        let _ = std::fs::remove_file(tmp);
+        log(&format!("snapshot saved to {to}: {r:?}"));
+        match r {
+            Ok(()) => {
+                if let Some(d) = Path::new(&to).parent() {
+                    self.cfg.snapshot_dir = d.display().to_string();
+                    self.cfg.save();
+                }
+                self.toast(format!("Snapshot saved to {to}"));
+            }
+            Err(e) => self.toast(errors::plain("Snapshot failed", &e.to_string())),
+        }
     }
 
     fn black_bars(&mut self) {
@@ -2439,7 +2494,7 @@ impl App {
             })),
             Open::Act(Act::Snap) => (248.0, Box::new(move |ui: &mut Ui| {
                 ui.header("Snapshot", None);
-                ui.item(Pw::Snap(false), "Unfiltered (Actual) Frame", "", false);
+                ui.item(Pw::Snap(false), "Unfiltered (Actual) Frame", concat!(ctrl!(), "+I"), false);
                 ui.item(Pw::Snap(true), "Filtered Onscreen Output", "", false);
             })),
             Open::Act(Act::Zoom) => (232.0, Box::new(move |ui: &mut Ui| {
@@ -4102,6 +4157,9 @@ impl App {
                     self.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
                     self.view.drag_seek = None;
                 }
+                if std::mem::take(&mut self.scrub_play) {
+                    self.cmd(&["af", "remove", "@arkscrub"]);
+                }
                 self.drag = None;
             }
             Kind::Wheel(d) => {
@@ -4417,6 +4475,22 @@ impl App {
     fn key(&mut self, key: &Key) {
         self.hold_cancel();
         let ctrl = self.mods.control_key() || self.mods.super_key();
+        // a question that is open takes Enter (confirm) and Esc (cancel) before anything else
+        let (enter, esc) = (matches!(key, Key::Named(NamedKey::Enter)), matches!(key, Key::Named(NamedKey::Escape)));
+        if enter || esc {
+            let answer = match self.open {
+                Some(Open::ConfirmDelete(_)) => Some(if enter { Pw::DeleteYes } else { Pw::DeleteNo }),
+                Some(Open::ConfirmRestore) => Some(if enter { Pw::RestoreYes } else { Pw::RestoreNo }),
+                _ if self.preset_del.is_some() => Some(if enter { Pw::PresetDeleteYes } else { Pw::PresetDeleteNo }),
+                _ => None,
+            };
+            if let Some(w) = answer {
+                log(&format!("question answered by key: {w:?}"));
+                self.panel_click(w, 0.0);
+                self.pdirty = true;
+                return;
+            }
+        }
         // Tab moves between a panel's fields
         if matches!(key, Key::Named(NamedKey::Tab)) && self.open == Some(Open::Act(Act::Sub)) {
             self.sub_tab(self.mods.shift_key());
@@ -4614,6 +4688,8 @@ impl App {
                 (".", false) => self.act(Act::FNext, false, 0.0),
                 ("m", false) => self.act(Act::Mute, false, 0.0),
                 ("l", false) => self.act(Act::Loop, false, 0.0),
+                // Ctrl+I (Cmd+I): the unfiltered snapshot, no menu
+                ("i", true) => self.snapshot(false),
                 ("i", false) => self.act(Act::PointA, false, 0.0),
                 ("o", false) => self.act(Act::PointB, false, 0.0),
                 ("s", false) => self.act(Act::Snap, false, 0.0),
@@ -4704,6 +4780,10 @@ impl ApplicationHandler<UserEv> for App {
         let mut opts = MPV_OPTS.to_vec();
         #[cfg(windows)]
         opts.push(("wid", &wid));
+        // mpv's child window took every dropped file for itself; without its target the
+        // drop reaches ArkVid's window
+        #[cfg(windows)]
+        opts.push(("drag-and-drop", "no"));
         // macOS: mpv draws through the render API into our own layer (mac_video.rs);
         // the window is forced once that layer exists
         #[cfg(target_os = "macos")]
@@ -4868,7 +4948,7 @@ impl ApplicationHandler<UserEv> for App {
                 }
             }
             UserEv::Wake => {}
-            UserEv::Snapshot(Ok(p)) => self.toast(format!("Snapshot saved to {p}")),
+            UserEv::Snapshot(Ok((tmp, name))) => self.snapshot_save(&tmp, &name),
             UserEv::Deleted(p, forever, r) => {
                 let name = Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(p.clone());
                 match r {
@@ -5118,8 +5198,7 @@ impl ApplicationHandler<UserEv> for App {
                 }
             }
             WindowEvent::DroppedFile(p) => {
-                let s = p.to_string_lossy().into_owned();
-                self.add_files(vec![s], false);
+                self.drop_file(p.to_string_lossy().into_owned());
             }
             _ => {}
         }
@@ -5348,10 +5427,18 @@ impl App {
             #[cfg(target_os = "macos")]
             Some("arkvid-smart-zoom") => mac::test_smart_zoom(self.hwnd),
             Some("arkvid-pip") => self.act(Act::Pip, false, 0.0),
+            // arkvid-style: the Bar style panel, as its button opens it
+            Some("arkvid-style") => self.act(Act::Style, false, 0.0),
             Some("arkvid-subsearch") => self.search_subs(false),
             // arkvid-restart: act as if an update was swapped in
             Some("arkvid-restart") => {
                 let _ = self.proxy.send_event(UserEv::Update(update::Outcome::Ready("test".into()), false));
+            }
+            // arkvid-drop <path>: as a file dropped on the window
+            Some("arkvid-drop") => {
+                if let Some(p) = a.get(1) {
+                    self.drop_file(p.clone());
+                }
             }
             Some("arkvid-mods") => {
                 let spec = a.get(1).map(String::as_str).unwrap_or("none");
@@ -5391,7 +5478,12 @@ impl App {
             Some("arkvid-bar-move") => {
                 let n = |i: usize| a.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
                 let top = self.size.1 as f32 - self.bar.height_px() as f32;
-                self.bar_event(Kind::Move(n(1), n(2) - top));
+                // arkvid-bar-move <x> <y> [down|up]: a press or release there
+                match a.get(3).map(String::as_str) {
+                    Some("down") => self.bar_event(Kind::Down(n(1), n(2) - top, false)),
+                    Some("up") => self.bar_event(Kind::Up(n(1), n(2) - top)),
+                    _ => self.bar_event(Kind::Move(n(1), n(2) - top)),
+                }
             }
             // a cursor move or press in the open panel, in window pixels
             Some("arkvid-panel") => {
@@ -5766,6 +5858,8 @@ fn main() {
         kernel_first: 0,
         filter_press: None,
         filter_saved_at: None,
+        drop_at: None,
+        scrub_play: false,
         filter_snap: Vec::new(),
         applied: std::collections::HashMap::new(),
         render_q: None,
