@@ -343,12 +343,12 @@ pub fn open_files(_owner: isize, title: &str, filter: &[(&str, &str)], multi: bo
 }
 
 /// The save panel, opened in `dir` with `name` filled in; it asks before it replaces a
-/// file and keeps the ".png" ending. None: cancelled.
-pub fn save_file(_owner: isize, title: &str, dir: &str, name: &str) -> Option<String> {
+/// file and keeps the ".<ext>" ending. None: cancelled.
+pub fn save_file(_owner: isize, title: &str, dir: &str, name: &str, ext: &str, _kind: &str) -> Option<String> {
     unsafe {
         let p: *mut AnyObject = msg_send![class!(NSSavePanel), savePanel];
         let _: () = msg_send![p, setMessage: &*NSString::from_str(title)];
-        let exts = NSArray::from_retained_slice(&[NSString::from_str("png")]);
+        let exts = NSArray::from_retained_slice(&[NSString::from_str(ext)]);
         let _: () = msg_send![p, setAllowedFileTypes: &*exts];
         let _: () = msg_send![p, setNameFieldStringValue: &*NSString::from_str(name)];
         if !dir.is_empty() {

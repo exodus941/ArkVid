@@ -388,14 +388,15 @@ pub fn open_files(owner: isize, title: &str, filter: &[(&str, &str)], multi: boo
 }
 
 /// The save-file dialog, opened in `dir` with `name` filled in; it asks before it
-/// replaces a file. A typed name without ".png" gets it. None: cancelled.
-pub fn save_file(owner: isize, title: &str, dir: &str, name: &str) -> Option<String> {
+/// replaces a file. A typed name without ".<ext>" gets it; `kind` names the type
+/// ("PNG image"). None: cancelled.
+pub fn save_file(owner: isize, title: &str, dir: &str, name: &str, ext: &str, kind: &str) -> Option<String> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let _quiet = crate::stackdump::Quiet::new();
-    let filter: Vec<u16> = "PNG image\0*.png\0\0".encode_utf16().collect();
+    let filter: Vec<u16> = format!("{kind}\0*.{ext}\0\0").encode_utf16().collect();
     let title = wide(title);
     let dir = wide(dir);
-    let ext = wide("png");
+    let ext = wide(ext);
     let mut buf = vec![0u16; 32768];
     for (i, c) in name.encode_utf16().take(buf.len() - 1).enumerate() {
         buf[i] = c;
@@ -419,7 +420,11 @@ pub fn save_file(owner: isize, title: &str, dir: &str, name: &str) -> Option<Str
 
 /// Open Explorer with `path` selected.
 pub fn reveal(path: &str) {
-    let _ = std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn();
+    // Explorer reads `/select,"path"` only as written: an argument quoted whole (Rust
+    // quotes one with spaces) opened the default folder with nothing selected
+    use std::os::windows::process::CommandExt;
+    let p = path.replace('/', "\\");
+    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{p}\"")).spawn();
 }
 
 /// The clipboard's text (CF_UNICODETEXT), if any.

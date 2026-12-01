@@ -31,6 +31,8 @@ pub struct Config {
     pub fullscreen: bool,
     /// the folder of the last saved snapshot (empty: Pictures/ArkVid)
     pub snapshot_dir: String,
+    /// the folder of the last exported clip (empty: the video's own folder)
+    pub export_dir: String,
     /// the look of plain subtitles (subtitle panel)
     pub sub: crate::substyle::SubStyle,
     /// the user's own filter presets (Filters panel), after the built-in ones
@@ -62,6 +64,7 @@ impl Default for Config {
             install_offered: false,
             fullscreen: false,
             snapshot_dir: String::new(),
+            export_dir: String::new(),
             sub: Default::default(),
             filter_presets: Vec::new(),
             presets_saved: Vec::new(),
@@ -308,6 +311,7 @@ impl Config {
             "install_offered" => self.install_offered = b(v),
             "fullscreen" => self.fullscreen = b(v),
             "snapshot_dir" => self.snapshot_dir = v.to_string(),
+            "export_dir" => self.export_dir = v.to_string(),
             "filter_presets" => {
                 self.filter_presets = crate::filters::parse_list(v);
                 self.presets_saved = self.filter_presets.clone();
@@ -380,6 +384,8 @@ impl Config {
              fullscreen = {}\n\
              ; the folder the snapshot save dialog opens in (the last one used)\n\
              snapshot_dir = {}\n\
+             ; the folder the clip export dialog opens in (the last one used)\n\
+             export_dir = {}\n\
              ; your filter presets, separated by ; each name|kernel|amount|radius|threshold|halo|grain\n\
              filter_presets = {}\n\
              ; plain subtitles (subtitle panel): font, size, weight 100-900, leading and\n\
@@ -399,6 +405,7 @@ impl Config {
             self.install_offered as u8,
             self.fullscreen as u8,
             self.snapshot_dir,
+            self.export_dir,
             crate::filters::format_list(&self.presets_saved),
             self.sub.ini(),
         )

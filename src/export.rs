@@ -256,7 +256,7 @@ fn unique(p: PathBuf) -> PathBuf {
     unreachable!()
 }
 
-fn container(src: &Path) -> String {
+pub fn container(src: &Path) -> String {
     let e = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     match e.as_str() {
         "mkv" | "webm" | "mp4" | "mov" | "m4v" => e,
@@ -434,20 +434,21 @@ fn secs(t: f64) -> String {
 }
 
 /// Export [a, b] of `src`. Sends progress on `tx`; returns when done.
-pub fn export(src: PathBuf, a: f64, b: f64, mode: Mode, scale: u8, tx: Sender<Progress>) {
-    let r = export_inner(&src, a, b, mode, scale, &tx);
+/// `to`: the file the user chose; None takes `out_path`'s.
+pub fn export(src: PathBuf, a: f64, b: f64, mode: Mode, scale: u8, to: Option<PathBuf>, tx: Sender<Progress>) {
+    let r = export_inner(&src, a, b, mode, scale, to, &tx);
     let _ = tx.send(match r {
         Ok(p) => Progress::Done(p),
         Err(e) => Progress::Failed(e),
     });
 }
 
-fn export_inner(src: &Path, a: f64, b: f64, mode: Mode, scale: u8, tx: &Sender<Progress>) -> Result<PathBuf, String> {
+fn export_inner(src: &Path, a: f64, b: f64, mode: Mode, scale: u8, to: Option<PathBuf>, tx: &Sender<Progress>) -> Result<PathBuf, String> {
     if b <= a {
         return Err("B must come after A".into());
     }
     let ext = container(src);
-    let out = out_path(src, a, b, scale, &ext);
+    let out = to.unwrap_or_else(|| out_path(src, a, b, scale, &ext));
     let st = probe(src)?;
 
     if scale != 100 {

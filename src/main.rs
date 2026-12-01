@@ -1730,6 +1730,21 @@ impl App {
         self.add_files(vec![s], first);
     }
 
+    /// The save dialog in `dir` with `name` filled in. ARKVID_TEST_SAVE_AS=<folder>|cancel
+    /// answers for it, and it never shows: a test dialog came up in front of the user.
+    fn ask_save(&self, title: &str, dir: &str, name: &str, ext: &str, kind: &str) -> Option<String> {
+        log(&format!("save dialog in {dir} as {name}"));
+        let r = match std::env::var("ARKVID_TEST_SAVE_AS") {
+            Ok(a) if a == "cancel" => None,
+            Ok(a) => Some(Path::new(&a).join(name).display().to_string()),
+            Err(_) => overlay_win::save_file(self.hwnd, title, dir, name, ext, kind),
+        };
+        if r.is_none() {
+            log("save dialog cancelled");
+        }
+        r
+    }
+
     /// Ask where the snapshot goes, in the folder used last (first time: Pictures/ArkVid),
     /// with its name filled in; then move it there. Cancel drops it.
     fn snapshot_save(&mut self, tmp: &str, name: &str) {
@@ -1739,16 +1754,7 @@ impl App {
             let _ = std::fs::create_dir_all(&d);
             dir = d.display().to_string();
         }
-        log(&format!("snapshot dialog in {dir} as {name}"));
-        // ARKVID_TEST_SAVE_AS=<folder>|cancel answers for the dialog, which never shows: a
-        // test dialog came up in front of the user's work
-        let answer = match std::env::var("ARKVID_TEST_SAVE_AS") {
-            Ok(a) if a == "cancel" => None,
-            Ok(a) => Some(Path::new(&a).join(name).display().to_string()),
-            Err(_) => overlay_win::save_file(self.hwnd, "Save Snapshot", &dir, name),
-        };
-        let Some(to) = answer else {
-            log("snapshot dialog cancelled");
+        let Some(to) = self.ask_save("Save Snapshot", &dir, name, "png", "PNG image") else {
             let _ = std::fs::remove_file(tmp);
             return;
         };
@@ -3724,12 +3730,28 @@ impl App {
         let Some(src) = self.video.clone() else { return };
         let mode = if self.cfg.export_mode == 0 { export::Mode::Lossless } else { export::Mode::Smart };
         let scale = self.cfg.export_scale;
+        // ask where the clip goes: the folder used last (first time: the video's own, or
+        // Videos when that cannot be written), the usual name filled in
+        let ext = export::container(&src);
+        let auto = export::out_path(&src, a, b, scale, &ext);
+        let name = auto.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut dir = self.cfg.export_dir.clone();
+        if dir.is_empty() || !Path::new(&dir).is_dir() {
+            dir = auto.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        }
+        let kind = format!("{} video", ext.to_uppercase());
+        let Some(to) = self.ask_save("Export Clip", &dir, &name, &ext, &kind) else { return };
+        let to = PathBuf::from(to);
+        if let Some(d) = to.parent() {
+            self.cfg.export_dir = d.display().to_string();
+            self.cfg.save();
+        }
         let (tx, rx) = channel();
         self.cutter.rx = Some(rx);
         self.cutter.status = "Starting".into();
         let p = self.proxy.clone();
         let (txw, rxw) = channel::<Progress>();
-        std::thread::spawn(move || export::export(src, a, b, mode, scale, txw));
+        std::thread::spawn(move || export::export(src, a, b, mode, scale, Some(to), txw));
         std::thread::spawn(move || {
             for m in rxw {
                 let end = matches!(m, Progress::Done(_) | Progress::Failed(_));
@@ -3788,19 +3810,25 @@ impl App {
         if let Some(rx) = &self.cutter.rx {
             while let Ok(m) = rx.try_recv() {
                 match m {
-                    Progress::Step(s) => self.cutter.status = s,
+                    Progress::Step(s) => {
+                        self.cutter.status = s;
+                        self.pdirty = true;
+                    }
                     Progress::Done(p) => {
                         self.cutter.status = format!("Saved {}", p.file_name().unwrap_or_default().to_string_lossy());
                         self.cutter.last = Some(p.clone());
                         self.cutter.rx = None;
                         log(&format!("export done: {}", p.display()));
                         self.toast("Clip exported");
+                        // the panel shows "Show in folder" now, not at the next redraw
+                        self.pdirty = true;
                         break;
                     }
                     Progress::Failed(e) => {
                         self.cutter.status = errors::plain("Export failed", &e);
                         self.cutter.rx = None;
                         log(&format!("export failed: {e}"));
+                        self.pdirty = true;
                         break;
                     }
                 }
@@ -5763,7 +5791,7 @@ fn main() {
     if args.first().map(String::as_str) == Some("--export") && args.len() >= 6 {
         let (tx, rx) = channel();
         let mode = if args[4] == "lossless" { export::Mode::Lossless } else { export::Mode::Smart };
-        export::export(PathBuf::from(&args[1]), args[2].parse().unwrap_or(0.0), args[3].parse().unwrap_or(0.0), mode, args[5].parse().unwrap_or(100), tx);
+        export::export(PathBuf::from(&args[1]), args[2].parse().unwrap_or(0.0), args[3].parse().unwrap_or(0.0), mode, args[5].parse().unwrap_or(100), None, tx);
         for m in rx.try_iter() {
             println!("{m:?}");
         }

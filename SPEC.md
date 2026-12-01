@@ -134,6 +134,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
      - The joins must play without a stutter. Tested on H.264, HEVC and AV1: every frame matches the source.
      - Open-GOP HEVC (CRA keyframes, x265's default) does not join behind a re-encoded piece. For such files smart cut encodes the whole A-B range at the same settings.
 - Scaled export at 25%, 33%, 50% or 66% resolution. This always re-encodes.
+- Export clip first asks where to save, with "<video> [A to B].<ext>" filled in. The dialog opens in the folder used last (`export_dir`); the first time, the video's own folder, or Videos when it cannot be written. "Show in folder" appears when the export ends and opens that folder with the clip selected.
 - Exports use the bundled ffmpeg: BtbN's master GPL shared build (ffmpeg, ffprobe, DLLs). The release cuts need its `trim` bitstream filter, which release 9.0 lacks.
 
 ## Playlist and queue
