@@ -55,7 +55,7 @@ IINA's standard controls, plus:
 6. Filters.
 7. HDR Fixer.
 8. Colour Correction.
-9. A-B Looper.
+9. In and Out points (A and B buttons); the Loop button loops A to B.
 10. Loop Cutter, with a small settings menu.
 11. Zoom selector.
 12. Smart Black Bar Removal.
@@ -113,13 +113,20 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - **HDR Fixer:** off by default. mpv tone mapping with per-scene peak detection. Aim: HDR looks right on an SDR screen. It cannot match a hand-graded SDR release.
 - **Colour Correction:** brightness, contrast, saturation, gamma, temperature, curves, LUT files. Saved per video.
 - **Filters:** ArkImage's full filter library, rewritten as GPU shaders. ArkImage draws on the CPU, so its code does not carry over. Names and settings stay the same.
+  - The panel is ArkImage's Filters tab (2026-12-01): the preset list at the left, New Preset above it, the selected preset's fields at the right.
+  - Fields: Kernel (a menu), Halo prevention 0-100 %, Amount, Radius, Threshold, Grain smoothing 0-100. Each number has a slider and a value box; click the box to type.
+  - Built-in presets are locked. Hover a row to clone it, or to delete your own.
+  - The first field row holds the preset name and Save. Edits show on the video at once and reach the ini only on Save. Save is greyed until something changes; a press shows a circle-check alone for 2.5 s. New, Clone and Delete save at once. A new preset or a clone is selected with its name ready to type over. Double-click your own preset to rename it. The wheel scrolls the list.
+  - Your presets are shared by every window (`filter_presets` in ArkVid.ini) and follow another window's change live. Each video keeps its own preset and its on/off switch; it takes the preset's current values when it opens.
+  - Halo prevention is mpv's antiring strength. The threshold is soft: the gain rises from 0 at the threshold to full at twice it. Grain smoothing is an edge-aware 3x3 average after sharpening.
+  - An older video file's Clamp ringing reads as 0 or 100 % halo prevention.
 
 ## A-B loop and clip export
 
 - Encoding uses the graphics card first: NVIDIA NVENC, Intel Quick Sync, AMD AMF, then Windows' Media Foundation for any other card. Each is tested once with a tiny encode; the CPU encoder takes over when none works or a piece fails. Measured, HEVC 10-bit 4K smart cut: NVENC 13.0 s, Quick Sync 23.7 s, CPU 80.9 s; all frame-exact.
 - Re-encoded pieces hold the frames shown in [A, B) as the source's packet list counts them. A rounded duration once added a frame when A fell between two frames.
 
-- Set A and B. The section between them loops.
+- Set A and B (I and O). The section between them loops while the Loop button is in A-B form.
 - Export the section to a new file. Two modes:
   1. **Lossless:** stream copy, cut at the nearest keyframes.
   2. **Smart cut:** exact cut points. Only the frames at each edge are re-encoded.
@@ -179,15 +186,31 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 | PageUp / PageDown | Previous / next file |
 | [ and ], - and = | Speed down / up one slider step |
 | < and > | Subtitles 50 ms earlier / later |
-| L | A-B loop: set A, set B, clear |
+| L | Loop: off, whole video, A-B (A-B only with both points) |
+| I / O | Add In Point / Add Out Point |
 | K | Marker at the current time |
 | M | Mute |
 | S | Snapshot to Pictures\ArkVid |
 | P | Playlist drawer |
+| T | Always on top |
+| U | Picture-in-picture |
+| X | Stop |
+| E | Loop Cutter |
+| C | Subtitles panel |
+| Z | Zoom panel |
+| B | Smart Black Bar Removal |
+| H | HDR Fixer |
+| G | Colour Correction |
+| V | Filters |
+| D | Total or remaining time |
+| Shift + K | Markers list |
+| Delete | Move the playing file to the Recycle Bin (Trash), after a confirmation |
+| Shift + Delete | Delete the playing file directly, after a confirmation |
+| Tab / Shift + Tab (subtitle panel) | Next / previous field |
 | Q, Delete, Enter (drawer) | Queue, remove, play the selected rows |
 | Ctrl + O | Add files |
 | Ctrl + B | Next bar style |
-| F, Enter, double-click | Fullscreen |
+| F, Enter, double-click | Fullscreen; in picture-in-picture, F goes back to the full window in fullscreen |
 | Esc | Close a panel, the drawer or fullscreen; with nothing open, open files |
 
 ## Like ArkImage
@@ -195,6 +218,9 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - Windows: starting the same exe again opens a new window. Starting a different ArkVid exe hands its files to the open window, which plays them in place of the current video. A file opened from File Explorer always opens a new window: of the installed copy if there is one, else of the exe Explorer starts.
 - A bar button opens files (Ctrl+O); the drawer's Add button adds them to the playlist.
 - Resume (playlist drawer, `resume_playback` in the ini): each video reopens where it was left. On by default.
+- In and Out points: buttons A and B (Tabler square-letter-a/b; keys I and O) set them at the play head. An Out point before the In point swaps them. A play head outside A to B jumps to A. The points belong to the file and clear on the next one.
+- The loop button: with both points set it cycles A-B (Tabler a-b icon, blue, only A to B plays), off (points kept), whole video (blue), A-B. Without both points it toggles off and whole video. Setting the second point turns A-B on. L presses it.
+- Delete the playing file: Del moves it to the Recycle Bin (Trash on the Mac); Shift+Del deletes it directly. Both pause and ask first (Cancel / Delete). The right-click menu has both. The file's sidecar goes with it, and the next file in the playlist plays, or playback stops.
 - Several windows share one settings file with no manager process. A save writes only the settings that window changed, so the last change from any window wins and new windows inherit it.
   - Bar style and the subtitle look follow live: every open window takes them within a second.
   - Every other setting waits: open windows keep their value until they start again.
@@ -206,7 +232,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - With no file open, the bar stays up, the OSD says how to open files, and a click on the empty video opens the file dialog.
 - The Open button is the first button on the bar.
 - Playback speed is a slider with 12 stops: 0.25x steps to 2x, then 2.5x, 3x, 3.5x and 4x. A held speed (8x) shows at the top stop.
-- Right-click on the video opens a menu with every bar action: Open; Play/Pause, Stop, Previous and Next video; Loop (submenu: Loop, A-B Looper, Loop Cutter); Speed (submenu of the 12 stops); Subtitles; Mute; Video (submenu: Zoom with its own submenu, Black Bar Removal, HDR Fixer, Colour Correction, Filters); Snapshot; Playlist; Fullscreen; Bar style (submenu); Check for updates. The first row, above a separator, is Install ArkVid on a portable copy and Reinstall ArkVid once installed. Rows show shortcuts and current values; toggles show a tick.
+- Right-click on the video opens a menu with every bar action: Open; Play/Pause, Stop, Previous and Next video; Loop (submenu: Loop, Add In Point, Add Out Point, Loop Cutter); Speed (submenu of the 12 stops); Subtitles; Mute; Video (submenu: Zoom with its own submenu, Black Bar Removal, HDR Fixer, Colour Correction, Filters); Snapshot; Playlist; Fullscreen; Bar style (submenu); Check for updates. The first row, above a separator, is Install ArkVid on a portable copy and Reinstall ArkVid once installed. Rows show shortcuts and current values; toggles show a tick.
 - Menus are popup windows of their own: they open down and right of the cursor, flip left or move up near an edge, and stay inside the monitor's work area even past the video window's edges. A submenu opens beside its row. Esc, a click elsewhere, leaving the app, or moving or resizing the window closes them. A menu taller than the work area is cut to it and scrolls: a strip at the top or bottom shows only where there is more, and resting the cursor on it scrolls 6 px a frame. The main menu has no tick column (Mute reads Unmute while muted); submenus of choices keep one.
 - Tooltips show at once (no delay), fade in and out over 125 ms, and let the mouse through.
 - A click on the right-hand time switches it between the total and the time left ("-00:40:00"), saved as `show_remaining`.
@@ -217,7 +243,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - Media keys and the system media controls work, also with ArkVid in the background: play/pause, play, pause, stop, next and previous (through ArkVid's playlist), forward and rewind (10 s). Volume keys change the system volume, as in every player.
 - A sideways scroll does nothing: no timeline scrubbing on Windows or macOS.
 - A new OSD message over one that shows replaces it at full strength, with no new fade-in.
-- The window is at least 1200 px wide: the Panel bar needs 1200 px with every button.
+- The window is at least 1240 px wide: the Panel bar needs 1240 px with every button.
 - Every bar tooltip names its keyboard shortcut.
 
 ## Open items

@@ -419,3 +419,13 @@ pub fn set_aspect(a: f32) {
 pub fn hook_main(hwnd: isize) {
     MAIN_VIEW.store(hwnd, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// Move `path` to the Trash (NSFileManager trashItemAtURL).
+pub fn trash(path: &str) -> Result<(), String> {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+    unsafe {
+        let fm: *mut AnyObject = msg_send![class!(NSFileManager), defaultManager];
+        let ok: bool = msg_send![fm, trashItemAtURL: &*url, resultingItemURL: std::ptr::null_mut::<*mut AnyObject>(), error: std::ptr::null_mut::<*mut AnyObject>()];
+        if ok { Ok(()) } else { Err("the Trash refused it".into()) }
+    }
+}

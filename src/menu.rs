@@ -21,6 +21,8 @@ pub enum Item {
     Fullscreen,
     OnTop,
     Pip,
+    Delete,
+    DeleteForGood,
     StyleSub,
     MarkersSub,
     Updates,
@@ -28,6 +30,7 @@ pub enum Item {
     // Loop
     LoopToggle,
     AbLoop,
+    AbOut,
     Cutter,
     // Speed
     Speed(u8),
@@ -82,12 +85,12 @@ impl Item {
     }
 }
 
-const ALL: [Item; 29] = [
+const ALL: [Item; 32] = [
     Item::Open, Item::Play, Item::Stop, Item::Prev, Item::Next, Item::LoopSub, Item::SpeedSub,
     Item::Subtitles, Item::Mute, Item::VideoSub, Item::Snapshot, Item::Playlist, Item::Fullscreen,
     Item::StyleSub, Item::Updates, Item::Install, Item::LoopToggle, Item::AbLoop, Item::Cutter,
     Item::ZoomSub, Item::Bars, Item::Hdr, Item::Color, Item::Filters, Item::FitWindow,
-    Item::MarkersSub, Item::AddMarker, Item::OnTop, Item::Pip,
+    Item::MarkersSub, Item::AddMarker, Item::OnTop, Item::Pip, Item::Delete, Item::DeleteForGood, Item::AbOut,
 ];
 
 /// Which menu a window shows.
@@ -147,13 +150,13 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
                 row(Item::Open, "Open files\u{2026}", concat!(ctrl!(), "+O"), false),
                 None,
                 row(Item::Play, "Play / Pause", "Space", false),
-                row(Item::Stop, "Stop", "", false),
+                row(Item::Stop, "Stop", "X", false),
                 row(Item::Prev, "Previous video", "PgUp", false),
                 row(Item::Next, "Next video", "PgDn", false),
                 row(Item::LoopSub, "Loop", SUB, false),
                 None,
                 row(Item::SpeedSub, "Speed", &format!("{:.2}\u{00D7} {SUB}", s.speed), false),
-                row(Item::Subtitles, "Subtitles\u{2026}", "", false),
+                row(Item::Subtitles, "Subtitles\u{2026}", "C", false),
                 // no tick column in the main menu: the label says what a click does
                 row(Item::Mute, if s.muted { "Unmute" } else { "Mute" }, "M", false),
                 row(Item::VideoSub, "Video", SUB, false),
@@ -162,7 +165,10 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
                 row(Item::Playlist, "Playlist", "P", false),
                 row(Item::Fullscreen, "Fullscreen", "F", false),
                 row(Item::OnTop, if s.on_top { "Always on top: on" } else { "Always on top" }, "T", false),
-                row(Item::Pip, "Picture-in-picture", "", false),
+                row(Item::Pip, "Picture-in-picture", "U", false),
+                None,
+                row(Item::Delete, if cfg!(target_os = "macos") { "Move to Trash" } else { "Delete" }, "Del", false),
+                row(Item::DeleteForGood, "Delete directly", "Shift+Del", false),
                 row(Item::MarkersSub, "Markers", &if s.markers.is_empty() { SUB.to_string() } else { format!("{} {SUB}", s.markers.len()) }, false),
                 row(Item::StyleSub, "Bar style", SUB, false),
                 None,
@@ -171,17 +177,18 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
             v
         }
         Level::Loop => vec![
-            row(Item::LoopToggle, "Loop", "", s.looping),
-            row(Item::AbLoop, "A-B Looper", "L", false),
-            row(Item::Cutter, "Loop Cutter\u{2026}", "", false),
+            row(Item::LoopToggle, "Loop", "L", s.looping),
+            row(Item::AbLoop, "Add In Point", "I", false),
+            row(Item::AbOut, "Add Out Point", "O", false),
+            row(Item::Cutter, "Loop Cutter\u{2026}", "E", false),
         ],
         Level::Speed => SPEEDS.iter().enumerate().map(|(i, l)| row(Item::Speed(i as u8), l, "", i == s.speed_stop)).collect(),
         Level::Video => vec![
             row(Item::ZoomSub, "Zoom", &format!("{} {SUB}", ZOOM_NAMES.get(s.zoom).map(|z| z.split(' ').next().unwrap_or("")).unwrap_or("")), false),
-            row(Item::Bars, "Black Bar Removal", "", false),
-            row(Item::Hdr, "HDR Fixer", "", s.hdr),
-            row(Item::Color, "Colour Correction\u{2026}", "", false),
-            row(Item::Filters, "Filters\u{2026}", "", false),
+            row(Item::Bars, "Black Bar Removal", "B", false),
+            row(Item::Hdr, "HDR Fixer", "H", s.hdr),
+            row(Item::Color, "Colour Correction\u{2026}", "G", false),
+            row(Item::Filters, "Filters\u{2026}", "V", false),
         ],
         Level::Zoom => {
             let mut v: Vec<Row> = Vec::new();

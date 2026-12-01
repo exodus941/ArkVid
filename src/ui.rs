@@ -47,7 +47,7 @@ impl Style {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Act {
-    Stop, Prev, Play, Next, FPrev, FNext, Loop, Ab, Cut,
+    Stop, Prev, Play, Next, FPrev, FNext, Loop, PointA, PointB, Cut,
     Speed, Sub, Zoom, Bars, Hdr, Color, Filter, Snap,
     Mute, Vol, Seek, Time, Open, Style, List, Full, MarkAdd, Markers, Top, Pip, Back5, Fwd5,
     Marker(usize),
@@ -57,16 +57,26 @@ impl Act {
     pub fn name(self) -> &'static str {
         match self {
             // every tooltip names its key, so the keys can be found
-            Act::Stop => "Stop", Act::Prev => "Previous video (PgUp)", Act::Play => "Play / Pause (Space)",
+            Act::Stop => "Stop (X)", Act::Prev => "Previous video (PgUp)", Act::Play => "Play / Pause (Space)",
             Act::Next => "Next video (PgDn)", Act::FPrev => concat!("Previous frame (, or ", ctrl!(), " + wheel up)"), Act::FNext => concat!("Next frame (. or ", ctrl!(), " + wheel down)"),
-            Act::Loop => "Loop", Act::Ab => "A-B Looper (L)", Act::Cut => "Loop Cutter",
-            Act::Speed => concat!("Playback speed ([ and ], hold ", ctrl!(), " to speed up)"), Act::Sub => "Subtitles", Act::Zoom => "Zoom",
-            Act::Bars => "Smart Black Bar Removal", Act::Hdr => "HDR Fixer",
-            Act::Color => "Colour Correction", Act::Filter => "Filters", Act::Snap => "Snapshot (S)",
-            Act::Mute => "Mute (M)", Act::Vol => "Volume (Up / Down, wheel)", Act::Seek => "Seek (Left / Right)", Act::MarkAdd => "Add a marker here (K)", Act::Markers => "Markers",
-            Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time", Act::Style => concat!("Settings: bar style (", ctrl!(), "+B), updates"), Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Top => "Always on top (T)", Act::Pip => "Picture-in-picture", Act::Back5 => "Back 5 s (Left)", Act::Fwd5 => "Forward 5 s (Right)", Act::Marker(_) => "Marker",
+            Act::Loop => "Loop (L)", Act::PointA => "Add In Point (I)", Act::PointB => "Add Out Point (O)", Act::Cut => "Loop Cutter (E)",
+            Act::Speed => concat!("Playback speed ([ and ], hold ", ctrl!(), " to speed up)"), Act::Sub => "Subtitles (C)", Act::Zoom => "Zoom (Z)",
+            Act::Bars => "Smart Black Bar Removal (B)", Act::Hdr => "HDR Fixer (H)",
+            Act::Color => "Colour Correction (G)", Act::Filter => "Filters (V)", Act::Snap => "Snapshot (S)",
+            Act::Mute => "Mute (M)", Act::Vol => "Volume (Up / Down, wheel)", Act::Seek => "Seek (Left / Right)", Act::MarkAdd => "Add a marker here (K)", Act::Markers => "Markers (Shift+K)",
+            Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time (D)", Act::Style => concat!("Settings and bar style (", ctrl!(), "+B)"), Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Top => "Always on top (T)", Act::Pip => "Picture-in-picture (U)", Act::Back5 => "Back 5 s (Left)", Act::Fwd5 => "Forward 5 s (Right)", Act::Marker(_) => "Marker",
         }
     }
+    /// The tooltip: the name, then its shortcut in brackets after a `\u{1F}` mark, which
+    /// the tooltip draws in a fainter colour.
+    pub fn tip(self) -> String {
+        let n = self.name();
+        match n.find(" (") {
+            Some(i) if n.ends_with(')') => format!("{}\u{1F}{}", &n[..i + 1], &n[i + 1..]),
+            _ => n.to_string(),
+        }
+    }
+
     /// Buttons that open a panel above the bar.
     pub fn has_panel(self) -> bool {
         matches!(self, Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter | Act::Style | Act::Markers)
@@ -87,6 +97,8 @@ pub struct View {
     pub looping: bool,
     pub ab_a: Option<f64>,
     pub ab_b: Option<f64>,
+    /// the loop button is in A-B form: only A to B plays, over and over
+    pub ab_loop: bool,
     pub speed: f64,
     pub hdr: bool,
     pub crop: bool,
@@ -136,7 +148,7 @@ pub const PIP_MIN_W: f32 = 560.0;
 const LEFT: &[Item] = &[
     Item::Btn(Act::Open), Item::Btn(Act::Stop), Item::Btn(Act::Prev), Item::Play, Item::Btn(Act::Next), Item::Sep,
     Item::Btn(Act::FPrev), Item::Btn(Act::FNext), Item::Sep,
-    Item::Btn(Act::Loop), Item::Btn(Act::Ab), Item::Btn(Act::MarkAdd), Item::Btn(Act::Markers), Item::Btn(Act::Cut),
+    Item::Btn(Act::Loop), Item::Btn(Act::PointA), Item::Btn(Act::PointB), Item::Btn(Act::MarkAdd), Item::Btn(Act::Markers), Item::Btn(Act::Cut),
 ];
 const RIGHT: &[Item] = &[
     Item::Speed, Item::Btn(Act::Sub), Item::Btn(Act::Zoom), Item::Btn(Act::Bars), Item::Sep,
@@ -162,8 +174,12 @@ pub fn icon_svg(a: Act, alt: bool) -> &'static str {
         Act::Play => r#"<path d="M6 4v16a1 1 0 0 0 1.524 .852l13 -8a1 1 0 0 0 0 -1.704l-13 -8a1 1 0 0 0 -1.524 .852z" fill="C"/>"#,
         Act::FPrev => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 6v12"/><path d="M18 6l-6 6l6 6"/></g>"#,
         Act::FNext => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l6 6l-6 6"/><path d="M17 5v13"/></g>"#,
+        // A-B mode: Tabler "a-b"
+        Act::Loop if alt => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 16v-5.5a2.5 2.5 0 0 1 5 0v5.5m0 -4h-5"/><path d="M12 6l0 12"/><path d="M16 16v-8h3a2 2 0 0 1 0 4h-3m3 0a2 2 0 0 1 0 4h-3"/></g>"#,
         Act::Loop => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v-3a3 3 0 0 1 3 -3h13m-3 -3l3 3l-3 3"/><path d="M20 12v3a3 3 0 0 1 -3 3h-13m3 3l-3 -3l3 -3"/></g>"#,
-        Act::Ab => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 16v-5.5a2.5 2.5 0 0 1 5 0v5.5m0 -4h-5"/><path d="M12 6l0 12"/><path d="M16 16v-8h3a2 2 0 0 1 0 4h-3m3 0a2 2 0 0 1 0 4h-3"/></g>"#,
+        // "square-letter-a" and "square-letter-b"
+        Act::PointA => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14"/><path d="M10 16v-6a2 2 0 1 1 4 0v6"/><path d="M10 13h4"/></g>"#,
+        Act::PointB => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14"/><path d="M10 16h2a2 2 0 1 0 0 -4h-2h2a2 2 0 1 0 0 -4h-2v8"/></g>"#,
         Act::Cut => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0"/><path d="M3 17a3 3 0 1 0 6 0a3 3 0 1 0 -6 0"/><path d="M8.6 8.6l10.4 10.4"/><path d="M8.6 15.4l10.4 -10.4"/></g>"#,
         Act::Sub => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-10"/><path d="M10 10.5a1.5 1.5 0 0 0 -3 0v3a1.5 1.5 0 0 0 3 0"/><path d="M17 10.5a1.5 1.5 0 0 0 -3 0v3a1.5 1.5 0 0 0 3 0"/></g>"#,
         Act::Zoom => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M7 10l6 0"/><path d="M10 7l0 6"/><path d="M21 21l-6 -6"/></g>"#,
@@ -513,7 +529,8 @@ impl Bar {
         self.hits.push(Hit { act: a, r });
         let on = match a {
             Act::Loop => v.looping,
-            Act::Ab => v.ab_a.is_some(),
+            Act::PointA => v.ab_a.is_some(),
+            Act::PointB => v.ab_b.is_some(),
             Act::Hdr => v.hdr,
             Act::Zoom => v.zoomed,
             Act::Bars => v.crop,
@@ -527,7 +544,7 @@ impl Bar {
         };
         self.btn_bg(pm, r, a, on, v);
         let c = if on || v.open == Some(a) { ACCENT } else { mix(self.fg(), S100, v.hot(a)) };
-        let alt = (a == Act::Mute && v.mute) || (a == Act::Pip && self.pip);
+        let alt = (a == Act::Mute && v.mute) || (a == Act::Pip && self.pip) || (a == Act::Loop && v.ab_loop);
         self.icons.draw(pm, icon_svg(a, alt), c, 20.0 * s, x + iw / 2.0, cy);
     }
 }
@@ -536,12 +553,12 @@ impl Bar {
 mod fit_tests {
     use super::*;
 
-    /// At the smallest window (1200 px) and at 1280 px, in every bar style and at 100% and
+    /// At the smallest window (1240 px) and at 1280 px, in every bar style and at 100% and
     /// 150% scale, no two controls overlap and every control lies inside the bar.
     #[test]
     fn bar_fits_smallest_window() {
         for style in 0..4u8 {
-            for (w, s) in [(1200.0, 1.0), (1800.0, 1.5), (1280.0, 1.0)] {
+            for (w, s) in [(1240.0, 1.0), (1860.0, 1.5), (1280.0, 1.0)] {
                 let mut b = Bar::new();
                 b.style = Style::from_u8(style);
                 b.scale = s;
@@ -608,7 +625,7 @@ mod icon_tests {
     #[test]
     fn every_icon_draws() {
         let mut icons = Icons::new();
-        let acts = [Act::Stop, Act::Prev, Act::Play, Act::Next, Act::FPrev, Act::FNext, Act::Loop, Act::Ab, Act::Cut, Act::Sub, Act::Zoom, Act::Bars, Act::Hdr, Act::Color, Act::Filter, Act::Snap, Act::Mute, Act::Open, Act::Style, Act::List, Act::Full, Act::MarkAdd, Act::Markers, Act::Top, Act::Pip, Act::Back5, Act::Fwd5];
+        let acts = [Act::Stop, Act::Prev, Act::Play, Act::Next, Act::FPrev, Act::FNext, Act::Loop, Act::PointA, Act::PointB, Act::Cut, Act::Sub, Act::Zoom, Act::Bars, Act::Hdr, Act::Color, Act::Filter, Act::Snap, Act::Mute, Act::Open, Act::Style, Act::List, Act::Full, Act::MarkAdd, Act::Markers, Act::Top, Act::Pip, Act::Back5, Act::Fwd5];
         for a in acts {
             for alt in [false, true] {
                 let mut pm = Pixmap::new(32, 32).unwrap();

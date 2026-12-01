@@ -2,7 +2,7 @@
 //! plus an unsharp mask. Kernels 1-17 and 19 map to mpv's own scalers; 18 (EASU),
 //! 20 (Scale2x) and 21 (Eagle) are ArkImage's shaders ported to GLSL.
 
-use crate::sidecar::Filter;
+pub use crate::sidecar::Filter;
 
 /// By ArkImage's kernel index (0 is unused there too).
 pub const KERNELS: [&str; 22] = [
@@ -30,17 +30,128 @@ pub const KERNELS: [&str; 22] = [
     "Eagle (pixel art)",
 ];
 
-/// ArkImage's read-only presets: name, kernel, amount, radius, threshold.
-pub const PRESETS: [(&str, u8, u16, u16, u8); 5] = [
-    ("No Filter", 1, 0, 100, 0),
-    ("Soften", 4, 0, 100, 0),
-    ("Soften+Sharpen", 4, 60, 100, 0),
-    ("Sharpen More", 4, 120, 100, 2),
-    ("Sharpen Fine Detail", 4, 80, 60, 0),
-];
+/// A filter preset, as ArkImage's (filters.rs there): a resize kernel, an unsharp mask,
+/// halo prevention and grain smoothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preset {
+    pub name: String,
+    /// Index into KERNELS.
+    pub kernel: u8,
+    /// Sharpen strength, in hundredths (60 = 0.60). 0 = no sharpening.
+    pub amount: u16,
+    /// Blur radius (Gaussian sigma) of the mask, in hundredths of a pixel.
+    pub radius: u16,
+    /// Differences under this (0-255) are left alone; the gain rises to full at twice it.
+    pub threshold: u8,
+    /// Halo prevention, 0-100 %: mpv's antiring strength.
+    pub halo: u8,
+    /// Grain smoothing after sharpening, 0-100: an edge-aware 3x3 average. 0 = off.
+    pub grain: u8,
+}
 
-pub fn preset_index(f: &Filter) -> Option<usize> {
-    PRESETS.iter().position(|p| p.1 == f.kernel && p.2 == f.amount && p.3 == f.radius && p.4 == f.threshold)
+pub const AMOUNT_MAX: u16 = 400;
+pub const RADIUS_MIN: u16 = 30;
+pub const RADIUS_MAX: u16 = 300;
+pub const THRESHOLD_MAX: u8 = 64;
+pub const HALO_MAX: u8 = 100;
+pub const GRAIN_MAX: u8 = 100;
+
+fn p(name: &str, kernel: u8, amount: u16, radius: u16, threshold: u8) -> Preset {
+    Preset { name: name.into(), kernel, amount, radius, threshold, halo: 0, grain: 0 }
+}
+
+/// ArkImage's read-only presets.
+pub fn builtins() -> Vec<Preset> {
+    vec![
+        p("No Filter", 1, 0, 100, 0),
+        p("Soften", 4, 0, 100, 0),
+        p("Soften+Sharpen", 4, 60, 100, 0),
+        p("Sharpen More", 4, 120, 100, 2),
+        p("Sharpen Fine Detail", 4, 80, 60, 0),
+    ]
+}
+
+pub fn builtin_count() -> usize {
+    builtins().len()
+}
+
+pub fn all(user: &[Preset]) -> Vec<Preset> {
+    let mut v = builtins();
+    v.extend(user.iter().cloned());
+    v
+}
+
+pub fn is_builtin(i: usize) -> bool {
+    i < builtin_count()
+}
+
+/// The preset this file's filter names, by index among all presets.
+pub fn index_of(user: &[Preset], f: &Filter) -> Option<usize> {
+    if f.preset.is_empty() {
+        // a file saved before presets had names: a built-in with the same values
+        return builtins().iter().position(|p| p.kernel == f.kernel && p.amount == f.amount && p.radius == f.radius && p.threshold == f.threshold && p.halo == f.halo && p.grain == f.grain);
+    }
+    all(user).iter().position(|p| p.name == f.preset)
+}
+
+impl Preset {
+    /// One entry of the ini's list: name|kernel|amount|radius|threshold|halo|grain.
+    pub fn format(&self) -> String {
+        format!("{}|{}|{}|{}|{}|{}|{}", clean(&self.name), self.kernel, self.amount, self.radius, self.threshold, self.halo, self.grain)
+    }
+
+    pub fn parse(v: &str) -> Option<Self> {
+        let mut it = v.split('|');
+        let name = it.next()?.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let mut n = || it.next().and_then(|x| x.trim().parse::<u16>().ok());
+        Some(Self {
+            name,
+            kernel: n()?.clamp(1, KERNELS.len() as u16 - 1) as u8,
+            amount: n()?.min(AMOUNT_MAX),
+            radius: n()?.clamp(RADIUS_MIN, RADIUS_MAX),
+            threshold: n()?.min(THRESHOLD_MAX as u16) as u8,
+            halo: n().unwrap_or(0).min(HALO_MAX as u16) as u8,
+            grain: n().unwrap_or(0).min(GRAIN_MAX as u16) as u8,
+        })
+    }
+
+    /// The file's filter with this preset's values.
+    pub fn to_filter(&self, on: bool) -> Filter {
+        Filter { on, preset: self.name.clone(), kernel: self.kernel, amount: self.amount, radius: self.radius, threshold: self.threshold, halo: self.halo, grain: self.grain }
+    }
+}
+
+/// A name without the list's separators.
+pub fn clean(name: &str) -> String {
+    name.replace(['|', ';'], "/").trim().to_string()
+}
+
+/// The ini value: the user's presets, separated by ";".
+pub fn format_list(user: &[Preset]) -> String {
+    user.iter().map(Preset::format).collect::<Vec<_>>().join(";")
+}
+
+pub fn parse_list(v: &str) -> Vec<Preset> {
+    v.split(';').filter_map(Preset::parse).collect()
+}
+
+/// A name for a clone of `name`: "Soften+Sharpen 2", "Soften+Sharpen 3", ... not yet used.
+/// A trailing number is replaced, not added to.
+pub fn clone_name(user: &[Preset], name: &str) -> String {
+    let stem = match name.rsplit_once(' ') {
+        Some((a, b)) if !a.is_empty() && b.chars().all(|c| c.is_ascii_digit()) => a,
+        _ => name,
+    };
+    let taken = |s: &str| all(user).iter().any(|p| p.name == s);
+    (2..).map(|n| format!("{stem} {n}")).find(|s| !taken(s)).unwrap()
+}
+
+/// A name for a new preset: "Custom 1", "Custom 2", ... not yet used.
+pub fn new_name(user: &[Preset]) -> String {
+    (1..).map(|n| format!("Custom {n}")).find(|s| !all(user).iter().any(|p| &p.name == s)).unwrap()
 }
 
 /// mpv scaler settings: scale, param1, param2, radius, window, wparam.
@@ -84,7 +195,7 @@ pub fn apply(f: &Filter, shader_dir: &str) -> (Vec<(String, String)>, Vec<String
         props.push((format!("{pre}-radius"), radius.into()));
         props.push((format!("{pre}-window"), window.into()));
         props.push((format!("{pre}-wparam"), wparam.into()));
-        props.push((format!("{pre}-antiring"), if f.on && f.clamp { "1".into() } else { "0".into() }));
+        props.push((format!("{pre}-antiring"), if f.on { format!("{:.2}", f.halo as f32 / 100.0) } else { "0".into() }));
     }
     if f.on {
         match f.kernel {
@@ -93,7 +204,7 @@ pub fn apply(f: &Filter, shader_dir: &str) -> (Vec<(String, String)>, Vec<String
             21 => shaders.push(format!("{shader_dir}/pixelart-21.glsl")),
             _ => {}
         }
-        if f.amount > 0 {
+        if f.amount > 0 || f.grain > 0 {
             shaders.push(format!("{shader_dir}/sharpen.glsl"));
         }
     }
@@ -103,10 +214,11 @@ pub fn apply(f: &Filter, shader_dir: &str) -> (Vec<(String, String)>, Vec<String
 /// glsl-shader-opts values for the sharpen shader.
 pub fn sharpen_opts(f: &Filter) -> String {
     format!(
-        "amount={:.2},sigma={:.2},threshold={:.4}",
+        "amount={:.2},sigma={:.2},threshold={:.4},grain={}",
         f.amount as f64 / 100.0,
         f.radius as f64 / 100.0,
-        f.threshold as f64 / 255.0
+        f.threshold as f64 / 255.0,
+        f.grain
     )
 }
 
@@ -129,6 +241,35 @@ mod tests {
     fn off_clears_shaders() {
         let (_, s) = apply(&Filter { on: false, kernel: 18, amount: 60, ..Default::default() }, "x");
         assert!(s.is_empty());
+    }
+
+    /// The ini list round-trips; a name loses the list's separators.
+    #[test]
+    fn preset_list_round_trips() {
+        let a = Preset { name: "A|b;c".into(), kernel: 18, amount: 400, radius: 60, threshold: 6, halo: 50, grain: 16 };
+        let back = parse_list(&format_list(&[a.clone(), p("B", 4, 0, 100, 0)]));
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0], Preset { name: "A/b/c".into(), ..a });
+        assert_eq!(Preset::parse("Old|4|60|100|0").unwrap().grain, 0);
+    }
+
+    #[test]
+    fn clone_names() {
+        let user = vec![p("Blade", 4, 0, 100, 0), p("Blade 2", 4, 0, 100, 0)];
+        assert_eq!(clone_name(&user, "Blade"), "Blade 3");
+        assert_eq!(clone_name(&user, "Blade 2"), "Blade 3");
+        assert_eq!(clone_name(&user, "Soften+Sharpen"), "Soften+Sharpen 2");
+        assert_eq!(new_name(&user), "Custom 1");
+    }
+
+    /// Antiring follows halo prevention; grain alone runs the shader.
+    #[test]
+    fn halo_and_grain_apply() {
+        let f = Filter { on: true, kernel: 4, halo: 50, grain: 10, ..Default::default() };
+        let (props, s) = apply(&f, "x");
+        assert!(props.iter().any(|(k, v)| k == "scale-antiring" && v == "0.50"));
+        assert_eq!(s, vec!["x/sharpen.glsl"]);
+        assert!(sharpen_opts(&f).ends_with("grain=10"));
     }
 }
 

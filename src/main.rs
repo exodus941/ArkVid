@@ -89,6 +89,14 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, W
 
 /// One open menu window. `area` is what shows on screen; a menu taller than the screen's
 /// work area shows part of itself, `scroll` px down its full height.
+/// The loop button: off, the whole file, or A to B (only with both points set).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum LoopMode {
+    Off,
+    All,
+    Ab,
+}
+
 /// The full window's state before picture-in-picture.
 #[derive(Clone, Copy)]
 struct PipBack {
@@ -224,6 +232,14 @@ const SUB_PANEL_W: f32 = 16.0 + SUB_COL_W + 24.0 + SUB_COL_W + 16.0;
 const FONT_ROWS: usize = 8;
 /// Where its first label line starts, so the label's capitals sit 16 px from the top.
 const SUB_TOP: f32 = 13.0;
+/// The Filters panel's kernel menu shows this many rows; the wheel scrolls it.
+const KERNEL_ROWS: usize = 8;
+/// How long Save shows its check after a press.
+const SAVED_CHECK: Duration = Duration::from_millis(2500);
+/// Help under the preset fields (ArkImage's, without its Enter line).
+const FILTER_NOTES: [&str; 1] = [
+    "Amount 0 turns sharpening off. Halo prevention and grain smoothing keep edges clean.",
+];
 
 /// How far one design px of drag moves each style number.
 fn sub_num_step(i: u8) -> f32 {
@@ -313,6 +329,8 @@ pub enum UserEv {
     InstallAnswer(bool),
     /// a snapshot's file, or why it failed
     Snapshot(Result<String, String>),
+    /// a file deleted from the bin (true: for good), or why not
+    Deleted(String, bool, Result<(), String>),
     /// Google Fonts' family list, or why it failed
     FontList(Result<Vec<gfonts::Family>, String>),
     /// one weight of a font family downloaded and installed, or why not
@@ -335,6 +353,8 @@ enum Open {
     Marker(usize),
     /// asks for the user's own OpenSubtitles key; the reason the built-in one failed
     SubKey,
+    /// "Delete this file?" (true: for good, not to the bin)
+    ConfirmDelete(bool),
     /// "Restore default settings?" with Restore and Cancel
     ConfirmRestore,
 }
@@ -421,6 +441,15 @@ struct App {
     /// the subtitle list's scroll in design px, and the most it can scroll
     sub_scroll: f32,
     sub_scroll_max: std::rc::Rc<std::cell::Cell<f32>>,
+    /// the Filters panel: the preset list's first row and the most it can scroll, the
+    /// kernel menu (open, first row), and the last row press, for a double click
+    filter_scroll: usize,
+    filter_scroll_max: std::rc::Rc<std::cell::Cell<usize>>,
+    kernels_open: bool,
+    kernel_first: usize,
+    filter_press: Option<(usize, Instant)>,
+    /// when Save was pressed: its check shows for 2.5 s
+    filter_saved_at: Option<Instant>,
     /// the subtitle style field being typed in (its text is `edit`)
     sub_edit: Option<Pw>,
     /// its value is still selected: the first key replaces it
@@ -438,6 +467,9 @@ struct App {
     pip_moved: bool,
     /// the video shape picture-in-picture keeps
     pip_aspect: f32,
+    /// the In and Out points, and what the loop button does
+    ab: (Option<f64>, Option<f64>),
+    loop_mode: LoopMode,
     /// the full window's video height when picture-in-picture began (elevation scale)
     pip_full_h: f32,
     /// the settings file as last seen (live bar style and subtitle look)
@@ -753,9 +785,10 @@ impl App {
             cached: f("demuxer-cache-time").unwrap_or(0.0),
             volume: f("volume").unwrap_or(100.0),
             mute: b("mute"),
-            looping: m.get("loop-file").as_deref() == Some("inf"),
-            ab_a: f("ab-loop-a"),
-            ab_b: f("ab-loop-b"),
+            looping: self.loop_mode != LoopMode::Off,
+            ab_a: self.ab.0,
+            ab_b: self.ab.1,
+            ab_loop: self.loop_mode == LoopMode::Ab,
             speed: f("speed").unwrap_or(1.0),
             hdr: self.side.hdr,
             crop: !self.side.crop.is_empty(),
@@ -873,7 +906,7 @@ impl App {
         if let Some(w) = self.window.clone() {
             overlay_win::square_corners(self.hwnd, false);
             w.set_decorations(true);
-            w.set_min_inner_size(Some(LogicalSize::new(1200.0, 540.0)));
+            w.set_min_inner_size(Some(LogicalSize::new(1240.0, 540.0)));
             w.set_minimized(false);
             // the window's own size first, then maximized or fullscreen over it
             if let Some((x, y, rw, rh)) = back.rect.filter(|_| !back.maximized && !back.fullscreen) {
@@ -1111,7 +1144,52 @@ impl App {
         }
     }
 
+    /// Set the In (A) or Out (B) point at the play head. B before A swaps them. Both
+    /// set: the loop goes to A-B. A play head outside A to B jumps to A.
+    fn set_point(&mut self, a: bool) {
+        if self.video.is_none() {
+            return;
+        }
+        let t = self.view.pos;
+        if a { self.ab.0 = Some(t) } else { self.ab.1 = Some(t) }
+        if let (Some(x), Some(y)) = self.ab {
+            if y < x {
+                self.ab = (Some(y), Some(x));
+            }
+        }
+        if let (Some(x), Some(y)) = self.ab {
+            self.loop_mode = LoopMode::Ab;
+            if t < x || t > y {
+                self.cmd(&["seek", &format!("{x}"), "absolute+exact"]);
+            }
+        }
+        self.apply_loop();
+        log(&format!("points {:?}, loop {:?}", self.ab, self.loop_mode));
+        self.osd(format!("{} point {}", if a { "In" } else { "Out" }, gfx::fmt_time(t)), false);
+    }
+
+    /// Tell mpv the loop: none, the whole file, or A to B.
+    fn apply_loop(&mut self) {
+        let ab = matches!((self.loop_mode, self.ab), (LoopMode::Ab, (Some(_), Some(_))));
+        if !ab && self.loop_mode == LoopMode::Ab {
+            self.loop_mode = LoopMode::Off;
+        }
+        self.set("loop-file", if self.loop_mode == LoopMode::All { "inf" } else { "no" });
+        let (a, b) = if ab { (format!("{}", self.ab.0.unwrap_or(0.0)), format!("{}", self.ab.1.unwrap_or(0.0))) } else { ("no".into(), "no".into()) };
+        self.set("ab-loop-a", &a);
+        self.set("ab-loop-b", &b);
+        self.place_bar(true);
+    }
+
     fn on_file_loaded(&mut self) {
+        // In and Out points belong to the file they were set on
+        if self.ab != (None, None) {
+            self.ab = (None, None);
+            if self.loop_mode == LoopMode::Ab {
+                self.loop_mode = LoopMode::Off;
+            }
+            self.apply_loop();
+        }
         self.forward();
         self.set("sub-delay", "0");
         self.no_reverse = None;
@@ -1140,6 +1218,11 @@ impl App {
             self.save_side();
         } else {
             self.side = Sidecar::default();
+        }
+        // the filter takes its preset's values as they are now
+        if let Some(i) = filters::index_of(&self.cfg.filter_presets, &self.side.filter) {
+            let on = self.side.filter.on;
+            self.side.filter = filters::all(&self.cfg.filter_presets).swap_remove(i).to_filter(on);
         }
         self.apply_all();
         let dur = self.getf("duration").unwrap_or(0.0);
@@ -1396,16 +1479,25 @@ impl App {
                     self.cmd(&["frame-step"]);
                 }
             }
+            // with A and B set: A-B, off, whole video, A-B; without: off and on
             Act::Loop => {
-                self.cmd(&["cycle-values", "loop-file", "inf", "no"]);
+                let both = self.ab.0.is_some() && self.ab.1.is_some();
+                self.loop_mode = match (self.loop_mode, both) {
+                    (LoopMode::Ab, _) => LoopMode::Off,
+                    (LoopMode::Off, _) => LoopMode::All,
+                    (LoopMode::All, true) => LoopMode::Ab,
+                    (LoopMode::All, false) => LoopMode::Off,
+                };
+                self.apply_loop();
                 // turned on while stopped on the last frame: start the loop
-                let on = self.mpv().get("loop-file").as_deref() == Some("inf");
-                if on && self.mpv().get("eof-reached").as_deref() == Some("yes") {
+                if self.loop_mode == LoopMode::All && self.mpv().get("eof-reached").as_deref() == Some("yes") {
                     self.cmd(&["seek", "0", "absolute"]);
                     self.set("pause", "no");
                 }
+                self.osd(match self.loop_mode { LoopMode::Off => "Loop off", LoopMode::All => "Loop on", LoopMode::Ab => "A-B loop" }, false);
             }
-            Act::Ab => self.cmd(&["ab-loop"]),
+            Act::PointA => self.set_point(true),
+            Act::PointB => self.set_point(false),
             Act::Snap => self.snapshot(),
             Act::Bars => self.black_bars(),
             Act::Hdr => {
@@ -1558,6 +1650,7 @@ impl App {
                 self.sub_commit();
             }
             self.sub_weights_open = false;
+            self.kernels_open = false;
             self.sub_drag = None;
             self.open = o;
             self.phover = None;
@@ -2039,13 +2132,16 @@ impl App {
             I::Mute => self.act(Act::Mute, false, 0.0),
             I::Snapshot => self.act(Act::Snap, false, 0.0),
             I::OnTop => self.act(Act::Top, false, 0.0),
+            I::Delete => self.ask_delete(false),
+            I::DeleteForGood => self.ask_delete(true),
             I::Pip => self.act(Act::Pip, false, 0.0),
             I::Playlist => self.toggle_drawer(),
             I::Fullscreen => self.toggle_fullscreen(),
             I::Updates => self.panel_click(Pw::CheckUpdates, 0.0),
             I::Install => self.panel_click(Pw::Install, 0.0),
             I::LoopToggle => self.act(Act::Loop, false, 0.0),
-            I::AbLoop => self.act(Act::Ab, false, 0.0),
+            I::AbLoop => self.act(Act::PointA, false, 0.0),
+            I::AbOut => self.act(Act::PointB, false, 0.0),
             I::Cutter => self.menu_panel(Act::Cut),
             I::Speed(i) => {
                 let sp = SPEED_STOPS[(i as usize).min(SPEED_STOPS.len() - 1)];
@@ -2111,6 +2207,12 @@ impl App {
         let changed: Vec<Pw> = [0u8, 1, 2, 6, 7, 8, 9, 10].into_iter().filter(|&i| self.sub_changed(i)).map(Pw::SubNum).collect();
         let sub_scroll = self.sub_scroll;
         let scroll_max = self.sub_scroll_max.clone();
+        let presets = self.cfg.filter_presets.clone();
+        let filter_scroll = self.filter_scroll;
+        let filter_max = self.filter_scroll_max.clone();
+        let kernels_open = self.kernels_open;
+        let kernel_first = self.kernel_first;
+        let save = if self.filter_saved_at.is_some() { panel::SaveState::Done } else if self.filter_dirty() { panel::SaveState::On } else { panel::SaveState::Off };
         let weights_open = self.sub_weights_open;
         let weights = self.font_weights();
         // the font menu: every name, or the matches of what is typed; FONT_ROWS of them
@@ -2141,6 +2243,16 @@ impl App {
                 ui.slider(Pw::SpeedSlider, "Speed", speed_stop(speed) as f32, 0.0, last, &format!("{speed:.2}\u{00D7}"), false);
                 ui.note(concat!("Hold ", ctrl!(), " 2\u{00D7} \u{00B7} +Shift 4\u{00D7} \u{00B7} +", alt!(), " 8\u{00D7}"), gfx::S500);
             })),
+            Open::ConfirmDelete(forever) => {
+                let name = self.video.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                (360.0, Box::new(move |ui: &mut Ui| {
+                    ui.header(if forever { "Delete this file for good?" } else if cfg!(target_os = "macos") { "Move this file to the Trash?" } else { "Move this file to the Recycle Bin?" }, None);
+                    ui.note(&name, gfx::S300);
+                    ui.note(if forever { "It cannot be brought back." } else if cfg!(target_os = "macos") { "You can put it back from the Trash." } else { "You can restore it from the Recycle Bin." }, gfx::S400);
+                    ui.gap(8.0);
+                    ui.buttons2((Pw::DeleteNo, "Cancel", false), (Pw::DeleteYes, "Delete", true));
+                }))
+            }
             Open::ConfirmRestore => (320.0, Box::new(move |ui: &mut Ui| {
                 ui.header("Restore default settings?", None);
                 ui.note("Every ArkVid setting goes back to its default.", gfx::S300);
@@ -2244,7 +2356,7 @@ impl App {
                 let ms = (sub_delay * 1000.0).round();
                 let now = if ms == 0.0 { "Sync: on time".to_string() } else if ms > 0.0 { format!("Sync: subtitles {ms:.0} ms later") } else { format!("Sync: subtitles {:.0} ms earlier", -ms) };
                 ui.label(&now);
-                ui.buttons2((Pw::SubSyncMinus, "< Earlier 50 ms", false), (Pw::SubSyncPlus, "Later 50 ms >", false));
+                ui.buttons2((Pw::SubSyncMinus, "Earlier 50 ms", false), (Pw::SubSyncPlus, "Later 50 ms", false));
                 ui.gap(8.0);
                 let mut rows: Vec<(Pw, String, String, bool)> = vec![(Pw::SubOff, "Off".into(), String::new(), sid == "no" || sid.is_empty())];
                 for (id, name, ext) in &tracks {
@@ -2309,20 +2421,65 @@ impl App {
                 ui.buttons2((Pw::ColorLut, "Load LUT\u{2026}", false), (Pw::ColorLutClear, "Clear LUT", false));
                 ui.button(Pw::ColorReset, "Reset", false);
             })),
-            Open::Act(Act::Filter) => (312.0, Box::new(move |ui: &mut Ui| {
+            Open::Act(Act::Filter) => (panel::FILTER_PANEL_W, Box::new(move |ui: &mut Ui| {
+                // ArkImage's Filters tab (2026-12-01): the preset list at the left, the
+                // selected preset's fields at the right; built-in presets are locked
                 let f = &side.filter;
                 ui.header("Filters", Some((Pw::FilterOn, f.on)));
-                let pi = filters::preset_index(f);
-                for (i, p) in filters::PRESETS.iter().enumerate() {
-                    ui.item(Pw::FilterPreset(i as u8), p.0, "", pi == Some(i));
+                let top = ui.y;
+                let sel = filters::index_of(&presets, f);
+                let locked = sel.is_none_or(filters::is_builtin);
+                let ed = |w: Pw| if sub_edit == Some(w) { Some(edit_text.as_str()) } else { None };
+                ui.sel_all = edit_fresh;
+                let lx = (16.0, 16.0 + panel::FILTER_LIST_W);
+                // the fields column starts with the preset name and Save (the user, 2026-12-01)
+                let name = sel.map(|i| if i < filters::builtin_count() { filters::builtins()[i].name.clone() } else { presets[i - filters::builtin_count()].name.clone() }).unwrap_or_default();
+                ui.column(lx.1 + 24.0, lx.1 + 24.0 + panel::FILTER_FIELDS_W);
+                ui.name_save_row("Preset name", &name, ed(Pw::FilterRename), locked, save);
+                ui.dim = locked;
+                let kr = ui.field_combo("Kernel", Pw::FilterKernel, filters::KERNELS[f.kernel as usize]);
+                let fields: [(&str, f32, f32, f32, String, &str); 5] = [
+                    ("Halo prevention", f.halo as f32, 0.0, filters::HALO_MAX as f32, f.halo.to_string(), "%"),
+                    ("Amount", f.amount as f32, 0.0, filters::AMOUNT_MAX as f32, format!("{:.2}", f.amount as f32 / 100.0), ""),
+                    ("Radius", f.radius as f32, filters::RADIUS_MIN as f32, filters::RADIUS_MAX as f32, format!("{:.2}", f.radius as f32 / 100.0), "px"),
+                    ("Threshold", f.threshold as f32, 0.0, filters::THRESHOLD_MAX as f32, f.threshold.to_string(), ""),
+                    ("Grain smoothing", f.grain as f32, 0.0, filters::GRAIN_MAX as f32, f.grain.to_string(), ""),
+                ];
+                for (i, (label, v, lo, hi, shown, unit)) in fields.iter().enumerate() {
+                    let id = Pw::FilterNum(i as u8);
+                    ui.field_slider(label, Pw::FilterSlider(i as u8), *v, *lo, *hi, (id, shown, unit, ed(id)));
                 }
-                ui.sep();
-                ui.note(&format!("Kernel: {}", filters::KERNELS[f.kernel as usize]), gfx::S300);
-                ui.buttons2((Pw::KernelPrev, "\u{2039} Previous", false), (Pw::KernelNext, "Next \u{203A}", false));
-                ui.slider(Pw::FilterSlider(0), "Sharpen", f.amount as f32, 0.0, 400.0, &format!("{:.2}", f.amount as f32 / 100.0), false);
-                ui.slider(Pw::FilterSlider(1), "Radius", f.radius as f32, 30.0, 300.0, &format!("{:.2}", f.radius as f32 / 100.0), false);
-                ui.slider(Pw::FilterSlider(2), "Threshold", f.threshold as f32, 0.0, 64.0, &format!("{}", f.threshold), false);
-                ui.item(Pw::FilterClamp, "Clamp ringing", "", f.clamp);
+                ui.dim = false;
+                ui.gap(4.0);
+                for n in FILTER_NOTES {
+                    ui.note_wrap(n, gfx::S500);
+                    ui.gap(8.0);
+                }
+                let bottom = ui.y - ui.d(8.0);
+
+                ui.y = top;
+                ui.column(lx.0, lx.1);
+                ui.button(Pw::FilterNew, "New Preset", false);
+                ui.gap(4.0);
+                let all = filters::all(&presets);
+                let nb = filters::builtin_count();
+                let mut rows = vec![panel::PresetRow::Header("Built-in")];
+                for (i, p) in all.iter().enumerate() {
+                    if i == nb {
+                        rows.push(panel::PresetRow::Header("Yours"));
+                    }
+                    rows.push(panel::PresetRow::Preset(i, &p.name, i < nb, sel == Some(i), None));
+                }
+                filter_max.set(ui.preset_list(&rows, filter_scroll, bottom));
+                ui.y = bottom;
+                ui.tail = 0.0;
+
+                // the kernel menu last: it draws over the fields and wins the clicks
+                if kernels_open && !locked {
+                    let n = filters::KERNELS.len() - 1;
+                    let rows: Vec<(Pw, String, bool)> = (1..=n).skip(kernel_first).take(KERNEL_ROWS).map(|k| (Pw::FilterKernelPick(k as u8), filters::KERNELS[k].to_string(), k == f.kernel as usize)).collect();
+                    ui.dropdown_scrolled(kr, &rows, n, kernel_first);
+                }
             })),
             Open::Act(Act::Markers) => (296.0, Box::new(move |ui: &mut Ui| {
                 ui.header("Markers", None);
@@ -2355,11 +2512,12 @@ impl App {
             Open::Marker(i) => self.bar.rect_of(Act::Marker(i)),
             Open::SubKey => self.bar.rect_of(Act::Sub),
             Open::ConfirmRestore => self.bar.rect_of(Act::Style),
+            Open::ConfirmDelete(_) => None,
         };
         let bar_top = self.size.1 as f32 - self.bar.height_px() as f32;
         let cx = anchor.map(|r| r.left() + r.width() / 2.0).unwrap_or(self.size.0 as f32 / 2.0);
         let (pw, ph) = (pm.width() as f32, pm.height() as f32);
-        let x = (cx - pw / 2.0).clamp(8.0 * s, (self.size.0 as f32 - pw - 8.0 * s).max(0.0));
+        let x = (cx - pw / 2.0).clamp(8.0 * s, (self.size.0 as f32 - pw - 8.0 * s).max(8.0 * s));
         let y = (bar_top - ph - 8.0 * s).max(8.0 * s);
         let o = &mut self.ov[PANEL as usize];
         o.set_visible(true);
@@ -2375,6 +2533,69 @@ impl App {
 
     /// The subtitle style's number fields: 0 size, 1 leading, 2 tracking, 3 hue,
     /// 4 saturation, 5 brightness.
+    /// Del or Shift+Del: pause, then ask before deleting the playing file.
+    fn ask_delete(&mut self, forever: bool) {
+        if self.video.is_none() || self.pip.is_some() {
+            return;
+        }
+        self.close_menu();
+        self.set("pause", "yes");
+        self.open_panel(Some(Open::ConfirmDelete(forever)));
+    }
+
+    /// Delete the playing file (to the bin, or for good) with its sidecar. The player
+    /// lets go of it first: the next file plays, or playback stops. A thread retries for
+    /// 3 s while Windows still holds the file open.
+    fn delete_playing(&mut self, forever: bool) {
+        let Some(path) = self.video.clone() else { return };
+        let p = path.to_string_lossy().to_string();
+        let side = sidecar::beside(&path);
+        let idx = self.pl.items.iter().position(|e| e.path == p);
+        let has_next = self.pl.next().is_some_and(|n| n.path != p);
+        if has_next {
+            let e = self.pl.advance();
+            self.play_entry(e);
+        } else {
+            self.cmd(&["stop"]);
+            self.video = None;
+            self.pl.now = None;
+        }
+        if let Some(i) = idx {
+            self.pl.sel = [i].into_iter().collect();
+            self.pl.remove_selected();
+            self.sync_next();
+        }
+        self.side_saved = None;
+        self.ddirty = true;
+        log(&format!("delete {} ({})", p, if forever { "for good" } else { "to the bin" }));
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let gone = |f: &Path| -> Result<(), String> {
+                if !f.exists() {
+                    return Ok(());
+                }
+                if forever {
+                    std::fs::remove_file(f).map_err(|e| e.to_string())
+                } else {
+                    overlay_win::trash(&f.to_string_lossy())
+                }
+            };
+            let mut r = Err(String::new());
+            for _ in 0..30 {
+                r = gone(&path);
+                if r.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if r.is_ok() {
+                let _ = gone(&side);
+            }
+            log(&format!("delete result: {r:?}"));
+            let _ = proxy.send_event(UserEv::Deleted(p, forever, r));
+        });
+    }
+
     /// Every app setting back to its default (Config::restored), applied at once.
     /// Once a second: when another window saved the settings file, take its bar style
     /// and subtitle look at once (the user's choice: those two follow live). Other
@@ -2418,6 +2639,98 @@ impl App {
             self.sub_override_follow();
             self.pdirty = true;
             log("settings: subtitle look from another window");
+        }
+        // presets are shared: another window's new, changed or deleted preset shows here,
+        // and this file follows its preset's new values
+        if differs("filter_presets") {
+            self.cfg.filter_presets = disk.filter_presets.clone();
+            self.cfg.keep_presets();
+            self.cfg.adopt(&disk, &["filter_presets"]);
+            self.filter_follow_preset();
+            self.pdirty = true;
+            log("settings: filter presets from another window");
+        }
+    }
+
+    /// The file uses preset `i` (among all presets), with the filter on.
+    fn filter_select(&mut self, i: usize) {
+        let Some(p) = filters::all(&self.cfg.filter_presets).into_iter().nth(i) else { return };
+        self.side.filter = p.to_filter(true);
+        self.apply_shaders();
+        self.save_side();
+        self.pdirty = true;
+    }
+
+    /// The selected preset's place among the user's own, when it is one.
+    fn filter_user(&self) -> Option<usize> {
+        filters::index_of(&self.cfg.filter_presets, &self.side.filter)?.checked_sub(filters::builtin_count())
+    }
+
+    /// Set field `i` of the selected user preset (0 halo, 1 amount, 2 radius, 3 threshold,
+    /// 4 grain, 5 kernel), in stored units; the file follows. A built-in stays as it is.
+    fn filter_set(&mut self, i: u8, v: i64) {
+        let Some(u) = self.filter_user() else { return };
+        let p = &mut self.cfg.filter_presets[u];
+        match i {
+            0 => p.halo = v.clamp(0, filters::HALO_MAX as i64) as u8,
+            1 => p.amount = v.clamp(0, filters::AMOUNT_MAX as i64) as u16,
+            2 => p.radius = v.clamp(filters::RADIUS_MIN as i64, filters::RADIUS_MAX as i64) as u16,
+            3 => p.threshold = v.clamp(0, filters::THRESHOLD_MAX as i64) as u8,
+            4 => p.grain = v.clamp(0, filters::GRAIN_MAX as i64) as u8,
+            _ => p.kernel = v.clamp(1, filters::KERNELS.len() as i64 - 1) as u8,
+        }
+        self.side.filter = p.to_filter(true);
+        self.apply_shaders();
+        if i == 5 {
+            self.save_side();
+        }
+        self.pdirty = true;
+    }
+
+    /// Unsaved preset changes: values or a name since the last save, or a name being typed.
+    fn filter_dirty(&self) -> bool {
+        let typed = self.sub_edit == Some(Pw::FilterRename) && self.edit.as_deref().map(filters::clean).is_some_and(|t| !t.is_empty() && t != self.side.filter.preset);
+        self.filter_user().is_some() && (typed || self.cfg.presets_changed())
+    }
+
+    /// Save a new or deleted preset at once. Unsaved edits of another preset go with it.
+    fn filter_save_now(&mut self) {
+        self.cfg.keep_presets();
+        self.cfg.save();
+    }
+
+    /// Start typing a new name for the selected user preset, its name selected.
+    fn filter_rename_start(&mut self) {
+        if self.filter_user().is_none() {
+            return;
+        }
+        self.sub_edit = Some(Pw::FilterRename);
+        self.edit = Some(self.side.filter.preset.clone());
+        self.edit_fresh = true;
+        self.pdirty = true;
+    }
+
+    /// Rename the selected user preset; an empty or taken name keeps the old one.
+    fn filter_rename(&mut self, t: &str) {
+        let Some(u) = self.filter_user() else { return };
+        let name = filters::clean(t);
+        if name.is_empty() || filters::all(&self.cfg.filter_presets).iter().enumerate().any(|(j, p)| p.name == name && j != filters::builtin_count() + u) {
+            return;
+        }
+        self.cfg.filter_presets[u].name = name.clone();
+        self.side.filter.preset = name;
+        self.save_side();
+    }
+
+    /// The file's filter takes its preset's current values, when the preset exists.
+    fn filter_follow_preset(&mut self) {
+        let f = &self.side.filter;
+        let Some(i) = filters::index_of(&self.cfg.filter_presets, f) else { return };
+        let p = filters::all(&self.cfg.filter_presets).swap_remove(i);
+        let nf = p.to_filter(f.on);
+        if nf != *f {
+            self.side.filter = nf;
+            self.apply_shaders();
         }
     }
 
@@ -2548,6 +2861,21 @@ impl App {
     fn sub_commit(&mut self) {
         let (Some(w), Some(t)) = (self.sub_edit.take(), self.edit.take()) else { return };
         match w {
+            Pw::FilterNum(i) => {
+                if let Ok(v) = t.trim().parse::<f32>() {
+                    // amount and radius are typed as 0.60, stored in hundredths
+                    let v = if i == 1 || i == 2 { v * 100.0 } else { v };
+                    self.filter_set(i, v.round() as i64);
+                    self.save_side();
+                }
+                self.pdirty = true;
+                return;
+            }
+            Pw::FilterRename => {
+                self.filter_rename(&t);
+                self.pdirty = true;
+                return;
+            }
             Pw::SubNum(i) => {
                 if let Ok(v) = t.trim().parse::<f32>() {
                     self.set_sub_num(i, v);
@@ -2785,6 +3113,12 @@ impl App {
             Pw::SubSlider(_) => self.panel_slide(w, x),
             Pw::SubNum(_) => {}
             Pw::RestoreAsk => self.open_panel(Some(Open::ConfirmRestore)),
+            Pw::DeleteNo => self.open_panel(None),
+            Pw::DeleteYes => {
+                let forever = matches!(self.open, Some(Open::ConfirmDelete(true)));
+                self.open_panel(None);
+                self.delete_playing(forever);
+            }
             Pw::RestoreNo => self.open_panel(Some(Open::Act(Act::Style))),
             Pw::RestoreYes => {
                 self.open_panel(None);
@@ -2854,26 +3188,82 @@ impl App {
                 self.side.filter.on = !self.side.filter.on;
                 self.apply_shaders();
             }
-            Pw::FilterPreset(i) => {
-                let p = filters::PRESETS[i as usize];
-                let f = &mut self.side.filter;
-                f.on = true;
-                f.kernel = p.1;
-                f.amount = p.2;
-                f.radius = p.3;
-                f.threshold = p.4;
-                self.apply_shaders();
+            Pw::FilterRow(i) => {
+                // a second press within 500 ms renames the user's own preset
+                let now = Instant::now();
+                let again = matches!(self.filter_press, Some((j, t)) if j == i && now.duration_since(t) < Duration::from_millis(500));
+                self.filter_press = Some((i, now));
+                self.filter_select(i);
+                if again && !filters::is_builtin(i) {
+                    self.filter_rename_start();
+                }
             }
-            Pw::KernelPrev | Pw::KernelNext => {
-                let k = self.side.filter.kernel as i32 + if w == Pw::KernelNext { 1 } else { -1 };
-                self.side.filter.kernel = ((k - 1).rem_euclid(21) + 1) as u8;
-                self.side.filter.on = true;
-                self.apply_shaders();
+            Pw::FilterNew | Pw::FilterClone(_) => {
+                let all = filters::all(&self.cfg.filter_presets);
+                let p = match w {
+                    Pw::FilterClone(i) => filters::Preset { name: filters::clone_name(&self.cfg.filter_presets, &all[i].name), ..all[i].clone() },
+                    _ => filters::Preset { name: filters::new_name(&self.cfg.filter_presets), ..all[0].clone() },
+                };
+                self.cfg.filter_presets.push(p);
+                self.filter_save_now();
+                self.filter_select(filters::builtin_count() + self.cfg.filter_presets.len() - 1);
+                // the new row is last: the list shows its end
+                self.filter_scroll = usize::MAX;
+                self.filter_rename_start();
             }
-            Pw::FilterClamp => {
-                self.side.filter.clamp = !self.side.filter.clamp;
-                self.apply_shaders();
+            Pw::FilterDelete(i) => {
+                let Some(u) = i.checked_sub(filters::builtin_count()) else { return };
+                if u >= self.cfg.filter_presets.len() {
+                    return;
+                }
+                let name = self.cfg.filter_presets.remove(u).name;
+                self.filter_save_now();
+                // a file on the deleted preset takes the row above it
+                if self.side.filter.preset == name {
+                    self.filter_select(i - 1);
+                }
             }
+            Pw::FilterKernel => {
+                self.kernels_open = !self.kernels_open;
+                // the menu opens with the kernel in use in its middle
+                let n = filters::KERNELS.len() - 1;
+                self.kernel_first = (self.side.filter.kernel as usize - 1).saturating_sub(KERNEL_ROWS / 2).min(n - KERNEL_ROWS);
+            }
+            Pw::FilterKernelPick(k) => {
+                self.kernels_open = false;
+                self.filter_set(5, k as i64);
+            }
+            Pw::FilterNum(i) => {
+                let f = &self.side.filter;
+                self.sub_edit = Some(w);
+                self.edit = Some(match i {
+                    0 => f.halo.to_string(),
+                    1 => format!("{:.2}", f.amount as f32 / 100.0),
+                    2 => format!("{:.2}", f.radius as f32 / 100.0),
+                    3 => f.threshold.to_string(),
+                    _ => f.grain.to_string(),
+                });
+                self.edit_fresh = true;
+            }
+            Pw::FilterRename => {
+                if self.sub_edit != Some(Pw::FilterRename) {
+                    self.filter_rename_start();
+                }
+            }
+            Pw::FilterSave => {
+                if self.sub_edit == Some(Pw::FilterRename) {
+                    self.sub_commit();
+                }
+                if !self.filter_dirty() {
+                    return;
+                }
+                self.cfg.keep_presets();
+                self.cfg.save();
+                self.save_side();
+                // the button shows a check for 2.5 s
+                self.filter_saved_at = Some(Instant::now());
+            }
+            Pw::FilterList => {}
             Pw::MarkerName => {
                 if self.edit.is_none() {
                     self.edit = Some(String::new());
@@ -2998,15 +3388,7 @@ impl App {
                 self.apply_sub_style_live();
                 return;
             }
-            Pw::FilterSlider(i) => {
-                let f = &mut self.side.filter;
-                f.on = true;
-                match i {
-                    0 => f.amount = v as u16,
-                    1 => f.radius = v as u16,
-                    _ => f.threshold = v as u8,
-                }
-            }
+            Pw::FilterSlider(i) => self.filter_set(i, v as i64),
             _ => {}
         }
         self.apply_shaders();
@@ -3334,7 +3716,7 @@ impl App {
                         let n = if m.name.is_empty() { "Marker".to_string() } else { m.name.clone() };
                         format!("{n} \u{00B7} {}", gfx::fmt_time(m.t))
                     }).unwrap_or_default(),
-                    _ => a.name().to_string(),
+                    _ => a.tip(),
                 };
                 let top = self.size.1 as f32 - self.bar.height_px() as f32;
                 Some((name, Some((self.tip_cursor.0, top + self.tip_cursor.1))))
@@ -3376,7 +3758,7 @@ impl App {
             Some((cx, cy)) => tip_spot(cx, cy, pw, ph, ww, s),
             None => (ww / 2.0 - pw / 2.0, 24.0 * s),
         };
-        let x = x.clamp(8.0 * s, (ww - pw - 8.0 * s).max(0.0));
+        let x = x.clamp(8.0 * s, (ww - pw - 8.0 * s).max(8.0 * s));
         let y = y.clamp(0.0, (wh - ph).max(0.0));
         let key = Some((text.clone(), x.round() as i32, y.round() as i32));
         if key == self.tip_shown {
@@ -3540,6 +3922,10 @@ impl App {
                     self.sub_weights_open = false;
                     self.pdirty = true;
                 }
+                if self.kernels_open && !matches!(hit.map(|h| h.w), Some(Pw::FilterKernel | Pw::FilterKernelPick(_) | Pw::Menu(u16::MAX))) {
+                    self.kernels_open = false;
+                    self.pdirty = true;
+                }
                 if let Some(h) = hit {
                     if h.slide.is_some() {
                         self.pdrag = Some(h.w);
@@ -3569,13 +3955,29 @@ impl App {
                 if let Some(w) = self.pdrag.take() {
                     if matches!(w, Pw::SubSlider(_)) {
                         self.cfg.save();
+                    } else if matches!(w, Pw::FilterSlider(_)) {
+                        // the preset waits for Save; the video keeps it now
+                        self.save_side();
                     } else {
                         self.save_side();
                     }
                 }
             }
             Kind::Wheel(d) => {
-                if self.sub_edit == Some(Pw::SubFont) {
+                if self.kernels_open {
+                    let max = filters::KERNELS.len() - 1 - KERNEL_ROWS;
+                    let n = (d.abs().round().max(1.0)) as usize;
+                    self.kernel_first = if d > 0.0 { self.kernel_first.saturating_sub(n) } else { (self.kernel_first + n).min(max) };
+                    self.phover = None;
+                    self.pdirty = true;
+                } else if self.open == Some(Open::Act(Act::Filter)) {
+                    let max = self.filter_scroll_max.get();
+                    let n = (d.abs().round().max(1.0)) as usize;
+                    let at = self.filter_scroll.min(max);
+                    self.filter_scroll = if d > 0.0 { at.saturating_sub(n) } else { (at + n).min(max) };
+                    self.phover = None;
+                    self.pdirty = true;
+                } else if self.sub_edit == Some(Pw::SubFont) {
                     let n = (d.abs().round().max(1.0)) as usize;
                     self.font_scroll = if d > 0.0 { self.font_scroll.min(self.font_scroll_max.get()).saturating_sub(n) } else { (self.font_scroll + n).min(self.font_scroll_max.get()) };
                     self.phover = None;
@@ -3748,6 +4150,11 @@ impl App {
             return;
         }
         // Esc closes the weight menu first
+        if matches!(key, Key::Named(NamedKey::Escape)) && self.kernels_open {
+            self.kernels_open = false;
+            self.pdirty = true;
+            return;
+        }
         if matches!(key, Key::Named(NamedKey::Escape)) && self.sub_weights_open {
             self.sub_weights_open = false;
             self.pdirty = true;
@@ -3777,7 +4184,7 @@ impl App {
                     }
                     self.edit_fresh = false;
                 }
-                Key::Named(NamedKey::Space) if self.sub_edit == Some(Pw::SubFont) => {
+                Key::Named(NamedKey::Space) if matches!(self.sub_edit, Some(Pw::SubFont | Pw::FilterRename)) => {
                     if let Some(e) = &mut self.edit {
                         e.push(' ');
                     }
@@ -3800,7 +4207,7 @@ impl App {
                     }
                     // numbers take digits, a dot and a minus; the hex field hex digits
                     let ok = match self.sub_edit {
-                        Some(Pw::SubFont) => true,
+                        Some(Pw::SubFont | Pw::FilterRename) => true,
                         Some(Pw::SubHex) => c.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '#'),
                         _ => c.chars().all(|ch| ch.is_ascii_digit() || ch == '.' || ch == '-'),
                     };
@@ -3884,6 +4291,8 @@ impl App {
                 self.sync_next();
                 self.ddirty = true;
             }
+            // Del: the playing file to the bin; Shift+Del: for good. Both ask first.
+            Key::Named(NamedKey::Delete) => self.ask_delete(self.mods.shift_key()),
             // Esc closes what is open first (a panel, the drawer, fullscreen); with nothing
             // open, it opens files
             Key::Named(NamedKey::Escape) => {
@@ -3920,8 +4329,21 @@ impl App {
                 (",", false) => self.act(Act::FPrev, false, 0.0),
                 (".", false) => self.act(Act::FNext, false, 0.0),
                 ("m", false) => self.act(Act::Mute, false, 0.0),
-                ("l", false) => self.act(Act::Ab, false, 0.0),
+                ("l", false) => self.act(Act::Loop, false, 0.0),
+                ("i", false) => self.act(Act::PointA, false, 0.0),
+                ("o", false) => self.act(Act::PointB, false, 0.0),
                 ("s", false) => self.act(Act::Snap, false, 0.0),
+                ("k", false) if self.mods.shift_key() => self.act(Act::Markers, false, 0.0),
+                ("x", false) => self.act(Act::Stop, false, 0.0),
+                ("e", false) => self.act(Act::Cut, false, 0.0),
+                ("c", false) => self.act(Act::Sub, false, 0.0),
+                ("z", false) => self.act(Act::Zoom, false, 0.0),
+                ("b", false) => self.act(Act::Bars, false, 0.0),
+                ("h", false) => self.act(Act::Hdr, false, 0.0),
+                ("g", false) => self.act(Act::Color, false, 0.0),
+                ("v", false) => self.act(Act::Filter, false, 0.0),
+                ("d", false) => self.act(Act::Time, false, 0.0),
+                ("u", false) => self.act(Act::Pip, false, 0.0),
                 ("k", false) => {
                     let t = self.view.pos;
                     self.add_marker(t, false);
@@ -3975,7 +4397,7 @@ impl ApplicationHandler<UserEv> for App {
             .with_inner_size(LogicalSize::new(1280.0, 720.0))
             // always opens maximized; 1280x720 is the size it restores to
             .with_maximized(true)
-            .with_min_inner_size(LogicalSize::new(1200.0, 540.0)) // the Panel bar needs 1200 px (ui::fit_tests)
+            .with_min_inner_size(LogicalSize::new(1240.0, 540.0)) // the Panel bar needs 1240 px (ui::fit_tests)
             .with_window_level(if self.cfg.always_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
         #[cfg(windows)]
         {
@@ -4163,6 +4585,15 @@ impl ApplicationHandler<UserEv> for App {
             }
             UserEv::Wake => {}
             UserEv::Snapshot(Ok(p)) => self.toast(format!("Snapshot saved to {p}")),
+            UserEv::Deleted(p, forever, r) => {
+                let name = Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(p.clone());
+                match r {
+                    Ok(()) if forever => self.osd(format!("Deleted {name}"), false),
+                    Ok(()) if cfg!(target_os = "macos") => self.osd(format!("Moved {name} to the Trash"), false),
+                    Ok(()) => self.osd(format!("Moved {name} to the Recycle Bin"), false),
+                    Err(e) => self.toast(errors::plain("Could not delete the file", &e)),
+                }
+            }
             UserEv::Snapshot(Err(e)) => self.toast(errors::plain("Snapshot failed", &e)),
             // the first files Finder sends play here (they launched this window); later
             // ones open a new window each, as Explorer does (mac-handoff.md, item 12)
@@ -4572,6 +5003,19 @@ impl ApplicationHandler<UserEv> for App {
             let playing = self.guard.is_some() && self.video.is_some() && !self.view.paused;
             now + Duration::from_millis(if playing { 250 } else { 500 })
         };
+        if let Some(t) = self.filter_saved_at {
+            if t.elapsed() >= SAVED_CHECK {
+                self.filter_saved_at = None;
+                self.pdirty = true;
+                if self.open.is_some() {
+                    self.build_panel();
+                }
+            }
+        }
+        let next = match self.filter_saved_at {
+            Some(t) => next.min(t + SAVED_CHECK),
+            None => next,
+        };
         el.set_control_flow(ControlFlow::WaitUntil(next.max(now + Duration::from_millis(4))));
     }
 }
@@ -4611,6 +5055,9 @@ impl App {
             Some("arkvid-keypress") => match a.get(1).map(String::as_str) {
                 Some("tab") => self.key(&Key::Named(NamedKey::Tab)),
                 Some("esc") => self.key(&Key::Named(NamedKey::Escape)),
+                Some("del") => self.key(&Key::Named(NamedKey::Delete)),
+                Some("enter") => self.key(&Key::Named(NamedKey::Enter)),
+                Some("space") => self.key(&Key::Named(NamedKey::Space)),
                 Some(c) => self.key(&Key::Character(c.into())),
                 None => {}
             },
@@ -5022,6 +5469,12 @@ fn main() {
         pcursor: (0.0, 0.0),
         sub_scroll: 0.0,
         sub_scroll_max: Default::default(),
+        filter_scroll: 0,
+        filter_scroll_max: Default::default(),
+        kernels_open: false,
+        kernel_first: 0,
+        filter_press: None,
+        filter_saved_at: None,
         sub_edit: None,
         edit_fresh: false,
         sub_hsb: None,
@@ -5032,6 +5485,8 @@ fn main() {
         pip_moved: false,
         pip_press: None,
         pip_aspect: 0.0,
+        ab: (None, None),
+        loop_mode: LoopMode::Off,
         pip_full_h: 0.0,
         cfg_check: Instant::now(),
         cfg_mtime: None,

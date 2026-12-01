@@ -36,11 +36,23 @@ pub enum Pw {
     ColorLutClear,
     ColorReset,
     FilterOn,
-    FilterPreset(u8),
-    KernelPrev,
-    KernelNext,
+    /// the preset list (index among all presets): select, clone, delete one
+    FilterRow(usize),
+    FilterClone(usize),
+    FilterDelete(usize),
+    FilterNew,
+    /// the kernel field opens its menu; a row of the menu picks a kernel
+    FilterKernel,
+    FilterKernelPick(u8),
+    /// preset fields: 0 halo prevention, 1 amount, 2 radius, 3 threshold, 4 grain
     FilterSlider(u8),
-    FilterClamp,
+    FilterNum(u8),
+    /// the selected preset's name, being typed
+    FilterRename,
+    /// the preset list's box, for the wheel
+    FilterList,
+    /// commit the name being typed and save the preset
+    FilterSave,
     MarkerName,
     MarkerSave,
     MarkerDelete,
@@ -64,6 +76,9 @@ pub enum Pw {
     RestoreAsk,
     RestoreYes,
     RestoreNo,
+    /// "Delete this file?": Delete and Cancel
+    DeleteYes,
+    DeleteNo,
     SubOverride,
 }
 
@@ -96,7 +111,34 @@ pub struct Ui<'a> {
     pub sel_all: bool,
     /// number fields whose value differs from its default: they show a reset button on hover
     pub changed: Vec<Pw>,
+    /// controls drawn greyed and without targets (a built-in filter preset's fields)
+    pub dim: bool,
 }
+
+/// The Filters panel's Save button: greyed with nothing to save, live, or showing its
+/// check after a press.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SaveState {
+    Off,
+    On,
+    Done,
+}
+
+/// One row of the Filters panel's preset list.
+pub enum PresetRow<'a> {
+    /// "Built-in" or "Yours"
+    Header(&'a str),
+    /// index among all presets, name, built-in, selected, the name being typed
+    Preset(usize, &'a str, bool, bool, Option<&'a str>),
+}
+
+/// The Filters panel: the list column, the gap, the fields column.
+pub const FILTER_LIST_W: f32 = 216.0;
+pub const FILTER_FIELDS_W: f32 = 344.0;
+pub const FILTER_PANEL_W: f32 = PAD + FILTER_LIST_W + 24.0 + FILTER_FIELDS_W + PAD;
+/// A field row's label column, and its value box.
+const FIELD_LABEL_W: f32 = 112.0;
+const FIELD_VALUE_W: f32 = 72.0;
 
 /// Side padding, and the gap between stacked controls (4 px read as crammed).
 const PAD: f32 = 16.0;
@@ -338,8 +380,56 @@ impl<'a> Ui<'a> {
             let bg = if primary { mix(ACCENT_FILL, 0x0099D9, hot) } else { mix(PANEL2, S600, hot) };
             rrect(pm, r, self.s * 6.0, &paint(bg, 1.0));
         }
+        // the 14 px icon and the label, centred together, 6 px apart
         let tw = self.tw(label, 13.0, Face::Medium);
-        self.text(label, 13.0, Face::Medium, r.left() + (r.width() - tw) / 2.0, r.top() + self.d(21.0), S100);
+        let icon = button_icon(label);
+        let (iw, gap) = if icon.is_some() { (self.d(14.0), self.d(6.0)) } else { (0.0, 0.0) };
+        let x = r.left() + (r.width() - tw - iw - gap) / 2.0;
+        let after = icon.is_some_and(|i| i.1);
+        let lx = if after { x } else { x + iw + gap };
+        self.text(label, 13.0, Face::Medium, lx, r.top() + self.d(21.0), S100);
+        if let (Some((svg, _)), Some(pm)) = (icon, self.pm.as_mut()) {
+            let cx = if after { x + tw + gap + iw / 2.0 } else { x + iw / 2.0 };
+            self.icons.draw(pm, svg, S100, iw, cx, r.top() + r.height() / 2.0);
+        }
+    }
+
+    /// Filters: the preset's name and a Save button on the header row, between the
+    /// fields column's left edge and the switch. Built-in presets show both greyed.
+    pub fn name_save_row(&mut self, label: &str, name: &str, editing: Option<&str>, locked: bool, save: SaveState) {
+        // label, the name field, and Save in the value boxes' column, 12 px apart
+        self.dim = locked;
+        self.row_label(label);
+        let (x0, x1, y) = (self.x0() + self.d(FIELD_LABEL_W), self.x1(), self.y);
+        let h = self.d(CONTROL_H);
+        let bw = self.d(FIELD_VALUE_W);
+        let fr = rect(x0, y, x1 - bw - self.d(12.0) - x0, h);
+        let br = rect(x1 - bw, y, bw, h);
+        self.y += h + self.d(GAP);
+        self.tail = self.d(GAP);
+        self.dim_box(Pw::FilterRename, fr, name, "", editing);
+        self.dim = false;
+        if save == SaveState::Done {
+            // pressed: the check alone, centred, for 2.5 s; no target
+            let iw = self.d(16.0);
+            if let Some(pm) = self.pm.as_mut() {
+                rrect(pm, br, self.s * 6.0, &paint(ACCENT_FILL, 1.0));
+                self.icons.draw(pm, CIRCLE_CHECK_ICON, S100, iw, br.left() + bw / 2.0, y + h / 2.0);
+            }
+        } else if locked || save == SaveState::Off {
+            if let Some(pm) = self.pm.as_mut() {
+                rrect(pm, br, self.s * 6.0, &paint(PANEL2, 1.0));
+            }
+            let tw = self.tw("Save", 13.0, Face::Medium);
+            let (iw, gap) = (self.d(14.0), self.d(6.0));
+            let x = br.left() + (bw - tw - iw - gap) / 2.0;
+            if let Some(pm) = self.pm.as_mut() {
+                self.icons.draw(pm, FLOPPY_ICON, S500, iw, x + iw / 2.0, y + h / 2.0);
+            }
+            self.text("Save", 13.0, Face::Medium, x + iw + gap, y + self.d(21.0), S500);
+        } else {
+            self.button_at(Pw::FilterSave, "Save", true, br);
+        }
     }
 
     /// A one-line text field with a caret when focused.
@@ -364,6 +454,219 @@ impl<'a> Ui<'a> {
         }
         self.y += h + self.d(GAP);
         self.tail = self.d(GAP);
+    }
+
+    // ------------------------------------------------- the Filters panel
+
+    /// Lines of small muted text, wrapped to the column.
+    pub fn note_wrap(&mut self, t: &str, c: u32) {
+        let (x0, x1) = (self.x0(), self.x1());
+        let px = self.d(12.0);
+        let mut line = String::new();
+        let mut lines = Vec::new();
+        for w in t.split(' ') {
+            let try_ = if line.is_empty() { w.to_string() } else { format!("{line} {w}") };
+            if !line.is_empty() && self.fonts.width(&try_, px, Face::Ui) > x1 - x0 {
+                lines.push(std::mem::replace(&mut line, w.to_string()));
+            } else {
+                line = try_;
+            }
+        }
+        lines.push(line);
+        for l in lines {
+            let y = self.y;
+            self.text(&l, 12.0, Face::Ui, x0, y + self.d(12.0), c);
+            self.y += self.d(16.0);
+        }
+        self.tail = 0.0;
+    }
+
+    /// A label at the left of a field row, level with a 32 px control.
+    fn row_label(&mut self, t: &str) {
+        let (x0, y) = (self.x0(), self.y);
+        let c = if self.dim { S500 } else { S300 };
+        let t = self.fonts.fit(t, self.d(13.0), Face::Ui, self.d(FIELD_LABEL_W - 8.0));
+        self.text(&t, 13.0, Face::Ui, x0, y + self.d(21.0), c);
+    }
+
+    /// Label, then a menu field filling the row. Returns the field.
+    pub fn field_combo(&mut self, label: &str, id: Pw, value: &str) -> Rect {
+        self.row_label(label);
+        let (x0, x1, y) = (self.x0() + self.d(FIELD_LABEL_W), self.x1(), self.y);
+        let r = rect(x0, y, x1 - x0, self.d(CONTROL_H));
+        self.dim_box(id, r, value, "\u{25BE}", None);
+        self.y += self.d(CONTROL_H + GAP);
+        self.tail = self.d(GAP);
+        r
+    }
+
+    /// Label, slider, value box. The handle stays inside its track at both ends
+    /// (ArkImage's slider); the track ends 12 px from the box.
+    pub fn field_slider(&mut self, label: &str, id: Pw, value: f32, min: f32, max: f32, field: (Pw, &str, &str, Option<&str>)) {
+        self.row_label(label);
+        let (x0, x1, y) = (self.x0() + self.d(FIELD_LABEL_W), self.x1(), self.y);
+        let h = self.d(CONTROL_H);
+        let vw = self.d(FIELD_VALUE_W);
+        let tx1 = x1 - vw - self.d(12.0);
+        let cy = y + h / 2.0;
+        let th = self.d(4.0);
+        let kr = self.s * 8.0;
+        let track = rect(x0, cy - th / 2.0, tx1 - x0, th);
+        // the handle's centre runs from x0 + kr to tx1 - kr: the drag maps over that run
+        let run = rect(x0 + kr, track.top(), (tx1 - x0 - 2.0 * kr).max(1.0), th);
+        if !self.dim {
+            self.hits.push(PHit { w: id, r: rect(x0, y, tx1 - x0, h), slide: Some((min, max, run)) });
+        }
+        let f = ((value - min) / (max - min)).clamp(0.0, 1.0);
+        let vx = run.left() + run.width() * f;
+        let hot = if self.dim { 0.0 } else { self.hot(id) };
+        if let Some(pm) = self.pm.as_mut() {
+            rrect(pm, track, th, &paint(S600, 1.0));
+            if self.dim {
+                rrect(pm, rect(x0, track.top(), vx - x0, th), th, &paint(S500, 1.0));
+                rrect(pm, rect(vx - kr, cy - kr, kr * 2.0, kr * 2.0), kr, &paint(S500, 1.0));
+            } else {
+                rrect(pm, rect(x0, track.top(), vx - x0, th), th, &paint(mix(ACCENT_FILL, 0x0099D9, hot), 1.0));
+                rrect(pm, rect(vx - kr, cy - kr, kr * 2.0, kr * 2.0), kr, &paint(mix(0xE6E9ED, 0xFFFFFF, hot), 1.0));
+            }
+        }
+        self.dim_box(field.0, rect(x1 - vw, y, vw, h), field.1, field.2, field.3);
+        self.y += h + self.d(GAP);
+        self.tail = self.d(GAP);
+    }
+
+    /// A value box, or its greyed form with no target.
+    fn dim_box(&mut self, id: Pw, r: Rect, value: &str, unit: &str, editing: Option<&str>) {
+        if !self.dim {
+            self.value_box(id, r, value, unit, editing, false);
+            return;
+        }
+        if let Some(pm) = self.pm.as_mut() {
+            rstroke(pm, r, self.s * 6.0, self.s.max(1.0), PANEL2, PANEL);
+        }
+        let base = r.top() + self.d(21.0);
+        let uw = if unit.is_empty() || unit == "\u{25BE}" { 0.0 } else { self.tw(unit, 12.0, Face::Ui) };
+        if uw > 0.0 {
+            self.text(unit, 12.0, Face::Ui, r.right() - self.d(INSET) - uw, base, S600);
+        }
+        let room = r.width() - 2.0 * self.d(INSET) - uw - if uw > 0.0 { self.d(6.0) } else { 0.0 };
+        let t = self.fonts.fit(value, self.d(13.0), Face::Ui, room);
+        self.text(&t, 13.0, Face::Ui, r.left() + self.d(INSET), base, S500);
+    }
+
+    /// The preset list from the current y down to `bottom` (panel px). `scroll` counts
+    /// rows; returns the largest useful scroll. Hovering a preset shows Clone, and Delete
+    /// for the user's own; a built-in at rest shows a lock.
+    pub fn preset_list(&mut self, rows: &[PresetRow], scroll: usize, bottom: f32) -> usize {
+        let (x0, x1, y0) = (self.x0(), self.x1(), self.y);
+        let row = self.d(ROW);
+        // no box: rows span the column, as in the subtitle list (the user, 2026-12-01)
+        let pad = 0.0;
+        let lh = (bottom - y0).max(row);
+        let fit = ((lh / row).floor() as usize).max(1);
+        let max_scroll = rows.len().saturating_sub(fit);
+        let first = scroll.min(max_scroll);
+        let scrolls = rows.len() > fit;
+        let boxr = rect(x0, y0, x1 - x0, lh);
+        let rx0 = x0;
+        // rows stop 8 px short of the 4 px scrollbar, as in the subtitle list
+        let rx1 = x1 - if scrolls { self.d(12.0) } else { 0.0 };
+        let icon = self.d(16.0);
+        let mut targets = Vec::new();
+        for (k, r) in rows.iter().skip(first).take(fit).enumerate() {
+            let ry = y0 + pad + row * k as f32;
+            let mid = ry + row / 2.0;
+            match *r {
+                PresetRow::Header(h) => {
+                    self.text(h, 12.0, Face::Medium, rx0 + self.d(INSET), ry + self.d(21.0), S500);
+                }
+                PresetRow::Preset(i, name, builtin, sel, typing) => {
+                    let (id, clone, del) = (Pw::FilterRow(i), Pw::FilterClone(i), Pw::FilterDelete(i));
+                    let hot = self.hot(id).max(self.hot(clone)).max(self.hot(del));
+                    let rr = rect(rx0, ry, rx1 - rx0, row);
+                    if let Some(pm) = self.pm.as_mut() {
+                        if typing.is_some() {
+                            rstroke(pm, rr, self.s * 6.0, self.s.max(1.0), ACCENT, PANEL2);
+                        } else if sel {
+                            selected_strip(pm, rr, self.s);
+                        } else if hot > 0.0 {
+                            rrect(pm, rr, self.s * 6.0, &paint(PANEL2, hot));
+                        }
+                    }
+                    let show = typing.is_none() && (sel || hot > 0.0 || self.is_hot(id));
+                    let mut ix = rx1 - self.d(INSET) - icon / 2.0 - if sel { self.d(4.0) } else { 0.0 };
+                    let mut room = rx1 - rx0 - 2.0 * self.d(INSET);
+                    if show {
+                        if !builtin {
+                            let c = mix(S400, S100, self.hot(del));
+                            if let Some(pm) = self.pm.as_mut() {
+                                self.icons.draw(pm, TRASH_ICON, c, icon, ix, mid);
+                            }
+                            targets.push(PHit { w: del, r: rect(ix - icon / 2.0 - self.d(4.0), ry, icon + self.d(8.0), row), slide: None });
+                            ix -= icon + self.d(8.0);
+                            room -= icon + self.d(8.0);
+                        }
+                        let c = mix(S400, S100, self.hot(clone));
+                        if let Some(pm) = self.pm.as_mut() {
+                            self.icons.draw(pm, COPY_ICON, c, icon, ix, mid);
+                        }
+                        targets.push(PHit { w: clone, r: rect(ix - icon / 2.0 - self.d(4.0), ry, icon + self.d(8.0), row), slide: None });
+                        room -= icon + self.d(8.0);
+                    } else if builtin && typing.is_none() {
+                        if let Some(pm) = self.pm.as_mut() {
+                            self.icons.draw(pm, LOCK_ICON, S500, icon, ix, mid);
+                        }
+                        room -= icon + self.d(8.0);
+                    }
+                    let tx = rx0 + self.d(INSET);
+                    let base = ry + self.d(21.0);
+                    match typing {
+                        Some(t) => {
+                            let selected = self.sel_all && !t.is_empty();
+                            let tw = self.tw(t, 13.0, Face::Ui);
+                            if selected {
+                                let r = rect(tx - self.s, ry + self.d(7.0), tw + 2.0 * self.s, self.d(18.0));
+                                let rad = self.s * 2.0;
+                                if let Some(pm) = self.pm.as_mut() {
+                                    rrect(pm, r, rad, &paint(ACCENT_FILL, 1.0));
+                                }
+                            }
+                            self.text(t, 13.0, Face::Ui, tx, base, S100);
+                            if !selected {
+                                let r = rect(tx + tw + self.s, ry + self.d(8.0), self.s.max(1.0), self.d(16.0));
+                                if let Some(pm) = self.pm.as_mut() {
+                                    fill(pm, r, &paint(S100, 1.0));
+                                }
+                            }
+                            targets.push(PHit { w: Pw::FilterRename, r: rr, slide: None });
+                        }
+                        None => {
+                            let shown = self.fonts.fit(name, self.d(13.0), Face::Ui, room);
+                            if shown != name {
+                                self.tips.push((id, name.to_string()));
+                            }
+                            self.text(&shown, 13.0, Face::Ui, tx, base, if sel { S100 } else { mix(S300, S100, hot) });
+                            targets.push(PHit { w: id, r: rr, slide: None });
+                        }
+                    }
+                }
+            }
+        }
+        // the icons come before their rows, so they win the click; the box last
+        self.hits.extend(targets);
+        self.hits.push(PHit { w: Pw::FilterList, r: boxr, slide: None });
+        if scrolls {
+            let track = lh - 2.0 * pad;
+            let bh = (track * fit as f32 / rows.len() as f32).max(self.d(16.0));
+            let by = y0 + pad + (track - bh) * first as f32 / max_scroll.max(1) as f32;
+            let (r, rad) = (rect(x1 - pad - self.d(4.0), by, self.d(4.0), bh), self.s * 2.0);
+            if let Some(pm) = self.pm.as_mut() {
+                rrect(pm, r, rad, &paint(S600, 1.0));
+            }
+        }
+        self.y = y0 + lh;
+        self.tail = 0.0;
+        max_scroll
     }
 
     // ------------------------------------------------- two-column panels (subtitles)
@@ -684,6 +987,49 @@ fn selected_strip(pm: &mut Pixmap, r: Rect, s: f32) {
     pm.draw_pixmap(0, 0, row.as_ref(), &pp, Transform::identity(), None);
 }
 
+// Tabler button icons (plus, device-floppy, folder-open, folder, chevron-left/right,
+// external-link, search, file-export, eraser, refresh, clock)
+const CIRCLE_CHECK_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"/><path d="M9 12l2 2l4 -4"/></g>"#; // Tabler "circle-check"
+const PLUS_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5l0 14"/><path d="M5 12l14 0"/></g>"#;
+const FLOPPY_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h10l4 4v10a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2"/><path d="M10 14a2 2 0 1 0 4 0a2 2 0 1 0 -4 0"/><path d="M14 4l0 4l-6 0l0 -4"/></g>"#;
+const FOLDER_OPEN_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19l2.757 -7.351a1 1 0 0 1 .936 -.649h12.307a1 1 0 0 1 .986 1.164l-.996 5.211a2 2 0 0 1 -1.964 1.625h-14.026a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2h4l3 3h7a2 2 0 0 1 2 2v2"/></g>"#;
+const FOLDER_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2"/></g>"#;
+const CHEV_L_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6l6 6"/></g>"#;
+const CHEV_R_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6l-6 6"/></g>"#;
+const EXTERNAL_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6"/><path d="M11 13l9 -9"/><path d="M15 4h5v5"/></g>"#;
+const SEARCH_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M21 21l-6 -6"/></g>"#;
+const FILE_EXPORT_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M11.5 21h-4.5a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v5m-5 6h7m-3 -3l3 3l-3 3"/></g>"#;
+const ERASER_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 20h-10.5l-4.21 -4.3a1 1 0 0 1 0 -1.41l10 -10a1 1 0 0 1 1.41 0l5 5a1 1 0 0 1 0 1.41l-9.2 9.3"/><path d="M18 13.3l-6.3 -6.3"/></g>"#;
+const REFRESH_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4"/><path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4"/></g>"#;
+const CLOCK_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0"/><path d="M12 7v5l3 3"/></g>"#;
+
+/// Every button carries an icon (the user, 2026-12-01): by its label, and whether it
+/// sits after the label (a step forward).
+fn button_icon(label: &str) -> Option<(&'static str, bool)> {
+    Some(match label {
+        "New Preset" => (PLUS_ICON, false),
+        "Save" => (FLOPPY_ICON, false),
+        "Cancel" => (X_ICON, false),
+        "Not now" => (CLOCK_ICON, false),
+        "Delete" => (TRASH_ICON, false),
+        "Restore" => (REFRESH_ICON, false),
+        "Reset" => (RESET_ICON, false),
+        "Get a free key at opensubtitles.com" => (EXTERNAL_ICON, false),
+        "Find online" => (SEARCH_ICON, false),
+        "Earlier 50 ms" => (CHEV_L_ICON, false),
+        "Later 50 ms" => (CHEV_R_ICON, true),
+        "Export clip" | "Exporting\u{2026}" => (FILE_EXPORT_ICON, false),
+        "Show in folder" => (FOLDER_ICON, false),
+        "Clear LUT" => (ERASER_ICON, false),
+        l if l.ends_with('\u{2026}') => (FOLDER_OPEN_ICON, false),
+        _ => return None,
+    })
+}
+
+// Tabler "copy", "trash" and "lock"
+const COPY_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 9.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z"/><path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"/></g>"#;
+const TRASH_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7l16 0"/><path d="M10 11l0 6"/><path d="M14 11l0 6"/><path d="M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2 -2l1 -12"/><path d="M9 7v-3a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v3"/></g>"#;
+const LOCK_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-6z"/><path d="M11 16a1 1 0 1 0 2 0a1 1 0 0 0 -2 0"/><path d="M8 11v-4a4 4 0 1 1 8 0v4"/></g>"#;
 const RESET_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14l-4 -4l4 -4"/><path d="M5 10h11a4 4 0 1 1 0 8h-1"/></g>"#; // Tabler "arrow-back-up" (undo)
 const CHEVRON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6l6 -6"/></g>"#;
 
@@ -701,7 +1047,7 @@ pub fn render(
     mut build: impl FnMut(&mut Ui),
 ) -> (Pixmap, Vec<PHit>) {
     let w = (width_dp * s).round();
-    let mut ui = Ui { pm: None, s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false, changed: Vec::new() };
+    let mut ui = Ui { pm: None, s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false, changed: Vec::new(), dim: false };
     ui.y = ui.d(8.0);
     build(&mut ui);
     // 16 px under the last control, as at the sides, whatever gap it left
@@ -710,7 +1056,7 @@ pub fn render(
     rrect(&mut pm, rect(0.0, 0.0, w, h), s * 12.0, &paint(LINE, 1.0));
     rrect(&mut pm, rect(s, s, w - 2.0 * s, h - 2.0 * s), s * 11.0, &paint(PANEL, 0.97));
     let Ui { fonts, icons, .. } = ui;
-    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false, changed: Vec::new() };
+    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false, changed: Vec::new(), dim: false };
     ui.y = ui.d(8.0);
     build(&mut ui);
     TIPS.with(|t| *t.borrow_mut() = std::mem::take(&mut ui.tips));
@@ -738,20 +1084,46 @@ pub fn hit(hits: &[PHit], x: f32, y: f32) -> Option<PHit> {
 }
 
 /// A small pill with one line of text, for tooltips and toasts.
+/// A tooltip's text and its shortcut: after a `\u{1F}` mark, drawn fainter (S400).
 pub fn pill(text: &str, s: f32, fonts: &mut Fonts) -> Pixmap {
     let px = 12.0 * s;
-    let tw = fonts.width(text, px, Face::Ui);
+    let (main, hint) = text.split_once('\u{1F}').unwrap_or((text, ""));
+    let mw = fonts.width(main, px, Face::Ui);
+    let tw = mw + if hint.is_empty() { 0.0 } else { fonts.width(hint, px, Face::Ui) };
     let (w, h) = ((tw + 24.0 * s).round(), (28.0 * s).round());
     let mut pm = Pixmap::new(w as u32, h as u32).unwrap();
     rrect(&mut pm, rect(0.0, 0.0, w, h), 8.0 * s, &paint(LINE, 1.0));
     rrect(&mut pm, rect(s, s, w - 2.0 * s, h - 2.0 * s), 7.0 * s, &paint(PANEL, 0.97));
-    fonts.draw(&mut pm, text, px, Face::Ui, 12.0 * s, 18.0 * s, S100);
+    fonts.draw(&mut pm, main, px, Face::Ui, 12.0 * s, 18.0 * s, S100);
+    if !hint.is_empty() {
+        fonts.draw(&mut pm, hint, px, Face::Ui, 12.0 * s + mw, 18.0 * s, S400);
+    }
     pm
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every button label in main.rs has an icon (the user, 2026-12-01).
+    #[test]
+    fn every_button_has_an_icon() {
+        let src = include_str!("main.rs");
+        let mut labels = Vec::new();
+        for (i, _) in src.match_indices("ui.button") {
+            let call = &src[i..src[i..].find(';').map_or(src.len(), |e| i + e)];
+            // each quoted string after a Pw:: target is a label
+            for part in call.split("Pw::").skip(1) {
+                if let Some(q) = part.find('"') {
+                    let rest = &part[q + 1..];
+                    labels.push(rest[..rest.find('"').unwrap()].replace("\\u{2026}", "\u{2026}"));
+                }
+            }
+        }
+        assert!(labels.len() >= 19, "found {} labels", labels.len());
+        let none: Vec<&String> = labels.iter().filter(|l| button_icon(l).is_none()).collect();
+        assert!(none.is_empty(), "buttons without an icon: {none:?}");
+    }
 
     /// Buttons, fields and chips share one height, so side-by-side rows line up.
     #[test]

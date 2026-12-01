@@ -31,6 +31,11 @@ pub struct Config {
     pub fullscreen: bool,
     /// the look of plain subtitles (subtitle panel)
     pub sub: crate::substyle::SubStyle,
+    /// the user's own filter presets (Filters panel), after the built-in ones
+    pub filter_presets: Vec<crate::filters::Preset>,
+    /// the presets as last saved: the ini gets these, so a save of another setting
+    /// never writes a preset edit before its Save button
+    presets_saved: Vec<crate::filters::Preset>,
     pub dir: PathBuf,
     /// this window's own settings when it last saved (`values`): a save writes only
     /// what differs from them, and keeps what other windows wrote
@@ -55,6 +60,8 @@ impl Default for Config {
             install_offered: false,
             fullscreen: false,
             sub: Default::default(),
+            filter_presets: Vec::new(),
+            presets_saved: Vec::new(),
             dir: PathBuf::new(),
             base: Default::default(),
         }
@@ -250,6 +257,16 @@ impl Config {
         }
     }
 
+    /// The presets differ from the ones last saved.
+    pub fn presets_changed(&self) -> bool {
+        self.filter_presets != self.presets_saved
+    }
+
+    /// The presets as they are now go into the next save.
+    pub fn keep_presets(&mut self) {
+        self.presets_saved = self.filter_presets.clone();
+    }
+
     /// The user's key as stored: encrypted for this Windows account, or a locked one as it was.
     fn protected_key(&self) -> String {
         if self.opensubtitles_api_key.is_empty() {
@@ -287,6 +304,10 @@ impl Config {
             "show_remaining" => self.show_remaining = b(v),
             "install_offered" => self.install_offered = b(v),
             "fullscreen" => self.fullscreen = b(v),
+            "filter_presets" => {
+                self.filter_presets = crate::filters::parse_list(v);
+                self.presets_saved = self.filter_presets.clone();
+            }
             _ => {
                 self.sub.set(k, v);
             }
@@ -353,6 +374,8 @@ impl Config {
              install_offered = {}\n\
              ; macOS: full screen at the last quit (it opens full screen)\n\
              fullscreen = {}\n\
+             ; your filter presets, separated by ; each name|kernel|amount|radius|threshold|halo|grain\n\
+             filter_presets = {}\n\
              ; plain subtitles (subtitle panel): font, size, weight 100-900, leading and\n\
              ; tracking in percent, colour, stroke, shadow opacity (percent) and spread\n\
              {}",
@@ -369,6 +392,7 @@ impl Config {
             self.show_remaining as u8,
             self.install_offered as u8,
             self.fullscreen as u8,
+            crate::filters::format_list(&self.presets_saved),
             self.sub.ini(),
         )
     }

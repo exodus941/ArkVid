@@ -53,17 +53,22 @@ impl Color {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Filter {
     pub on: bool,
+    /// the preset's name: its values follow the preset while it exists
+    pub preset: String,
     pub kernel: u8,
     pub amount: u16,
     pub radius: u16,
     pub threshold: u8,
-    pub clamp: bool,
+    /// halo prevention, 0-100 %
+    pub halo: u8,
+    /// grain smoothing, 0-100
+    pub grain: u8,
 }
 
 impl Default for Filter {
     fn default() -> Self {
         // "Soften": Lanczos3, no sharpening (ArkImage's first real preset).
-        Filter { on: false, kernel: 4, amount: 0, radius: 100, threshold: 0, clamp: false }
+        Filter { on: false, preset: "Soften".into(), kernel: 4, amount: 0, radius: 100, threshold: 0, halo: 0, grain: 0 }
     }
 }
 
@@ -129,8 +134,8 @@ impl Sidecar {
             c.on as u8, c.brightness, c.contrast, c.saturation, c.gamma, c.temperature, c.shadows, c.mids, c.highlights, c.lut
         );
         s += &format!(
-            "filter_on = {}\nkernel = {}\namount = {}\nradius = {}\nthreshold = {}\nclamp = {}\n",
-            f.on as u8, f.kernel, f.amount, f.radius, f.threshold, f.clamp as u8
+            "filter_on = {}\nfilter_preset = {}\nkernel = {}\namount = {}\nradius = {}\nthreshold = {}\nhalo = {}\ngrain = {}\n",
+            f.on as u8, f.preset, f.kernel, f.amount, f.radius, f.threshold, f.halo, f.grain
         );
         for m in &self.markers {
             s += &format!("marker = {}|{}\n", fmt_f(m.t), m.name.replace('\n', " "));
@@ -171,7 +176,11 @@ impl Sidecar {
                 "amount" => s.filter.amount = v.parse().unwrap_or(0).min(400),
                 "radius" => s.filter.radius = v.parse().unwrap_or(100).clamp(30, 300),
                 "threshold" => s.filter.threshold = v.parse().unwrap_or(0).min(64),
-                "clamp" => s.filter.clamp = b(),
+                // before 0.9.4: Clamp ringing on or off, as 100 or 0 % halo prevention
+                "clamp" => s.filter.halo = if b() { 100 } else { 0 },
+                "halo" => s.filter.halo = v.parse().unwrap_or(0).min(100),
+                "grain" => s.filter.grain = v.parse().unwrap_or(0).min(100),
+                "filter_preset" => s.filter.preset = v.to_string(),
                 "marker" => {
                     let (t, name) = v.split_once('|').unwrap_or((v, ""));
                     if let Ok(t) = t.trim().parse() {
@@ -180,6 +189,10 @@ impl Sidecar {
                 }
                 _ => {}
             }
+        }
+        // a file from before preset names: the panel finds a built-in by its values
+        if text.contains("kernel =") && !text.contains("filter_preset =") {
+            s.filter.preset.clear();
         }
         s.markers.sort_by(|a, b| a.t.total_cmp(&b.t));
         s
@@ -255,6 +268,16 @@ mod tests {
         s.hdr = true;
         assert!(Sidecar::from_text(&s.to_text()).hdr);
         assert!(!Sidecar::default().hdr);
+    }
+
+    /// A file from before presets: Clamp ringing becomes 100 % halo, and no preset name
+    /// lets the panel find the built-in by its values.
+    #[test]
+    fn old_filter_lines_carry_over() {
+        let s = Sidecar::from_text("filter_on = 1\nkernel = 4\namount = 60\nradius = 100\nthreshold = 0\nclamp = 1\n");
+        assert_eq!((s.filter.halo, s.filter.preset.as_str()), (100, ""));
+        let s = Sidecar::from_text("kernel = 4\namount = 60\nradius = 100\nthreshold = 0\nclamp = 0\n");
+        assert_eq!(crate::filters::index_of(&[], &s.filter), Some(2));
     }
 
     #[test]
