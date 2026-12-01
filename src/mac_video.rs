@@ -80,17 +80,40 @@ static OWNER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static PIX: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static CTX: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static DIRTY: AtomicBool = AtomicBool::new(true);
+/// The spare drawer rendered a frame the window has not shown: the layer draws it next
+/// (paused, a zoom or filter change was otherwise drawn only into the spare texture).
+static UNSHOWN: AtomicBool = AtomicBool::new(false);
+/// test hook (ARKVID_LOG_DRAWS): layer and spare draws so far
+static DRAWS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Layer draws and spare draws so far.
+pub fn draws() -> (u64, u64) {
+    (DRAWS[0].load(Ordering::Relaxed), DRAWS[1].load(Ordering::Relaxed))
+}
 /// the drawable size last drawn, w << 32 | h: a new size draws again
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 static LAYER: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
 /// when the layer last drew (ms since start)
 static LAST_DRAW: AtomicU64 = AtomicU64::new(0);
-/// test hook (arkvid-dump-video): the next spare draw renders now and saves its pixels here
-static DUMP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// The next spare draw renders now and saves its pixels: at `size`, else the layer's.
+struct Dump {
+    path: String,
+    size: Option<(c_int, c_int)>,
+    done: Option<std::sync::mpsc::Sender<Result<(), String>>>,
+}
+static DUMP: std::sync::Mutex<Option<Dump>> = std::sync::Mutex::new(None);
 
 /// Test hook: render the current frame as the layer would, at its size, to a PNG.
 pub fn dump_to(path: &str) {
-    *DUMP.lock().unwrap() = Some(path.to_string());
+    *DUMP.lock().unwrap() = Some(Dump { path: path.to_string(), size: None, done: None });
+}
+
+/// Render the current frame through the player's own renderer (filters, colour, HDR)
+/// at `w` x `h` to a PNG; the result comes back on the receiver.
+pub fn render_to(path: &str, w: u32, h: u32) -> std::sync::mpsc::Receiver<Result<(), String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    *DUMP.lock().unwrap() = Some(Dump { path: path.to_string(), size: Some((w as c_int, h as c_int)), done: Some(tx) });
+    rx
 }
 
 fn now_ms() -> u64 {
@@ -122,7 +145,7 @@ unsafe extern "C-unwind" fn can_draw(this: *mut AnyObject, _: Sel, _ctx: Cgl, _p
     let b: NSRect = msg_send![this, bounds];
     let s: f64 = msg_send![this, contentsScale];
     let size = (((b.size.width * s) as u64) << 32) | (b.size.height * s) as u64;
-    Bool::new(DIRTY.load(Ordering::Acquire) || size != DRAWN.load(Ordering::Relaxed))
+    Bool::new(DIRTY.load(Ordering::Acquire) || UNSHOWN.load(Ordering::Acquire) || size != DRAWN.load(Ordering::Relaxed))
 }
 unsafe extern "C-unwind" fn draw(_this: *mut AnyObject, _: Sel, ctx: Cgl, _pix: Cgl, _t: f64, _ts: *const c_void) {
     let r = RCTX.load(Ordering::Acquire);
@@ -136,6 +159,8 @@ unsafe extern "C-unwind" fn draw(_this: *mut AnyObject, _: Sel, ctx: Cgl, _pix: 
         return;
     }
     DIRTY.store(false, Ordering::Release);
+    UNSHOWN.store(false, Ordering::Release);
+    DRAWS[0].fetch_add(1, Ordering::Relaxed);
     (api.update)(r);
     let mut fbo: c_int = 0;
     glGetIntegerv(0x8CA6, &mut fbo); // GL_DRAW_FRAMEBUFFER_BINDING
@@ -178,9 +203,10 @@ fn spare_drawer() {
             unsafe {
                 CGLLockContext(ctx);
                 CGLSetCurrentContext(ctx);
-                let want = match DRAWN.load(Ordering::Relaxed) {
-                    0 => (16u64 << 32) | 16,
-                    d => d,
+                let want = match (dump.as_ref().and_then(|d| d.size), DRAWN.load(Ordering::Relaxed)) {
+                    (Some((w, h)), _) => ((w as u64) << 32) | h as u64,
+                    (None, 0) => (16u64 << 32) | 16,
+                    (None, d) => d,
                 };
                 let (w, h) = ((want >> 32) as c_int, (want & 0xffff_ffff) as c_int);
                 if fbo == 0 {
@@ -207,7 +233,7 @@ fn spare_drawer() {
                 (api.render)(r, ps.as_mut_ptr());
                 glFlush();
                 (api.swap)(r);
-                if let Some(path) = &dump {
+                if let Some(Dump { path, done, .. }) = &dump {
                     let mut px = vec![0u8; (w * h * 4) as usize];
                     glBindFramebuffer(0x8D40, fbo); // mpv leaves another one bound
                     glReadPixels(0, 0, w, h, 0x1908, 0x1401, px.as_mut_ptr() as *mut c_void); // RGBA
@@ -220,7 +246,12 @@ fn spare_drawer() {
                         for p in pm.data_mut().chunks_exact_mut(4) {
                             p[3] = 255;
                         }
-                        let _ = pm.save_png(path);
+                        let r = pm.save_png(path).map_err(|e| e.to_string());
+                        if let Some(tx) = done {
+                            let _ = tx.send(r);
+                        }
+                    } else if let Some(tx) = done {
+                        let _ = tx.send(Err("picture too large".into()));
                     }
                 }
                 glBindFramebuffer(0x8D40, 0);
@@ -228,6 +259,8 @@ fn spare_drawer() {
                 CGLUnlockContext(ctx);
             }
             LAST_DRAW.store(now_ms(), Ordering::Relaxed);
+            DRAWS[1].fetch_add(1, Ordering::Relaxed);
+            UNSHOWN.store(true, Ordering::Release);
         }
     });
 }

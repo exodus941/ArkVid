@@ -238,6 +238,17 @@ impl Bar {
         (self.shown().height() * self.scale).round() as u32
     }
 
+    /// Where the bar's content starts below its top, in pixels: Glass's seek bar sits
+    /// 24 px down its fade, Compact Glass's row 56 px. Panels open above this line.
+    pub fn content_top_px(&self) -> f32 {
+        let top = match self.shown() {
+            Style::Panel | Style::Compact => 0.0,
+            Style::Glass => 24.0,
+            Style::CompactGlass => 56.0,
+        };
+        top * self.scale
+    }
+
     /// The style drawn: Compact and Compact Glass give way to Panel and Glass when the
     /// window leaves their seek track under 48 px between the button groups. The
     /// chosen style stays as it is.

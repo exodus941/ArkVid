@@ -11,8 +11,8 @@
 
 //!PARAM sigma
 //!TYPE float
-//!MINIMUM 0.3
-//!MAXIMUM 3.0
+//!MINIMUM 0.25
+//!MAXIMUM 4.0
 1.0
 
 //!PARAM threshold
@@ -34,10 +34,10 @@
 //!WHEN amount 0 >
 
 vec4 hook() {
-    int r = int(min(ceil(2.5 * sigma), 8.0));
+    int r = int(min(ceil(2.5 * sigma), 10.0));
     vec4 acc = vec4(0.0);
     float wsum = 0.0;
-    for (int i = -8; i <= 8; i++) {
+    for (int i = -10; i <= 10; i++) {
         if (i < -r || i > r) continue;
         float w = exp(-float(i * i) / (2.0 * sigma * sigma));
         acc += w * HOOKED_tex(HOOKED_pos + vec2(float(i), 0.0) * HOOKED_pt);
@@ -53,10 +53,10 @@ vec4 hook() {
 //!WHEN amount 0 >
 
 vec4 hook() {
-    int r = int(min(ceil(2.5 * sigma), 8.0));
+    int r = int(min(ceil(2.5 * sigma), 10.0));
     vec4 acc = vec4(0.0);
     float wsum = 0.0;
-    for (int i = -8; i <= 8; i++) {
+    for (int i = -10; i <= 10; i++) {
         if (i < -r || i > r) continue;
         float w = exp(-float(i * i) / (2.0 * sigma * sigma));
         acc += w * ARKBLURH_tex(ARKBLURH_pos + vec2(0.0, float(i)) * ARKBLURH_pt);

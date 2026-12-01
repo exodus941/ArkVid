@@ -50,11 +50,71 @@ pub struct Preset {
 }
 
 pub const AMOUNT_MAX: u16 = 400;
-pub const RADIUS_MIN: u16 = 30;
-pub const RADIUS_MAX: u16 = 300;
+pub const RADIUS_MIN: u16 = 25;
+pub const RADIUS_MAX: u16 = 400;
 pub const THRESHOLD_MAX: u8 = 64;
 pub const HALO_MAX: u8 = 100;
 pub const GRAIN_MAX: u8 = 100;
+
+/// The preset fields by number (0 halo, 1 sharpening, 2 radius, 3 threshold, 4 grain),
+/// with their labels in the Filters panel.
+pub const FIELD_LABELS: [&str; 5] = ["Halo prevention", "Sharpening", "Radius", "Threshold", "Grain smoothing"];
+
+impl Preset {
+    /// Field `i` in stored units (sharpening and radius in hundredths).
+    pub fn field(&self, i: u8) -> i64 {
+        match i {
+            0 => self.halo as i64,
+            1 => self.amount as i64,
+            2 => self.radius as i64,
+            3 => self.threshold as i64,
+            _ => self.grain as i64,
+        }
+    }
+}
+
+/// Field `i`'s value as the panel shows it, with its unit.
+pub fn show_field(i: u8, v: i64) -> String {
+    match i {
+        0 => format!("{v}%"),
+        1 => format!("{:.2}", v as f32 / 100.0),
+        2 => format!("{:.2} px", v as f32 / 100.0),
+        _ => v.to_string(),
+    }
+}
+
+/// A kernel's name without its note: "Eagle (pixel art)" is "Eagle", so a caption fits.
+pub fn kernel_short(k: u8) -> &'static str {
+    KERNELS.get(k as usize).copied().unwrap_or("?").split(" (").next().unwrap_or("?")
+}
+
+/// One compare button's words (ArkImage 1.3.8): its tooltip, and while it is held, what
+/// it shows against the selected preset `now`. `from` is the preset it shows (None: the
+/// button is off); `video`: a video is open.
+pub fn ab_text(which: u8, now: &Preset, from: Option<&Preset>, video: bool) -> (String, String) {
+    let (Some(from), true) = (from, video) else {
+        let tip = match which {
+            _ if !video => "Open a video to compare.",
+            1 => "Change the kernel to compare with the one before.",
+            _ => "Change a value to compare with the one before.",
+        };
+        return (tip.into(), String::new());
+    };
+    match which {
+        0 => ("Hold to see the video unfiltered.".into(), format!("Now showing unfiltered against {} ({}) (current).", now.name, kernel_short(now.kernel))),
+        1 => {
+            let (a, b) = (kernel_short(from.kernel), kernel_short(now.kernel));
+            (format!("Hold to see the video with {a}, the kernel before."), format!("Now showing {a} against {b} (current)."))
+        }
+        _ => {
+            let Some(i) = (0..5u8).find(|&i| from.field(i) != now.field(i)) else {
+                return ("Hold to see the value before.".into(), "Now showing the value before.".into());
+            };
+            let (label, a, b) = (FIELD_LABELS[i as usize], show_field(i, from.field(i)), show_field(i, now.field(i)));
+            (format!("Hold to see the video with {label} {a}, the value before."), format!("Now showing {label} {a} against {b} (current)."))
+        }
+    }
+}
 
 fn p(name: &str, kernel: u8, amount: u16, radius: u16, threshold: u8) -> Preset {
     Preset { name: name.into(), kernel, amount, radius, threshold, halo: 0, grain: 0 }
@@ -235,6 +295,19 @@ mod tests {
         }
         let (_, s) = apply(&Filter { on: true, kernel: 18, amount: 60, ..Default::default() }, "x");
         assert_eq!(s, vec!["x/easu.glsl", "x/sharpen.glsl"]);
+    }
+
+    /// The compare words name the field that changed, once, with both values.
+    #[test]
+    fn ab_words() {
+        let now = Preset { name: "Mine".into(), kernel: 21, amount: 60, radius: 150, threshold: 0, halo: 100, grain: 0 };
+        let was = Preset { radius: 100, ..now.clone() };
+        assert_eq!(ab_text(2, &now, Some(&was), true).1, "Now showing Radius 1.00 px against 1.50 px (current).");
+        assert_eq!(ab_text(0, &now, Some(&builtins()[0]), true).1, "Now showing unfiltered against Mine (Eagle) (current).");
+        let k = Preset { kernel: 4, ..now.clone() };
+        assert_eq!(ab_text(1, &now, Some(&k), true).0, "Hold to see the video with Lanczos3, the kernel before.");
+        assert_eq!(ab_text(2, &now, None, true).0, "Change a value to compare with the one before.");
+        assert_eq!(ab_text(1, &now, Some(&k), false).0, "Open a video to compare.");
     }
 
     #[test]

@@ -55,21 +55,6 @@ pub fn alert(title: &str, text: &str) {
     }
 }
 
-/// A modal question; true for `yes`.
-pub fn ask(title: &str, text: &str, yes: &str, no: &str) -> bool {
-    unsafe {
-        let _: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-        let a: *mut AnyObject = msg_send![class!(NSAlert), new];
-        let _: () = msg_send![a, setMessageText: &*NSString::from_str(title)];
-        let _: () = msg_send![a, setInformativeText: &*NSString::from_str(text)];
-        let _: *mut AnyObject = msg_send![a, addButtonWithTitle: &*NSString::from_str(yes)];
-        let _: *mut AnyObject = msg_send![a, addButtonWithTitle: &*NSString::from_str(no)];
-        let r: isize = msg_send![a, runModal];
-        let _: () = msg_send![a, release];
-        r == 1000 // NSAlertFirstButtonReturn
-    }
-}
-
 static OPEN: OnceLock<Mutex<Box<dyn Fn(Vec<String>) + Send>>> = OnceLock::new();
 
 /// Finder sends files to the app as `application:openURLs:` (double-click, Open With, a
@@ -303,18 +288,6 @@ pub fn is_zoomed(view: isize) -> bool {
     }
 }
 
-/// Zoom the window to fill the screen's visible area (the green button's maximize).
-pub fn zoom(view: isize) {
-    let win = window_of(view);
-    if win.is_null() || is_zoomed(view) {
-        return;
-    }
-    unsafe {
-        let nil: *mut AnyObject = std::ptr::null_mut();
-        let _: () = msg_send![win, zoom: nil];
-    }
-}
-
 // ---------------------------------------------------------------- Keychain
 
 #[link(name = "Security", kind = "framework")]
@@ -322,6 +295,7 @@ extern "C" {
     fn SecKeychainAddGenericPassword(kc: *const std::ffi::c_void, sl: u32, s: *const u8, al: u32, a: *const u8, pl: u32, p: *const u8, item: *mut *const std::ffi::c_void) -> i32;
     fn SecKeychainFindGenericPassword(kc: *const std::ffi::c_void, sl: u32, s: *const u8, al: u32, a: *const u8, pl: *mut u32, p: *mut *mut std::ffi::c_void, item: *mut *const std::ffi::c_void) -> i32;
     fn SecKeychainItemModifyAttributesAndData(item: *const std::ffi::c_void, attrs: *const std::ffi::c_void, len: u32, data: *const u8) -> i32;
+    #[cfg(test)]
     fn SecKeychainItemDelete(item: *const std::ffi::c_void) -> i32;
     fn SecKeychainItemFreeContent(attrs: *const std::ffi::c_void, data: *mut std::ffi::c_void) -> i32;
 }
@@ -357,6 +331,7 @@ pub fn keychain_set(account: &str, secret: &str) -> bool {
 }
 
 /// Remove the entry under `account` (tests clean up their own).
+#[cfg(test)]
 pub fn keychain_delete(account: &str) {
     unsafe {
         let mut item: *const std::ffi::c_void = std::ptr::null();

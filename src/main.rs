@@ -237,9 +237,19 @@ const KERNEL_ROWS: usize = 8;
 /// How long Save shows its check after a press.
 const SAVED_CHECK: Duration = Duration::from_millis(2500);
 /// Help under the preset fields (ArkImage's, without its Enter line).
-const FILTER_NOTES: [&str; 1] = [
-    "Amount 0 turns sharpening off. Halo prevention and grain smoothing keep edges clean.",
-];
+/// Renderer options waiting for the render_set thread.
+type RenderQ = Arc<(std::sync::Mutex<Vec<(String, String)>>, std::sync::Condvar)>;
+
+/// mpv's "no crop": an empty video-crop left a crop in place on the Mac (measured: the
+/// picture stayed cropped until "0x0+0+0" was set).
+const NO_CROP: &str = "0x0+0+0";
+
+/// The video-crop value for a stored crop ("" is none).
+fn crop_value(c: &str) -> &str {
+    if c.is_empty() { NO_CROP } else { c }
+}
+
+const FILTER_NOTES: [&str; 2] = ["Built-in presets are locked: clone one to change it.", "Double-click yours to rename it. Click a value to type it."];
 
 /// How far one design px of drag moves each style number.
 fn sub_num_step(i: u8) -> f32 {
@@ -450,6 +460,22 @@ struct App {
     filter_press: Option<(usize, Instant)>,
     /// when Save was pressed: its check shows for 2.5 s
     filter_saved_at: Option<Instant>,
+    /// The user's presets when the Filters panel opened: a changed value box offers
+    /// undo to them.
+    filter_snap: Vec<filters::Preset>,
+    /// What apply_shaders last set in mpv (set_once).
+    applied: std::collections::HashMap<String, String>,
+    render_q: Option<RenderQ>,
+    /// The preset row asking "delete?" (its place among all presets).
+    preset_del: Option<usize>,
+    /// Hold to compare: the filter shown while a compare button is held, and which.
+    ab_hold: Option<filters::Filter>,
+    ab_held: Option<u8>,
+    /// The selected preset before its last kernel change and before its last value
+    /// change; a slider drag counts once, from press to release (slide_from).
+    ab_kernel: Option<filters::Preset>,
+    ab_value: Option<filters::Preset>,
+    slide_from: Option<filters::Preset>,
     /// the subtitle style field being typed in (its text is `edit`)
     sub_edit: Option<Pw>,
     /// its value is still selected: the first key replaces it
@@ -1330,7 +1356,8 @@ impl App {
 
     fn apply_all(&mut self) {
         self.apply_zoom();
-        self.set("video-crop", &self.side.crop.clone());
+        let crop = self.side.crop.clone();
+        self.set("video-crop", crop_value(&crop));
         self.apply_hdr();
         self.apply_shaders();
     }
@@ -1358,22 +1385,72 @@ impl App {
     }
 
     /// Colour correction and filters share mpv's shader list and options.
+    /// Set an mpv property only when it differs from what apply_shaders set last: each
+    /// set waits on the video thread, and a slider step set about 20 (133 ms in all).
+    fn set_once(&mut self, k: &str, v: &str) {
+        if self.applied.get(k).map(String::as_str) != Some(v) {
+            self.render_set(k, v);
+            self.applied.insert(k.to_string(), v.to_string());
+        }
+    }
+
+    /// Renderer options (shader values, scaler, colour, the shader list) go to mpv on a
+    /// thread of their own: each set waits for the next drawn frame, 54 to 72 ms paused
+    /// (measured), and a slider drag on the main thread stuttered. The thread keeps only
+    /// the newest value of each, in first-asked order.
+    fn render_set(&mut self, k: &str, v: &str) {
+        let q = self.render_q.get_or_insert_with(|| {
+            let q: RenderQ = Arc::new((std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new()));
+            let (q2, mpv) = (q.clone(), self.mpv.clone().unwrap());
+            std::thread::spawn(move || loop {
+                let jobs = {
+                    let mut g = q2.0.lock().unwrap();
+                    while g.is_empty() {
+                        g = q2.1.wait(g).unwrap();
+                    }
+                    std::mem::take(&mut *g)
+                };
+                for (k, v) in jobs {
+                    let r = if k == "glsl-shaders" {
+                        let _ = mpv.command(&["change-list", "glsl-shaders", "clr", ""]);
+                        v.split('\n').filter(|s: &&str| !s.is_empty()).try_for_each(|s| mpv.command(&["change-list", "glsl-shaders", "append", s]))
+                    } else {
+                        mpv.set(&k, &v)
+                    };
+                    if let Err(e) = r {
+                        log(&e);
+                    }
+                }
+            });
+            q
+        });
+        let mut g = q.0.lock().unwrap();
+        match g.iter_mut().find(|(a, _)| a == k) {
+            Some(e) => e.1 = v.to_string(),
+            None => g.push((k.to_string(), v.to_string())),
+        }
+        q.1.notify_one();
+    }
+
     fn apply_shaders(&mut self) {
+        let t0 = Instant::now();
         let c = self.side.color.clone();
         let on = c.on;
         let v = |x: i32| if on { x.to_string() } else { "0".into() };
-        self.set("brightness", &v(c.brightness));
-        self.set("contrast", &v(c.contrast));
-        self.set("saturation", &v(c.saturation));
-        self.set("gamma", &v(c.gamma));
+        self.set_once("brightness", &v(c.brightness));
+        self.set_once("contrast", &v(c.contrast));
+        self.set_once("saturation", &v(c.saturation));
+        self.set_once("gamma", &v(c.gamma));
         // mpv's `lut` reads .cube only (a .3dl gave "Missing LUT size", picture unchanged):
         // a .3dl, and every LUT on the Mac, goes in as a shader below
         let as_shader = cfg!(target_os = "macos") || c.lut.to_lowercase().ends_with(".3dl");
-        self.set("lut", if on && !as_shader { &c.lut } else { "" });
+        let lut = if on && !as_shader { c.lut.clone() } else { String::new() };
+        self.set_once("lut", &lut);
         let dir = self.shader_dir.to_string_lossy().replace('\\', "/");
-        let (props, mut shaders) = filters::apply(&self.side.filter, &dir);
+        // a held compare button shows its filter; the file keeps its own
+        let (props, mut shaders) = filters::apply(self.ab_hold.as_ref().unwrap_or(&self.side.filter), &dir);
         for (k, val) in props {
-            self.set(&k, &val);
+            self.set_once(&k, &val);
         }
         let color_active = on && (c.temperature != 0 || c.shadows != 0 || c.mids != 0 || c.highlights != 0);
         if color_active {
@@ -1386,10 +1463,7 @@ impl App {
                 None => self.toast("LUT not loaded: the file is not a 3D .cube or .3dl table."),
             }
         }
-        self.cmd(&["change-list", "glsl-shaders", "clr", ""]);
-        for s in &shaders {
-            self.cmd(&["change-list", "glsl-shaders", "append", s]);
-        }
+        self.set_once("glsl-shaders", &shaders.join("\n"));
         let mut opts = format!(
             "temperature={:.2},shadows={:.2},mids={:.2},highlights={:.2}",
             c.temperature as f64 / 100.0,
@@ -1398,9 +1472,12 @@ impl App {
             c.highlights as f64 / 100.0
         );
         opts.push(',');
-        opts.push_str(&filters::sharpen_opts(&self.side.filter));
-        self.set("glsl-shader-opts", &opts);
+        opts.push_str(&filters::sharpen_opts(self.ab_hold.as_ref().unwrap_or(&self.side.filter)));
+        self.set_once("glsl-shader-opts", &opts);
         log(&format!("shaders: {shaders:?}"));
+        if std::env::var_os("ARKVID_TIME_PANEL").is_some() {
+            log(&format!("apply shaders {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0));
+        }
     }
 
     // ------------------------------------------------------------- actions
@@ -1498,7 +1575,6 @@ impl App {
             }
             Act::PointA => self.set_point(true),
             Act::PointB => self.set_point(false),
-            Act::Snap => self.snapshot(),
             Act::Bars => self.black_bars(),
             Act::Hdr => {
                 self.side.hdr = !self.side.hdr;
@@ -1559,24 +1635,27 @@ impl App {
                 self.set("volume", &format!("{v}"));
                 self.set("mute", "no");
             }
-            Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter | Act::Style | Act::Markers => {
+            Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter | Act::Style | Act::Markers | Act::Snap => {
                 let o = Some(Open::Act(a));
                 self.open_panel(if self.open == o { None } else { o });
             }
         }
     }
 
-    /// The frame on screen, 1:1 at the video's resolution, as PNG (export::snapshot),
-    /// named "<video> HH-MM-SS.mmm.png" in Pictures/ArkVid. Runs on a thread; the
-    /// outcome comes back as a toast.
-    fn snapshot(&mut self) {
+    /// A PNG named "<video> HH-MM-SS.mmm.png" in Pictures/ArkVid. `onscreen` false: the
+    /// source frame, 1:1 at the video's resolution, no filters (export::snapshot);
+    /// true: the whole frame at the video's resolution as the player draws it, with
+    /// filters, colour and HDR Fixer, but without zoom, pan or the black-bar crop (the
+    /// user, 2026-12-01), "<...> onscreen.png". Runs on a thread; the outcome comes back
+    /// as a toast.
+    fn snapshot(&mut self, onscreen: bool) {
         let Some(src) = self.mpv().get("path").filter(|p| !p.is_empty()) else { return };
         let t = self.getf("time-pos").unwrap_or(0.0);
         let dir = dirs::picture_dir().unwrap_or_else(|| PathBuf::from(".")).join("ArkVid");
         let _ = std::fs::create_dir_all(&dir);
         let stem = Path::new(&src).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let ms = (t * 1000.0).round() as u64;
-        let name = format!("{stem} {:02}-{:02}-{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+        let name = format!("{stem} {:02}-{:02}-{:02}.{:03}{}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000, if onscreen { " onscreen" } else { "" });
         let mut out = dir.join(format!("{name}.png"));
         for i in 2.. {
             if !out.exists() {
@@ -1585,8 +1664,50 @@ impl App {
             out = dir.join(format!("{name} ({i}).png"));
         }
         let proxy = self.proxy.clone();
+        let mpv = self.mpv.clone().unwrap();
+        // the whole frame: zoom, pan and crop step aside for the one render
+        let size = (self.mpv().get("video-params/dw").and_then(|v| v.parse::<u32>().ok()), self.mpv().get("video-params/dh").and_then(|v| v.parse::<u32>().ok()));
+        let keep: Vec<(&str, String)> = if onscreen {
+            ["video-zoom", "video-pan-x", "video-pan-y", "video-crop"].into_iter().map(|k| (k, self.mpv().get(k).unwrap_or_default())).collect()
+        } else {
+            Vec::new()
+        };
+        for (k, _) in &keep {
+            self.set(k, if *k == "video-crop" { NO_CROP } else { "0" });
+        }
         std::thread::spawn(move || {
-            let r = export::snapshot(Path::new(&src), t, &out).map(|_| out.display().to_string());
+            let r = if onscreen {
+                let r = match size {
+                    #[cfg(target_os = "macos")]
+                    (Some(w), Some(h)) => {
+                        // mpv takes the reset view on its next redraw: wait for one (up to 0.5 s)
+                        let (l0, s0) = mac_video::draws();
+                        let t0 = Instant::now();
+                        while mac_video::draws() == (l0, s0) && t0.elapsed() < Duration::from_millis(500) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        mac_video::render_to(&out.to_string_lossy(), w, h).recv_timeout(Duration::from_secs(5)).map_err(|e| e.to_string()).and_then(|r| r)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    (Some(w), Some(h)) => {
+                        // the crop leaves the output about 150 ms after its reset: wait for the
+                        // full size (up to 1 s), or the shot comes out cropped
+                        let full = || mpv.get("video-out-params/dw").and_then(|v| v.parse::<u32>().ok()) == Some(w) && mpv.get("video-out-params/dh").and_then(|v| v.parse::<u32>().ok()) == Some(h);
+                        let t0 = Instant::now();
+                        while !full() && t0.elapsed() < Duration::from_secs(1) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        mpv.command(&["screenshot-to-file", &out.to_string_lossy(), "video"])
+                    }
+                    _ => Err("no video size".into()),
+                };
+                for (k, v) in &keep {
+                    let _ = mpv.set(k, v);
+                }
+                r.map(|_| out.display().to_string())
+            } else {
+                export::snapshot(Path::new(&src), t, &out).map(|_| out.display().to_string())
+            };
             log(&format!("snapshot: {r:?}"));
             let _ = proxy.send_event(UserEv::Snapshot(r));
         });
@@ -1595,7 +1716,7 @@ impl App {
     fn black_bars(&mut self) {
         if !self.side.crop.is_empty() {
             self.side.crop.clear();
-            self.set("video-crop", "");
+            self.set("video-crop", NO_CROP);
             self.toast("Black bars restored");
             return;
         }
@@ -1645,9 +1766,18 @@ impl App {
     }
 
     fn open_panel(&mut self, o: Option<Open>) {
+        // a panel opening closes the right-click menu, so it never floats in front of it
+        if o.is_some() && !self.menus.is_empty() {
+            self.close_menu();
+        }
         if self.open != o {
             if self.sub_edit.is_some() {
                 self.sub_commit();
+            }
+            self.ab_press(None);
+            self.preset_del = None;
+            if o == Some(Open::Act(Act::Filter)) {
+                self.filter_snap = self.cfg.filter_presets.clone();
             }
             self.sub_weights_open = false;
             self.kernels_open = false;
@@ -2004,6 +2134,9 @@ impl App {
     }
 
     fn close_menu(&mut self) {
+        if !self.menus.is_empty() {
+            log("menu closed");
+        }
         for i in 0..MENU_LEVELS {
             if let Some(o) = self.ov.get_mut(MENU0 as usize + i) {
                 o.set_visible(false);
@@ -2180,6 +2313,8 @@ impl App {
         let ms = t0.elapsed().as_millis();
         if ms > 30 {
             log(&format!("slow panel: {ms} ms"));
+        } else if std::env::var_os("ARKVID_TIME_PANEL").is_some() {
+            log(&format!("panel build {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0));
         }
     }
 
@@ -2208,7 +2343,20 @@ impl App {
         let sub_scroll = self.sub_scroll;
         let scroll_max = self.sub_scroll_max.clone();
         let presets = self.cfg.filter_presets.clone();
+        // hold to compare: which buttons work, their tooltips, the caption while held
+        let ab_now = self.filter_now().unwrap_or_else(|| filters::all(&presets).into_iter().nth(filters::index_of(&presets, &self.side.filter).unwrap_or(0)).unwrap_or_else(|| filters::builtins().swap_remove(0)));
+        let abt: Vec<(bool, String, String)> = (0..3u8).map(|n| {
+            let from = self.ab_from(n);
+            let (tip, cap) = filters::ab_text(n, &ab_now, from.as_ref(), self.video.is_some());
+            (from.is_some(), tip, cap)
+        }).collect();
+        let ab_on = [abt[0].0, abt[1].0, abt[2].0];
+        let ab_tips = [abt[0].1.clone(), abt[1].1.clone(), abt[2].1.clone()];
+        let ab_held = self.ab_held;
+        let ab_caption = ab_held.map(|h| abt[h as usize].2.clone()).unwrap_or_else(|| "Hold to see the video with:".into());
+        let filter_changed: Vec<Pw> = (0..5u8).filter(|&i| self.filter_undo(i).is_some()).map(Pw::FilterNum).collect();
         let filter_scroll = self.filter_scroll;
+        let preset_del = self.preset_del;
         let filter_max = self.filter_scroll_max.clone();
         let kernels_open = self.kernels_open;
         let kernel_first = self.kernel_first;
@@ -2288,6 +2436,11 @@ impl App {
                 if can_install {
                     ui.item(Pw::Install, "Install ArkVid", "for your user", false);
                 }
+            })),
+            Open::Act(Act::Snap) => (248.0, Box::new(move |ui: &mut Ui| {
+                ui.header("Snapshot", None);
+                ui.item(Pw::Snap(false), "Unfiltered (Actual) Frame", "", false);
+                ui.item(Pw::Snap(true), "Filtered Onscreen Output", "", false);
             })),
             Open::Act(Act::Zoom) => (232.0, Box::new(move |ui: &mut Ui| {
                 ui.header("Zoom", None);
@@ -2437,10 +2590,11 @@ impl App {
                 ui.column(lx.1 + 24.0, lx.1 + 24.0 + panel::FILTER_FIELDS_W);
                 ui.name_save_row("Preset name", &name, ed(Pw::FilterRename), locked, save);
                 ui.dim = locked;
+                ui.changed = filter_changed.clone();
                 let kr = ui.field_combo("Kernel", Pw::FilterKernel, filters::KERNELS[f.kernel as usize]);
                 let fields: [(&str, f32, f32, f32, String, &str); 5] = [
                     ("Halo prevention", f.halo as f32, 0.0, filters::HALO_MAX as f32, f.halo.to_string(), "%"),
-                    ("Amount", f.amount as f32, 0.0, filters::AMOUNT_MAX as f32, format!("{:.2}", f.amount as f32 / 100.0), ""),
+                    ("Sharpening", f.amount as f32, 0.0, filters::AMOUNT_MAX as f32, format!("{:.2}", f.amount as f32 / 100.0), ""),
                     ("Radius", f.radius as f32, filters::RADIUS_MIN as f32, filters::RADIUS_MAX as f32, format!("{:.2}", f.radius as f32 / 100.0), "px"),
                     ("Threshold", f.threshold as f32, 0.0, filters::THRESHOLD_MAX as f32, f.threshold.to_string(), ""),
                     ("Grain smoothing", f.grain as f32, 0.0, filters::GRAIN_MAX as f32, f.grain.to_string(), ""),
@@ -2451,10 +2605,11 @@ impl App {
                 }
                 ui.dim = false;
                 ui.gap(4.0);
+                ui.ab_row(&ab_caption, ab_held.is_some(), ab_on, ab_held, &ab_tips);
                 for n in FILTER_NOTES {
                     ui.note_wrap(n, gfx::S500);
-                    ui.gap(8.0);
                 }
+                ui.gap(8.0);
                 let bottom = ui.y - ui.d(8.0);
 
                 ui.y = top;
@@ -2470,6 +2625,7 @@ impl App {
                     }
                     rows.push(panel::PresetRow::Preset(i, &p.name, i < nb, sel == Some(i), None));
                 }
+                ui.del_ask = preset_del;
                 filter_max.set(ui.preset_list(&rows, filter_scroll, bottom));
                 ui.y = bottom;
                 ui.tail = 0.0;
@@ -2514,7 +2670,8 @@ impl App {
             Open::ConfirmRestore => self.bar.rect_of(Act::Style),
             Open::ConfirmDelete(_) => None,
         };
-        let bar_top = self.size.1 as f32 - self.bar.height_px() as f32;
+        // above the bar's content, not above Glass's fade
+        let bar_top = self.size.1 as f32 - self.bar.height_px() as f32 + self.bar.content_top_px();
         let cx = anchor.map(|r| r.left() + r.width() / 2.0).unwrap_or(self.size.0 as f32 / 2.0);
         let (pw, ph) = (pm.width() as f32, pm.height() as f32);
         let x = (cx - pw / 2.0).clamp(8.0 * s, (self.size.0 as f32 - pw - 8.0 * s).max(8.0 * s));
@@ -2670,6 +2827,7 @@ impl App {
     /// 4 grain, 5 kernel), in stored units; the file follows. A built-in stays as it is.
     fn filter_set(&mut self, i: u8, v: i64) {
         let Some(u) = self.filter_user() else { return };
+        let from = self.cfg.filter_presets[u].clone();
         let p = &mut self.cfg.filter_presets[u];
         match i {
             0 => p.halo = v.clamp(0, filters::HALO_MAX as i64) as u8,
@@ -2684,7 +2842,64 @@ impl App {
         if i == 5 {
             self.save_side();
         }
+        // a drag counts once, at its release
+        if self.slide_from.is_none() {
+            self.ab_note(from);
+        }
         self.pdirty = true;
+    }
+
+    /// The selected user preset as it is now.
+    fn filter_now(&self) -> Option<filters::Preset> {
+        self.filter_user().map(|u| self.cfg.filter_presets[u].clone())
+    }
+
+    /// Record an edit of the selected preset: `from` is the preset before it.
+    fn ab_note(&mut self, from: filters::Preset) {
+        let Some(now) = self.filter_now() else { return };
+        if now == from || now.name != from.name {
+            return;
+        }
+        if now.kernel != from.kernel {
+            self.ab_kernel = Some(from);
+        } else {
+            self.ab_value = Some(from);
+        }
+    }
+
+    /// What compare button `n` shows: 0 No Filter; 1 and 2 the selected preset before
+    /// its last kernel or value change. None: the button is off.
+    fn ab_from(&self, n: u8) -> Option<filters::Preset> {
+        self.video.as_ref()?;
+        let now = self.filter_now();
+        let same = |p: &Option<filters::Preset>| p.clone().filter(|p| now.as_ref().is_some_and(|n| n.name == p.name));
+        match n {
+            0 => Some(filters::builtins().swap_remove(0)),
+            1 => same(&self.ab_kernel),
+            _ => same(&self.ab_value),
+        }
+    }
+
+    /// Press (Some) or release (None) of a compare button.
+    fn ab_press(&mut self, n: Option<u8>) {
+        let p = n.and_then(|n| self.ab_from(n));
+        if p.is_none() && self.ab_hold.is_none() {
+            return;
+        }
+        self.ab_held = if p.is_some() { n } else { None };
+        self.ab_hold = p.map(|p| p.to_filter(true));
+        log(&format!("compare {:?}", self.ab_held));
+        self.apply_shaders();
+        self.pdirty = true;
+    }
+
+    /// The value field `i` had when the panel opened, if it differs now (the undo
+    /// button's value). Only on the same preset, by place and name.
+    fn filter_undo(&self, i: u8) -> Option<i64> {
+        let u = self.filter_user()?;
+        let (now, was) = (self.cfg.filter_presets.get(u)?, self.filter_snap.get(u)?);
+        let v = was.field(i);
+        (was.name == now.name && v != now.field(i)).then_some(v)
     }
 
     /// Unsaved preset changes: values or a name since the last save, or a name being typed.
@@ -2850,6 +3065,33 @@ impl App {
                 self.edit = Some(substyle::fmt_n(self.sub_num(i).round_to(i), 4));
                 self.edit_fresh = true;
             }
+            w => self.panel_click(w, 0.0),
+        }
+        if std::env::var_os("ARKVID_HITS").is_some() {
+            log(&format!("tab to {:?}", ORDER[next]));
+        }
+        self.pdirty = true;
+    }
+
+    /// Tab / Shift+Tab through the Filters panel's text fields: the preset name, then
+    /// its five values, round. A built-in preset is locked and has none.
+    fn filter_tab(&mut self, back: bool) {
+        if self.filter_user().is_none() {
+            return;
+        }
+        const ORDER: [Pw; 6] = [Pw::FilterRename, Pw::FilterNum(0), Pw::FilterNum(1), Pw::FilterNum(2), Pw::FilterNum(3), Pw::FilterNum(4)];
+        let n = ORDER.len();
+        let at = self.sub_edit.and_then(|c| ORDER.iter().position(|w| *w == c));
+        let next = match (at, back) {
+            (None, false) => 0,
+            (None, true) => n - 1,
+            (Some(i), false) => (i + 1) % n,
+            (Some(i), true) => (i + n - 1) % n,
+        };
+        self.kernels_open = false;
+        self.sub_commit();
+        match ORDER[next] {
+            Pw::FilterRename => self.filter_rename_start(),
             w => self.panel_click(w, 0.0),
         }
         if std::env::var_os("ARKVID_HITS").is_some() {
@@ -3054,6 +3296,10 @@ impl App {
                     self.osd("Updates are off in a development build", false);
                 }
             }
+            Pw::Snap(onscreen) => {
+                self.open_panel(None);
+                self.snapshot(onscreen);
+            }
             Pw::Zoom(99) => {
                 let (w, h) = (self.getf("dwidth").unwrap_or(0.0), self.getf("dheight").unwrap_or(0.0));
                 if w > 0.0 && h > 0.0 {
@@ -3211,7 +3457,15 @@ impl App {
                 self.filter_scroll = usize::MAX;
                 self.filter_rename_start();
             }
+            // the row asks first: its copy button becomes a check, its trash a cross
             Pw::FilterDelete(i) => {
+                if i >= filters::builtin_count() {
+                    self.preset_del = Some(i);
+                }
+            }
+            Pw::PresetDeleteNo => self.preset_del = None,
+            Pw::PresetDeleteYes => {
+                let Some(i) = self.preset_del.take() else { return };
                 let Some(u) = i.checked_sub(filters::builtin_count()) else { return };
                 if u >= self.cfg.filter_presets.len() {
                     return;
@@ -3228,6 +3482,13 @@ impl App {
                 // the menu opens with the kernel in use in its middle
                 let n = filters::KERNELS.len() - 1;
                 self.kernel_first = (self.side.filter.kernel as usize - 1).saturating_sub(KERNEL_ROWS / 2).min(n - KERNEL_ROWS);
+            }
+            Pw::FilterAb(n) => self.ab_press(Some(n)),
+            Pw::FilterUndo(i) => {
+                if let Some(v) = self.filter_undo(i) {
+                    self.filter_set(i, v);
+                    self.save_side();
+                }
             }
             Pw::FilterKernelPick(k) => {
                 self.kernels_open = false;
@@ -3724,7 +3985,8 @@ impl App {
             _ => None,
         });
         // a cut-off name in a panel list shows in full
-        let tip = tip.or_else(|| self.phover.filter(|_| self.open.is_some()).and_then(panel::tip_for).map(|n| (n, Some(self.pcursor))));
+        // no tooltip while a compare button is held; it comes back on release
+        let tip = tip.or_else(|| self.phover.filter(|_| self.open.is_some() && self.ab_held.is_none()).and_then(panel::tip_for).map(|n| (n, Some(self.pcursor))));
         let Some((text, anchor)) = tip else {
             // fade out over 125 ms, then hide
             if self.tip_fade.1 > 0.0 {
@@ -3926,9 +4188,16 @@ impl App {
                     self.kernels_open = false;
                     self.pdirty = true;
                 }
+                if self.preset_del.is_some() && !matches!(hit.map(|h| h.w), Some(Pw::PresetDeleteYes | Pw::PresetDeleteNo)) {
+                    self.preset_del = None;
+                    self.pdirty = true;
+                }
                 if let Some(h) = hit {
                     if h.slide.is_some() {
                         self.pdrag = Some(h.w);
+                        if matches!(h.w, Pw::FilterSlider(_)) {
+                            self.slide_from = self.filter_now();
+                        }
                     }
                     if let Pw::SubNum(i) = h.w {
                         // also on the field being typed in: a drag there applies the typing first
@@ -3939,6 +4208,10 @@ impl App {
                 }
             }
             Kind::Up(..) => {
+                self.ab_press(None);
+                if let Some(from) = self.slide_from.take() {
+                    self.ab_note(from);
+                }
                 if let Some((w, _, _, moved)) = self.sub_drag.take() {
                     if moved {
                         self.cfg.save();
@@ -4144,9 +4417,13 @@ impl App {
     fn key(&mut self, key: &Key) {
         self.hold_cancel();
         let ctrl = self.mods.control_key() || self.mods.super_key();
-        // Tab moves between the subtitle panel's fields
+        // Tab moves between a panel's fields
         if matches!(key, Key::Named(NamedKey::Tab)) && self.open == Some(Open::Act(Act::Sub)) {
             self.sub_tab(self.mods.shift_key());
+            return;
+        }
+        if matches!(key, Key::Named(NamedKey::Tab)) && self.open == Some(Open::Act(Act::Filter)) {
+            self.filter_tab(self.mods.shift_key());
             return;
         }
         // Esc closes the weight menu first
@@ -4293,6 +4570,13 @@ impl App {
             }
             // Del: the playing file to the bin; Shift+Del: for good. Both ask first.
             Key::Named(NamedKey::Delete) => self.ask_delete(self.mods.shift_key()),
+            // Mac keyboards: the Delete key (Backspace) does what Del does on Windows
+            Key::Named(NamedKey::Backspace) if cfg!(target_os = "macos") && drawer_keys => {
+                self.pl.remove_selected();
+                self.sync_next();
+                self.ddirty = true;
+            }
+            Key::Named(NamedKey::Backspace) if cfg!(target_os = "macos") => self.ask_delete(self.mods.shift_key()),
             // Esc closes what is open first (a panel, the drawer, fullscreen); with nothing
             // open, it opens files
             Key::Named(NamedKey::Escape) => {
@@ -5087,6 +5371,13 @@ impl App {
             // macOS test hook: a click or move at window pixel (x, y), sent through the
             // window as AppKit events (posted mouse events never reach a background app)
             #[cfg(target_os = "macos")]
+            // macOS test hook: layer draws and spare draws so far
+            #[cfg(target_os = "macos")]
+            Some("arkvid-draws") => {
+                let (l, sp) = mac_video::draws();
+                log(&format!("draws: layer {l} spare {sp}"));
+            }
+            #[cfg(target_os = "macos")]
             Some("arkvid-dump-video") => mac_video::dump_to(a.get(1).map(String::as_str).unwrap_or("")),
             #[cfg(target_os = "macos")]
             Some("arkvid-key") => mac::test_key(self.hwnd, a.get(1).map(String::as_str).unwrap_or("")),
@@ -5475,6 +5766,15 @@ fn main() {
         kernel_first: 0,
         filter_press: None,
         filter_saved_at: None,
+        filter_snap: Vec::new(),
+        applied: std::collections::HashMap::new(),
+        render_q: None,
+        preset_del: None,
+        ab_hold: None,
+        ab_held: None,
+        ab_kernel: None,
+        ab_value: None,
+        slide_from: None,
         sub_edit: None,
         edit_fresh: false,
         sub_hsb: None,

@@ -18,6 +18,8 @@ pub enum Pw {
     SubKeySave,
     SubKeyLater,
     Zoom(u8),
+    /// snapshot: false the source frame, true what the window shows
+    Snap(bool),
     SubOff,
     SubTrack(i64),
     SubSearch,
@@ -47,6 +49,11 @@ pub enum Pw {
     /// preset fields: 0 halo prevention, 1 amount, 2 radius, 3 threshold, 4 grain
     FilterSlider(u8),
     FilterNum(u8),
+    /// the undo button inside a changed preset value box: back to the value the panel
+    /// opened with
+    FilterUndo(u8),
+    /// hold to compare: 0 unfiltered, 1 the kernel before, 2 the value before
+    FilterAb(u8),
     /// the selected preset's name, being typed
     FilterRename,
     /// the preset list's box, for the wheel
@@ -79,6 +86,8 @@ pub enum Pw {
     /// "Delete this file?": Delete and Cancel
     DeleteYes,
     DeleteNo,
+    PresetDeleteYes,
+    PresetDeleteNo,
     SubOverride,
 }
 
@@ -111,6 +120,8 @@ pub struct Ui<'a> {
     pub sel_all: bool,
     /// number fields whose value differs from its default: they show a reset button on hover
     pub changed: Vec<Pw>,
+    /// the preset row asking "delete?"
+    pub del_ask: Option<usize>,
     /// controls drawn greyed and without targets (a built-in filter preset's fields)
     pub dim: bool,
 }
@@ -138,7 +149,7 @@ pub const FILTER_FIELDS_W: f32 = 344.0;
 pub const FILTER_PANEL_W: f32 = PAD + FILTER_LIST_W + 24.0 + FILTER_FIELDS_W + PAD;
 /// A field row's label column, and its value box.
 const FIELD_LABEL_W: f32 = 112.0;
-const FIELD_VALUE_W: f32 = 72.0;
+const FIELD_VALUE_W: f32 = 88.0;
 
 /// Side padding, and the gap between stacked controls (4 px read as crammed).
 const PAD: f32 = 16.0;
@@ -481,6 +492,48 @@ impl<'a> Ui<'a> {
         self.tail = 0.0;
     }
 
+    /// Hold to compare (ArkImage 1.3.8): a caption, then three buttons across the
+    /// column, 12 px apart. `caption` names what a held button shows; `lit` draws it
+    /// brighter. An off button keeps its target, so its tooltip says why it is off.
+    pub fn ab_row(&mut self, caption: &str, lit: bool, on: [bool; 3], held: Option<u8>, tips: &[String; 3]) {
+        let (x0, x1) = (self.x0(), self.x1());
+        let cap = self.fonts.fit(caption, self.d(12.0), Face::Ui, x1 - x0);
+        let y = self.y;
+        self.text(&cap, 12.0, Face::Ui, x0, y + self.d(12.0), if lit { S300 } else { S500 });
+        self.y += self.d(16.0 + 8.0);
+        let (h, gap) = (self.d(CONTROL_H), self.d(12.0));
+        let bw = (x1 - x0 - 2.0 * gap) / 3.0;
+        let y = self.y;
+        for (i, label) in AB_LABELS.iter().enumerate() {
+            let id = Pw::FilterAb(i as u8);
+            let r = rect(x0 + (bw + gap) * i as f32, y, bw, h);
+            self.tips.push((id, tips[i].clone()));
+            if on[i] {
+                self.button_at(id, label, held == Some(i as u8), r);
+            } else {
+                self.hits.push(PHit { w: id, r, slide: None });
+                self.flat_button(label, r);
+            }
+        }
+        self.y += h + self.d(12.0);
+        self.tail = 0.0;
+    }
+
+    /// A button that does nothing now: greyed, as Save on a built-in preset.
+    fn flat_button(&mut self, label: &str, r: Rect) {
+        if let Some(pm) = self.pm.as_mut() {
+            rrect(pm, r, self.s * 6.0, &paint(PANEL2, 1.0));
+        }
+        let tw = self.tw(label, 13.0, Face::Medium);
+        let icon = button_icon(label);
+        let (iw, gap) = if icon.is_some() { (self.d(14.0), self.d(6.0)) } else { (0.0, 0.0) };
+        let x = r.left() + (r.width() - tw - iw - gap) / 2.0;
+        if let (Some((svg, _)), Some(pm)) = (icon, self.pm.as_mut()) {
+            self.icons.draw(pm, svg, S500, iw, x + iw / 2.0, r.top() + r.height() / 2.0);
+        }
+        self.text(label, 13.0, Face::Medium, x + iw + gap, r.top() + self.d(21.0), S500);
+    }
+
     /// A label at the left of a field row, level with a 32 px control.
     fn row_label(&mut self, t: &str) {
         let (x0, y) = (self.x0(), self.y);
@@ -593,22 +646,25 @@ impl<'a> Ui<'a> {
                             rrect(pm, rr, self.s * 6.0, &paint(PANEL2, hot));
                         }
                     }
-                    let show = typing.is_none() && (sel || hot > 0.0 || self.is_hot(id));
+                    let ask = self.del_ask == Some(i);
+                    let show = typing.is_none() && (ask || sel || hot > 0.0 || self.is_hot(id));
                     let mut ix = rx1 - self.d(INSET) - icon / 2.0 - if sel { self.d(4.0) } else { 0.0 };
                     let mut room = rx1 - rx0 - 2.0 * self.d(INSET);
                     if show {
+                        // asking: the trash is a cross (cancel), the copy a red check (delete)
+                        let (del, clone) = if ask { (Pw::PresetDeleteNo, Pw::PresetDeleteYes) } else { (del, clone) };
                         if !builtin {
                             let c = mix(S400, S100, self.hot(del));
                             if let Some(pm) = self.pm.as_mut() {
-                                self.icons.draw(pm, TRASH_ICON, c, icon, ix, mid);
+                                self.icons.draw(pm, if ask { X_ICON } else { TRASH_ICON }, c, icon, ix, mid);
                             }
                             targets.push(PHit { w: del, r: rect(ix - icon / 2.0 - self.d(4.0), ry, icon + self.d(8.0), row), slide: None });
                             ix -= icon + self.d(8.0);
                             room -= icon + self.d(8.0);
                         }
-                        let c = mix(S400, S100, self.hot(clone));
+                        let c = if ask { mix(RED, 0xFCA5A5, self.hot(clone)) } else { mix(S400, S100, self.hot(clone)) };
                         if let Some(pm) = self.pm.as_mut() {
-                            self.icons.draw(pm, COPY_ICON, c, icon, ix, mid);
+                            self.icons.draw(pm, if ask { CHECK } else { COPY_ICON }, c, icon, ix, mid);
                         }
                         targets.push(PHit { w: clone, r: rect(ix - icon / 2.0 - self.d(4.0), ry, icon + self.d(8.0), row), slide: None });
                         room -= icon + self.d(8.0);
@@ -720,6 +776,7 @@ impl<'a> Ui<'a> {
         // before the field, so it wins the click
         let reset = match id {
             Pw::SubNum(n) if editing.is_none() && self.changed.contains(&id) && (self.is_hot(id) || self.is_hot(Pw::SubReset(n))) => Some(Pw::SubReset(n)),
+            Pw::FilterNum(n) if editing.is_none() && self.changed.contains(&id) && (self.is_hot(id) || self.is_hot(Pw::FilterUndo(n))) => Some(Pw::FilterUndo(n)),
             _ => None,
         };
         let rb = rect(r.right() - self.d(28.0), r.top() + self.d(4.0), self.d(24.0), r.height() - self.d(8.0));
@@ -754,7 +811,16 @@ impl<'a> Ui<'a> {
         let room = r.width() - 2.0 * self.d(INSET) - uw;
         let shown = editing.unwrap_or(value);
         let face = if value.starts_with('#') { Face::Mono } else { Face::Ui };
-        let t = if editing.is_some() { shown.to_string() } else { self.fonts.fit(shown, self.d(13.0), face, room) };
+        // typing: the end of the text, where the caret is, stays inside the box
+        let t = if editing.is_some() {
+            let mut t = shown.to_string();
+            while !t.is_empty() && self.tw(&t, 13.0, face) + self.s > room {
+                t.remove(0);
+            }
+            t
+        } else {
+            self.fonts.fit(shown, self.d(13.0), face, room)
+        };
         let selected = editing.is_some() && self.sel_all && !t.is_empty();
         if selected {
             let sw = self.tw(&t, 13.0, face);
@@ -1021,16 +1087,29 @@ fn button_icon(label: &str) -> Option<(&'static str, bool)> {
         "Export clip" | "Exporting\u{2026}" => (FILE_EXPORT_ICON, false),
         "Show in folder" => (FOLDER_ICON, false),
         "Clear LUT" => (ERASER_ICON, false),
+        "Unfiltered" => (EYE_OFF_ICON, false),
+        "Last kernel" => (HISTORY_ICON, false),
+        "Last value" => (ADJUST_ICON, false),
         l if l.ends_with('\u{2026}') => (FOLDER_OPEN_ICON, false),
         _ => return None,
     })
 }
+
+/// The hold-to-compare buttons under the preset fields, in order.
+pub const AB_LABELS: [&str; 3] = ["Unfiltered", "Last kernel", "Last value"];
+
+// Tabler "eye-off", "history" and "adjustments-horizontal"
+const EYE_OFF_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.585 10.587a2 2 0 0 0 2.829 2.828"/><path d="M16.681 16.673a8.717 8.717 0 0 1 -4.681 1.327c-3.6 0 -6.6 -2 -9 -6c1.272 -2.12 2.712 -3.678 4.32 -4.674m2.86 -1.146a9.055 9.055 0 0 1 1.82 -.18c3.6 0 6.6 2 9 6c-.666 1.11 -1.379 2.067 -2.138 2.87"/><path d="M3 3l18 18"/></g>"#;
+const HISTORY_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8l0 4l2 2"/><path d="M3.05 11a9 9 0 1 1 .5 4m-.5 5v-5h5"/></g>"#;
+const ADJUST_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0"/><path d="M4 6l8 0"/><path d="M16 6l4 0"/><path d="M6 12a2 2 0 1 0 4 0a2 2 0 1 0 -4 0"/><path d="M4 12l2 0"/><path d="M10 12l10 0"/><path d="M15 18a2 2 0 1 0 4 0a2 2 0 1 0 -4 0"/><path d="M4 18l11 0"/><path d="M19 18l1 0"/></g>"#;
 
 // Tabler "copy", "trash" and "lock"
 const COPY_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 9.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z"/><path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"/></g>"#;
 const TRASH_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7l16 0"/><path d="M10 11l0 6"/><path d="M14 11l0 6"/><path d="M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2 -2l1 -12"/><path d="M9 7v-3a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v3"/></g>"#;
 const LOCK_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-6z"/><path d="M11 16a1 1 0 1 0 2 0a1 1 0 0 0 -2 0"/><path d="M8 11v-4a4 4 0 1 1 8 0v4"/></g>"#;
 const RESET_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14l-4 -4l4 -4"/><path d="M5 10h11a4 4 0 1 1 0 8h-1"/></g>"#; // Tabler "arrow-back-up" (undo)
+/// Tailwind red-400: the check that confirms a preset delete
+const RED: u32 = 0xF87171;
 const CHEVRON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6l6 -6"/></g>"#;
 
 pub const X_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></g>"#;
@@ -1047,7 +1126,7 @@ pub fn render(
     mut build: impl FnMut(&mut Ui),
 ) -> (Pixmap, Vec<PHit>) {
     let w = (width_dp * s).round();
-    let mut ui = Ui { pm: None, s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false, changed: Vec::new(), dim: false };
+    let mut ui = Ui { pm: None, s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false, changed: Vec::new(), dim: false, del_ask: None };
     ui.y = ui.d(8.0);
     build(&mut ui);
     // 16 px under the last control, as at the sides, whatever gap it left
@@ -1056,7 +1135,7 @@ pub fn render(
     rrect(&mut pm, rect(0.0, 0.0, w, h), s * 12.0, &paint(LINE, 1.0));
     rrect(&mut pm, rect(s, s, w - 2.0 * s, h - 2.0 * s), s * 11.0, &paint(PANEL, 0.97));
     let Ui { fonts, icons, .. } = ui;
-    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false, changed: Vec::new(), dim: false };
+    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false, changed: Vec::new(), dim: false, del_ask: None };
     ui.y = ui.d(8.0);
     build(&mut ui);
     TIPS.with(|t| *t.borrow_mut() = std::mem::take(&mut ui.tips));
