@@ -819,6 +819,8 @@ impl App {
             looping: self.loop_mode != LoopMode::Off,
             ab_a: self.ab.0,
             ab_b: self.ab.1,
+            on_a: false,
+            on_b: false,
             ab_loop: self.loop_mode == LoopMode::Ab,
             speed: f("speed").unwrap_or(1.0),
             hdr: self.side.hdr,
@@ -841,6 +843,10 @@ impl App {
         // While the speed hold runs, the bar shows the held speed but the
         // speed menu keeps its own value.
         let raw_pos = v.pos;
+        // on a point within half a frame: its button turns red (set_point's own test)
+        let fps = f("container-fps").filter(|x| *x > 0.0).unwrap_or(30.0);
+        let near = |p: Option<f64>| !idle && p.is_some_and(|p| (p - raw_pos).abs() < 0.5 / fps);
+        (v.on_a, v.on_b) = (near(self.ab.0), near(self.ab.1));
         v.pos = (v.pos * 10.0).round() / 10.0;
         v.cached = (v.cached * 2.0).round() / 2.0;
         let old = std::mem::replace(&mut self.view, v);
@@ -1175,13 +1181,34 @@ impl App {
         }
     }
 
+    /// Times the seek bar snaps to: A, B and every marker.
+    fn snap_marks(&self) -> Vec<f64> {
+        let mut v: Vec<f64> = self.side.markers.iter().map(|m| m.t).collect();
+        v.extend(self.ab.0);
+        v.extend(self.ab.1);
+        v
+    }
+
     /// Set the In (A) or Out (B) point at the play head. B before A swaps them. Both
     /// set: the loop goes to A-B. A play head outside A to B jumps to A.
     fn set_point(&mut self, a: bool) {
         if self.video.is_none() {
             return;
         }
-        let t = self.view.pos;
+        let t = self.getf("time-pos").unwrap_or(self.view.pos);
+        // On the point already: the same key takes it away
+        let fps = self.getf("container-fps").filter(|f| *f > 0.0).unwrap_or(30.0);
+        let cur = if a { self.ab.0 } else { self.ab.1 };
+        if cur.is_some_and(|p| (p - t).abs() < 0.5 / fps) {
+            if a { self.ab.0 = None } else { self.ab.1 = None }
+            if self.open == Some(Open::Act(Act::Cut)) {
+                self.open_panel(None);
+            }
+            self.apply_loop();
+            log(&format!("points {:?}, loop {:?}", self.ab, self.loop_mode));
+            self.osd(format!("{} point removed", if a { "In" } else { "Out" }), false);
+            return;
+        }
         if a { self.ab.0 = Some(t) } else { self.ab.1 = Some(t) }
         if let (Some(x), Some(y)) = self.ab {
             if y < x {
@@ -1485,6 +1512,38 @@ impl App {
         }
     }
 
+    /// The picture settings shown on screen, for an export with effects: the same
+    /// values, shaders and LUT as apply_shaders, and the HDR fixer.
+    fn screen_fx(&mut self) -> export::Effects {
+        let c = self.side.color.clone();
+        let mut fx = export::Effects { hdr_fix: self.side.hdr, ..Default::default() };
+        let dir = self.shader_dir.to_string_lossy().replace('\\', "/");
+        let (_, mut shaders) = filters::apply(&self.side.filter, &dir);
+        if c.on {
+            (fx.brightness, fx.contrast, fx.saturation, fx.gamma) = (c.brightness, c.contrast, c.saturation, c.gamma);
+            if c.temperature != 0 || c.shadows != 0 || c.mids != 0 || c.highlights != 0 {
+                shaders.push(format!("{dir}/color.glsl"));
+            }
+            if c.lut.to_lowercase().ends_with(".cube") {
+                fx.lut = c.lut.clone();
+            } else if !c.lut.is_empty() {
+                if let Some(p) = filters::lut_shader(&c.lut, &self.shader_dir) {
+                    shaders.push(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        fx.shaders = shaders;
+        fx.opts = format!(
+            "temperature={:.2},shadows={:.2},mids={:.2},highlights={:.2},{}",
+            c.temperature as f64 / 100.0,
+            c.shadows as f64 / 100.0,
+            c.mids as f64 / 100.0,
+            c.highlights as f64 / 100.0,
+            filters::sharpen_opts(&self.side.filter)
+        );
+        fx
+    }
+
     // ------------------------------------------------------------- actions
 
     fn act(&mut self, a: Act, right: bool, x: f32) {
@@ -1619,7 +1678,7 @@ impl App {
                 self.osd(if self.cfg.always_on_top { "Always on top: on" } else { "Always on top: off" }, false);
             }
             Act::Seek => {
-                let t = self.bar.track_frac(Act::Seek, x) * self.view.dur;
+                let t = self.bar.seek_snap(x, self.view.dur, &self.snap_marks());
                 if right {
                     return;
                 }
@@ -1646,6 +1705,9 @@ impl App {
                 let v = (self.bar.track_frac(Act::Vol, x) * 200.0).round();
                 self.set("volume", &format!("{v}"));
                 self.set("mute", "no");
+            }
+            Act::Cut if self.open != Some(Open::Act(Act::Cut)) && (self.ab.0.is_none() || self.ab.1.is_none()) => {
+                self.osd("Set A (I) and B (O) first", false);
             }
             Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter | Act::Style | Act::Markers | Act::Snap => {
                 let o = Some(Open::Act(a));
@@ -2035,10 +2097,13 @@ impl App {
         let width = if level == menu::Level::Speed { 160.0 } else { 232.0 };
         // submenus of choices keep a tick column; the main menu has none
         let ticks = level != menu::Level::Main;
+        let cut_off = self.ab.0.is_none() || self.ab.1.is_none();
         let (pm, hits) = panel::render(width, 0.0, self.bar.scale, hover, &mut self.bar.fonts, &mut self.bar.icons, |ui| {
             for r in &rows {
                 match r {
                     None => ui.sep(),
+                    // Loop Cutter waits for both points
+                    Some((menu::Item::Cutter, label, right, _)) if cut_off => ui.menu_row_off(label, right, ticks),
                     Some((item, label, right, on)) => ui.menu_row(Pw::Menu(item.code()), label, right, *on, ticks),
                 }
             }
@@ -2387,7 +2452,7 @@ impl App {
         let tracks = self.sub_tracks();
         let sid = self.mpv().get("sid").unwrap_or_default();
         let ab = (self.view.ab_a, self.view.ab_b);
-        let cfg = (self.cfg.export_mode, self.cfg.export_scale);
+        let cfg = (self.cfg.export_mode, self.cfg.export_scale, self.cfg.export_fx);
         let cut_status = self.cutter.status.clone();
         let cut_last = self.cutter.last.is_some();
         let cut_busy = self.cutter.rx.is_some();
@@ -2481,9 +2546,9 @@ impl App {
                         ui.note("of your own has its own daily limit.", gfx::S300);
                     }
                 }
-                ui.button(Pw::SubKeyGet, "Get a free key at opensubtitles.com", false);
+                ui.button(Pw::SubKeyGet, "Get A Free Key At OpenSubtitles.com", false);
                 ui.field(Pw::SubKeyField, edit.as_deref().unwrap_or(""), concat!("Paste your API key (", ctrl!(), "+V)"), true);
-                ui.buttons2((Pw::SubKeySave, "Save", true), (Pw::SubKeyLater, "Not now", false));
+                ui.buttons2((Pw::SubKeySave, "Save", true), (Pw::SubKeyLater, "Not Now", false));
             })),
             Open::Act(Act::Style) => (panel::STYLE_PANEL_W, Box::new(move |ui: &mut Ui| {
                 ui.header("Bar style", None);
@@ -2563,7 +2628,7 @@ impl App {
                 ui.y = top;
                 ui.column(l.0, l.1);
                 ui.label("Subtitles");
-                ui.buttons2((Pw::SubLoadFile, "Load file\u{2026}", false), (Pw::SubSearch, "Find online", true));
+                ui.buttons2((Pw::SubLoadFile, "Load File\u{2026}", false), (Pw::SubSearch, "Find Online", true));
                 ui.gap(8.0);
                 // sync: the subtitles' delay, 50 ms a step (also < and >); the user asked
                 // for the words: which way each button moves them
@@ -2602,25 +2667,37 @@ impl App {
                     _ => ui.note("Set A and B with the A-B button first (L).", gfx::ROSE),
                 }
                 ui.note("Cut", gfx::S500);
-                ui.chips(&[Pw::CutMode(0), Pw::CutMode(1)], &["Lossless", "Smart cut"], Some(cfg.0 as usize));
+                // effects on: Lossless is off, and the cut is Smart Cut
+                let mode = if cfg.2 { 1 } else { cfg.0 };
+                ui.chips_off(&[Pw::CutMode(0), Pw::CutMode(1)], &["Lossless", "Smart Cut"], Some(mode as usize), if cfg.2 { &[0] } else { &[] });
+                let hint = if cfg.2 {
+                    "Color correction, filters and HDR fixer settings will be applied to the exported output."
+                } else if mode == 0 {
+                    "No re-encode; cuts land on keyframes."
+                } else {
+                    "Exact frames. Source export re-encodes only the edge frames."
+                };
+                ui.note_wrap(hint, gfx::S400);
                 ui.note("Size", gfx::S500);
                 let sizes = [100u8, 66, 50, 33, 25];
                 let ids: Vec<Pw> = sizes.iter().map(|&v| Pw::CutScale(v)).collect();
                 ui.chips(&ids, &["100%", "66%", "50%", "33%", "25%"], sizes.iter().position(|&v| v == cfg.1));
-                let hint = if cfg.1 != 100 {
-                    "Scaled clips are re-encoded."
-                } else if cfg.0 == 0 {
-                    "No re-encode; cuts land on keyframes."
+                if cfg.1 != 100 {
+                    ui.note("Scaled clips are re-encoded.", gfx::S400);
+                }
+                ui.toggle_row(Pw::CutFx, "Export Video With Applied Effects", cfg.2);
+                if cut_busy {
+                    ui.button(Pw::CutExport, "Exporting\u{2026}", false);
+                } else if mode == 1 {
+                    ui.buttons3([(Pw::CutEnc(0), "Source", true), (Pw::CutEnc(1), "H.264", false), (Pw::CutEnc(2), "H.265", false)]);
                 } else {
-                    "Exact frames; only the edges are re-encoded."
-                };
-                ui.note(hint, gfx::S400);
-                ui.button(Pw::CutExport, if cut_busy { "Exporting\u{2026}" } else { "Export clip" }, !cut_busy);
+                    ui.button(Pw::CutExport, "Export Clip", true);
+                }
                 if !cut_status.is_empty() {
                     ui.note(&cut_status, gfx::S400);
                 }
                 if cut_last {
-                    ui.button(Pw::CutReveal, "Show in folder", false);
+                    ui.button(Pw::CutReveal, "Show In Folder", false);
                 }
             })),
             Open::Act(Act::Color) => (296.0, Box::new(move |ui: &mut Ui| {
@@ -2767,7 +2844,7 @@ impl App {
     fn delete_playing(&mut self, forever: bool) {
         let Some(path) = self.video.clone() else { return };
         let p = path.to_string_lossy().to_string();
-        let side = sidecar::beside(&path);
+        let side = sidecar::fallback(&path);
         let idx = self.pl.items.iter().position(|e| e.path == p);
         let has_next = self.pl.next().is_some_and(|n| n.path != p);
         if has_next {
@@ -3456,15 +3533,22 @@ impl App {
             Pw::SubSyncMinus => self.sub_sync(-0.05),
             Pw::SubSyncPlus => self.sub_sync(0.05),
             Pw::SubResult(i) => self.download_sub(i),
+            // Lossless cannot carry effects: its chip is off while they are on
+            Pw::CutMode(0) if self.cfg.export_fx => {}
             Pw::CutMode(m) => {
                 self.cfg.export_mode = m;
+                self.cfg.save();
+            }
+            Pw::CutFx => {
+                self.cfg.export_fx = !self.cfg.export_fx;
                 self.cfg.save();
             }
             Pw::CutScale(v) => {
                 self.cfg.export_scale = v;
                 self.cfg.save();
             }
-            Pw::CutExport => self.export_clip(),
+            Pw::CutExport => self.export_clip(0),
+            Pw::CutEnc(k) => self.export_clip(k),
             Pw::CutReveal => {
                 if let Some(p) = &self.cutter.last {
                     overlay_win::reveal(&p.to_string_lossy());
@@ -3719,7 +3803,8 @@ impl App {
 
     // --------------------------------------------------------------- export
 
-    fn export_clip(&mut self) {
+    /// `enc`: 0 the chosen cut, 1 H.264, 2 H.265 (the whole range re-encoded).
+    fn export_clip(&mut self, enc: u8) {
         if self.cutter.rx.is_some() {
             return;
         }
@@ -3728,11 +3813,17 @@ impl App {
             return;
         };
         let Some(src) = self.video.clone() else { return };
-        let mode = if self.cfg.export_mode == 0 { export::Mode::Lossless } else { export::Mode::Smart };
+        let fx = self.cfg.export_fx.then(|| self.screen_fx());
+        let mode = match enc {
+            1 => export::Mode::H264,
+            2 => export::Mode::H265,
+            _ if self.cfg.export_mode == 0 && fx.is_none() => export::Mode::Lossless,
+            _ => export::Mode::Smart,
+        };
         let scale = self.cfg.export_scale;
         // ask where the clip goes: the folder used last (first time: the video's own, or
         // Videos when that cannot be written), the usual name filled in
-        let ext = export::container(&src);
+        let ext = export::clip_container(&src, mode);
         let auto = export::out_path(&src, a, b, scale, &ext);
         let name = auto.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut dir = self.cfg.export_dir.clone();
@@ -3751,7 +3842,7 @@ impl App {
         self.cutter.status = "Starting".into();
         let p = self.proxy.clone();
         let (txw, rxw) = channel::<Progress>();
-        std::thread::spawn(move || export::export(src, a, b, mode, scale, Some(to), txw));
+        std::thread::spawn(move || export::export(src, a, b, mode, scale, Some(to), fx, txw));
         std::thread::spawn(move || {
             for m in rxw {
                 let end = matches!(m, Progress::Done(_) | Progress::Failed(_));
@@ -3820,7 +3911,7 @@ impl App {
                         self.cutter.rx = None;
                         log(&format!("export done: {}", p.display()));
                         self.toast("Clip exported");
-                        // the panel shows "Show in folder" now, not at the next redraw
+                        // the panel shows "Show In Folder" now, not at the next redraw
                         self.pdirty = true;
                         break;
                     }
@@ -4010,6 +4101,8 @@ impl App {
                 let top = h as f32 - bh as f32;
                 let list: Vec<String> = self.bar.hits.iter().filter(|h| !matches!(h.act, Act::Marker(_) | Act::Seek | Act::Vol)).map(|h| format!("{:?}@{},{}", h.act, (h.r.left() + h.r.width() / 2.0).round(), (top + h.r.top() + h.r.height() / 2.0).round())).collect();
                 log(&format!("bar: {}", list.join(" ")));
+                let t = self.bar.seek_track;
+                log(&format!("seek track {:.1}..{:.1} at {:.0}", t.left(), t.right(), top + t.top() + t.height() / 2.0));
             }
             self.drawn = Some(key);
             // panels that show live values follow the bar
@@ -4054,7 +4147,7 @@ impl App {
             self.toast = None;
         }
         let tip = tip.or_else(|| match self.tip_act {
-            Some((a, t)) if t.elapsed() >= TIP_DELAY && self.show && self.open.is_none() => {
+            Some((a, t)) if t.elapsed() >= TIP_DELAY && self.show && self.open != Some(Open::Act(a)) => {
                 let name = match a {
                     Act::Marker(i) => self.side.markers.get(i).map(|m| {
                         let n = if m.name.is_empty() { "Marker".to_string() } else { m.name.clone() };
@@ -4181,7 +4274,7 @@ impl App {
             }
             Kind::Up(x, _) => {
                 if self.drag == Some(Act::Seek) && self.view.drag_seek.is_some() {
-                    let t = self.bar.track_frac(Act::Seek, x) * self.view.dur;
+                    let t = self.bar.seek_snap(x, self.view.dur, &self.snap_marks());
                     self.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
                     self.view.drag_seek = None;
                 }
@@ -5787,11 +5880,11 @@ fn main() {
     }
     update::cleanup();
     let dll = libinit::prepare().unwrap_or_else(|e| fatal(&e));
-    // Test hook: --export <src> <a> <b> <lossless|smart> <scale> runs one export.
+    // Test hook: --export <src> <a> <b> <lossless|smart|h264|h265> <scale> runs one export.
     if args.first().map(String::as_str) == Some("--export") && args.len() >= 6 {
         let (tx, rx) = channel();
-        let mode = if args[4] == "lossless" { export::Mode::Lossless } else { export::Mode::Smart };
-        export::export(PathBuf::from(&args[1]), args[2].parse().unwrap_or(0.0), args[3].parse().unwrap_or(0.0), mode, args[5].parse().unwrap_or(100), None, tx);
+        let mode = match args[4].as_str() { "lossless" => export::Mode::Lossless, "h264" => export::Mode::H264, "h265" => export::Mode::H265, _ => export::Mode::Smart };
+        export::export(PathBuf::from(&args[1]), args[2].parse().unwrap_or(0.0), args[3].parse().unwrap_or(0.0), mode, args[5].parse().unwrap_or(100), None, None, tx);
         for m in rx.try_iter() {
             println!("{m:?}");
         }

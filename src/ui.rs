@@ -97,6 +97,9 @@ pub struct View {
     pub looping: bool,
     pub ab_a: Option<f64>,
     pub ab_b: Option<f64>,
+    /// the play head sits on A (or B): its button is red, a press removes the point
+    pub on_a: bool,
+    pub on_b: bool,
     /// the loop button is in A-B form: only A to B plays, over and over
     pub ab_loop: bool,
     pub speed: f64,
@@ -208,7 +211,7 @@ pub struct Bar {
     pub scale: f32,
     pub width: f32, // physical px
     pub hits: Vec<Hit>,
-    seek_track: Rect,
+    pub seek_track: Rect,
     vol_track: Rect,
     pub fonts: Fonts,
     pub icons: Icons,
@@ -286,6 +289,22 @@ impl Bar {
     pub fn track_frac(&self, act: Act, x: f32) -> f64 {
         let t = if act == Act::Seek { self.seek_track } else { self.vol_track };
         (((x - t.left()) / t.width()) as f64).clamp(0.0, 1.0)
+    }
+
+    /// The seek time at window x `x`, snapped to the nearest of `marks` within 8 px.
+    pub fn seek_snap(&self, x: f32, dur: f64, marks: &[f64]) -> f64 {
+        let t = self.seek_track;
+        let raw = self.track_frac(Act::Seek, x) * dur;
+        if dur <= 0.0 {
+            return raw;
+        }
+        let px = |m: f64| t.left() + (m / dur) as f32 * t.width();
+        marks
+            .iter()
+            .copied()
+            .filter(|&m| (px(m) - x).abs() <= 8.0 * self.scale)
+            .min_by(|a, b| (px(*a) - x).abs().total_cmp(&(px(*b) - x).abs()))
+            .unwrap_or(raw)
     }
 
     fn item_w(&self, it: &Item) -> f32 {
@@ -432,14 +451,12 @@ impl Bar {
             rrect(pm, rect(tx0, tr.top(), fx(v.cached) - tx0, th), th, &paint(S500, 1.0));
         }
         rrect(pm, rect(tx0, tr.top(), fx(pos) - tx0, th), th, &paint(ACCENT_FILL, 1.0));
-        if let Some(a) = v.ab_a {
-            let ax = fx(a);
-            let bx = v.ab_b.map(fx).unwrap_or(ax);
-            fill(pm, rect(ax, cy - 6.0 * s, bx - ax, 12.0 * s), &paint(ACCENT, 0.24));
-            fill(pm, rect(ax - s, cy - 6.0 * s, 2.0 * s, 12.0 * s), &paint(ACCENT, 1.0));
-            if v.ab_b.is_some() {
-                fill(pm, rect(bx - s, cy - 6.0 * s, 2.0 * s, 12.0 * s), &paint(ACCENT, 1.0));
-            }
+        // the band needs both points; each tick shows on its own (B alone once drew nothing)
+        if let (Some(a), Some(b)) = (v.ab_a, v.ab_b) {
+            fill(pm, rect(fx(a), cy - 6.0 * s, fx(b) - fx(a), 12.0 * s), &paint(ACCENT, 0.24));
+        }
+        for t in [v.ab_a, v.ab_b].into_iter().flatten() {
+            fill(pm, rect(fx(t) - s, cy - 6.0 * s, 2.0 * s, 12.0 * s), &paint(ACCENT, 1.0));
         }
         for (i, &t) in v.markers.iter().enumerate() {
             let mx = fx(t);
@@ -537,6 +554,11 @@ impl Bar {
     fn draw_btn(&mut self, pm: &mut Pixmap, a: Act, x: f32, cy: f32, iw: f32, v: &View) {
         let s = self.scale;
         let r = rect(x, cy - iw / 2.0, iw, iw);
+        // Loop Cutter waits for both points: greyed, and no target
+        if a == Act::Cut && (v.ab_a.is_none() || v.ab_b.is_none()) {
+            self.icons.draw(pm, icon_svg(a, false), S600, 20.0 * s, x + iw / 2.0, cy);
+            return;
+        }
         self.hits.push(Hit { act: a, r });
         let on = match a {
             Act::Loop => v.looping,
@@ -553,6 +575,13 @@ impl Bar {
             Act::Pip => false,
             _ => false,
         };
+        // on its own point, A or B turns red: a press removes it
+        let del = (a == Act::PointA && v.on_a) || (a == Act::PointB && v.on_b);
+        if del {
+            rrect(pm, r, 8.0 * s, &paint(ROSE, 0.16));
+            self.icons.draw(pm, icon_svg(a, false), ROSE, 20.0 * s, x + iw / 2.0, cy);
+            return;
+        }
         self.btn_bg(pm, r, a, on, v);
         let c = if on || v.open == Some(a) { ACCENT } else { mix(self.fg(), S100, v.hot(a)) };
         let alt = (a == Act::Mute && v.mute) || (a == Act::Pip && self.pip) || (a == Act::Loop && v.ab_loop);

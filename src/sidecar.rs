@@ -1,9 +1,10 @@
-//! The per-video file (SPEC: Per-video file). `movie.mkv.arkvid` beside the video:
-//! hidden flag on Windows, dot prefix on macOS. A folder ArkVid cannot write to
-//! moves it to the local app folder, named by a hash of the video's path.
+//! The per-video file (SPEC: Per-video file), in ArkVid's local folder, named by a hash
+//! of the video's path. Never beside the video: a file an older version left there
+//! moves here on the first open.
 
 use crate::config;
 use std::fs;
+#[cfg(test)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -199,18 +200,35 @@ impl Sidecar {
     }
 }
 
-/// Where this video's file lives now: beside it if one is there, else the fallback
-/// if one is there, else beside it (created on first save).
+/// Where this video's file lives: always ArkVid's own folder. Nothing goes into the
+/// video's folder (the user, 2026-12-02: files beside videos litter their folders).
+/// A file an older version left beside the video moves here on the first open.
 pub fn locate(video: &Path) -> PathBuf {
+    let f = fallback(video);
     let b = beside(video);
     if b.exists() {
-        return b;
+        if !f.exists() {
+            if let Some(d) = f.parent() {
+                let _ = fs::create_dir_all(d);
+            }
+            let _ = fs::copy(&b, &f);
+        }
+        if f.exists() {
+            let _ = remove_hidden(&b);
+        }
     }
-    let f = fallback(video);
-    if f.exists() {
-        return f;
+    f
+}
+
+/// Remove a file that may carry the hidden or read-only flag.
+fn remove_hidden(p: &Path) -> std::io::Result<()> {
+    if let Ok(m) = fs::metadata(p) {
+        let mut perm = m.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        let _ = fs::set_permissions(p, perm);
     }
-    b
+    fs::remove_file(p)
 }
 
 pub fn load(video: &Path) -> (Sidecar, PathBuf) {
@@ -219,22 +237,19 @@ pub fn load(video: &Path) -> (Sidecar, PathBuf) {
     (s, p)
 }
 
-/// Write `s` to `path`; on failure write the fallback. Returns where it landed.
-pub fn save(video: &Path, path: &Path, s: &Sidecar) -> PathBuf {
-    let text = s.to_text();
-    if write_hidden(path, text.as_bytes()).is_ok() {
-        return path.to_path_buf();
-    }
+/// Write `s` to this video's file in ArkVid's folder. Returns where it landed.
+pub fn save(video: &Path, _path: &Path, s: &Sidecar) -> PathBuf {
     let f = fallback(video);
     if let Some(d) = f.parent() {
         let _ = fs::create_dir_all(d);
     }
-    let _ = fs::write(&f, text.as_bytes());
+    let _ = fs::write(&f, s.to_text().as_bytes());
     f
 }
 
 /// Windows refuses CREATE_ALWAYS on a hidden file, so an existing file is
 /// truncated in place; a new one is created, then marked hidden.
+#[cfg(test)]
 fn write_hidden(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if path.exists() {
         let mut f = fs::OpenOptions::new().write(true).truncate(true).open(path)?;
@@ -247,7 +262,7 @@ fn write_hidden(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn hide(path: &Path) {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
@@ -302,14 +317,20 @@ mod tests {
         let _ = fs::create_dir_all(&d);
         let v = d.join("clip.mp4");
         fs::write(&v, b"x").unwrap();
+        // an old hidden file beside the video moves to ArkVid's folder on open
         let p = beside(&v);
-        let _ = fs::remove_file(&p);
         let mut s = Sidecar::default();
-        assert_eq!(save(&v, &p, &s), p);
         s.position = 42.0;
-        // second write hits the hidden file
-        assert_eq!(save(&v, &p, &s), p);
-        assert_eq!(load(&v).0.position, 42.0);
+        write_hidden(&p, s.to_text().as_bytes()).unwrap();
+        let (got, at) = load(&v);
+        assert_eq!((got.position, at.clone()), (42.0, fallback(&v)));
+        assert!(!p.exists(), "the old file stays beside the video");
+        // saves never write into the video's folder
+        s.position = 7.0;
+        assert_eq!(save(&v, &p, &s), fallback(&v));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "files beside the video");
+        assert_eq!(load(&v).0.position, 7.0);
+        let _ = fs::remove_file(fallback(&v));
         let _ = fs::remove_dir_all(&d);
     }
 }

@@ -31,7 +31,11 @@ pub enum Pw {
     CutMode(u8),
     CutScale(u8),
     CutExport,
+    /// Smart cut: 0 Source, 1 H.264, 2 H.265
+    CutEnc(u8),
     CutReveal,
+    /// export with the on-screen effects
+    CutFx,
     ColorOn,
     ColorSlider(u8),
     ColorLut,
@@ -310,8 +314,30 @@ impl<'a> Ui<'a> {
         self.tail = 0.0;
     }
 
+    /// A menu row that does nothing yet: greyed, no target, no hover.
+    pub fn menu_row_off(&mut self, label: &str, right: &str, ticks: bool) {
+        let h = self.d(ROW);
+        let y = self.y;
+        let base = y + self.d(21.0);
+        let rw = if right.is_empty() { 0.0 } else { self.tw(right, 12.0, Face::Mono) + self.d(8.0 + INSET) };
+        let lx = if ticks { self.d(PAD + INSET + 20.0) } else { self.d(PAD + INSET) };
+        let label = self.fonts.fit(label, self.d(13.0), Face::Ui, self.x1() - self.d(INSET) - lx - rw.max(0.0));
+        self.text(&label, 13.0, Face::Ui, lx, base, S600);
+        if !right.is_empty() {
+            let x = self.x1() - rw + self.d(8.0);
+            self.text(right, 12.0, Face::Mono, x, base, S600);
+        }
+        self.y += h;
+        self.tail = 0.0;
+    }
+
     /// Equal chips in one row; `sel` is the chosen index.
     pub fn chips(&mut self, ids: &[Pw], labels: &[&str], sel: Option<usize>) {
+        self.chips_off(ids, labels, sel, &[]);
+    }
+
+    /// Chips where the indices in `off` are greyed and take no click.
+    pub fn chips_off(&mut self, ids: &[Pw], labels: &[&str], sel: Option<usize>, off: &[usize]) {
         let h = self.d(CONTROL_H);
         let gap = self.d(4.0);
         let (x0, x1, y) = (self.x0(), self.x1(), self.y);
@@ -320,15 +346,18 @@ impl<'a> Ui<'a> {
         for (i, (id, l)) in ids.iter().zip(labels).enumerate() {
             let x = x0 + i as f32 * (cw + gap);
             let r = rect(x, y, cw, h);
-            self.hits.push(PHit { w: *id, r, slide: None });
-            let on = sel == Some(i);
-            let hot = self.hot(*id);
+            let dead = off.contains(&i);
+            if !dead {
+                self.hits.push(PHit { w: *id, r, slide: None });
+            }
+            let on = sel == Some(i) && !dead;
+            let hot = if dead { 0.0 } else { self.hot(*id) };
             if let Some(pm) = self.pm.as_mut() {
                 let bg = if on { ACCENT_FILL } else { mix(PANEL2, S600, hot) };
                 rrect(pm, r, self.s * 6.0, &paint(bg, 1.0));
             }
             let tw = self.tw(l, 12.0, Face::Ui);
-            self.text(l, 12.0, Face::Ui, x + (cw - tw) / 2.0, y + self.d(20.0), if on { S100 } else { S300 });
+            self.text(l, 12.0, Face::Ui, x + (cw - tw) / 2.0, y + self.d(20.0), if dead { S600 } else if on { S100 } else { S300 });
         }
         self.y += h + self.d(GAP);
         self.tail = self.d(GAP);
@@ -380,6 +409,19 @@ impl<'a> Ui<'a> {
         let cw = (x1 - x0 - gap) / 2.0;
         self.button_at(a.0, a.1, a.2, rect(x0, y, cw, h));
         self.button_at(b.0, b.1, b.2, rect(x0 + cw + gap, y, cw, h));
+        self.y += h + self.d(GAP);
+        self.tail = self.d(GAP);
+    }
+
+    /// Three equal buttons in one row.
+    pub fn buttons3(&mut self, b: [(Pw, &str, bool); 3]) {
+        let h = self.d(CONTROL_H);
+        let gap = self.d(8.0);
+        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
+        let cw = (x1 - x0 - 2.0 * gap) / 3.0;
+        for (i, (id, label, primary)) in b.into_iter().enumerate() {
+            self.button_at(id, label, primary, rect(x0 + i as f32 * (cw + gap), y, cw, h));
+        }
         self.y += h + self.d(GAP);
         self.tail = self.d(GAP);
     }
@@ -1064,7 +1106,7 @@ const CHEV_L_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-l
 const CHEV_R_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6l-6 6"/></g>"#;
 const EXTERNAL_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6"/><path d="M11 13l9 -9"/><path d="M15 4h5v5"/></g>"#;
 const SEARCH_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M21 21l-6 -6"/></g>"#;
-const FILE_EXPORT_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M11.5 21h-4.5a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v5m-5 6h7m-3 -3l3 3l-3 3"/></g>"#;
+const DOWNLOAD_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2"/><path d="M7 11l5 5l5 -5"/><path d="M12 4l0 12"/></g>"#;
 const ERASER_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 20h-10.5l-4.21 -4.3a1 1 0 0 1 0 -1.41l10 -10a1 1 0 0 1 1.41 0l5 5a1 1 0 0 1 0 1.41l-9.2 9.3"/><path d="M18 13.3l-6.3 -6.3"/></g>"#;
 const REFRESH_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4"/><path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4"/></g>"#;
 const CLOCK_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0"/><path d="M12 7v5l3 3"/></g>"#;
@@ -1076,27 +1118,27 @@ fn button_icon(label: &str) -> Option<(&'static str, bool)> {
         "New Preset" => (PLUS_ICON, false),
         "Save" => (FLOPPY_ICON, false),
         "Cancel" => (X_ICON, false),
-        "Not now" => (CLOCK_ICON, false),
+        "Not Now" => (CLOCK_ICON, false),
         "Delete" => (TRASH_ICON, false),
         "Restore" => (REFRESH_ICON, false),
         "Reset" => (RESET_ICON, false),
-        "Get a free key at opensubtitles.com" => (EXTERNAL_ICON, false),
-        "Find online" => (SEARCH_ICON, false),
+        "Get A Free Key At OpenSubtitles.com" => (EXTERNAL_ICON, false),
+        "Find Online" => (SEARCH_ICON, false),
         "Earlier 50 ms" => (CHEV_L_ICON, false),
         "Later 50 ms" => (CHEV_R_ICON, true),
-        "Export clip" | "Exporting\u{2026}" => (FILE_EXPORT_ICON, false),
-        "Show in folder" => (FOLDER_ICON, false),
+        "Export Clip" | "Exporting\u{2026}" | "Source" | "H.264" | "H.265" => (DOWNLOAD_ICON, false),
+        "Show In Folder" => (FOLDER_ICON, false),
         "Clear LUT" => (ERASER_ICON, false),
         "Unfiltered" => (EYE_OFF_ICON, false),
-        "Last kernel" => (HISTORY_ICON, false),
-        "Last value" => (ADJUST_ICON, false),
+        "Last Kernel" => (HISTORY_ICON, false),
+        "Last Value" => (ADJUST_ICON, false),
         l if l.ends_with('\u{2026}') => (FOLDER_OPEN_ICON, false),
         _ => return None,
     })
 }
 
 /// The hold-to-compare buttons under the preset fields, in order.
-pub const AB_LABELS: [&str; 3] = ["Unfiltered", "Last kernel", "Last value"];
+pub const AB_LABELS: [&str; 3] = ["Unfiltered", "Last Kernel", "Last Value"];
 
 // Tabler "eye-off", "history" and "adjustments-horizontal"
 const EYE_OFF_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.585 10.587a2 2 0 0 0 2.829 2.828"/><path d="M16.681 16.673a8.717 8.717 0 0 1 -4.681 1.327c-3.6 0 -6.6 -2 -9 -6c1.272 -2.12 2.712 -3.678 4.32 -4.674m2.86 -1.146a9.055 9.055 0 0 1 1.82 -.18c3.6 0 6.6 2 9 6c-.666 1.11 -1.379 2.067 -2.138 2.87"/><path d="M3 3l18 18"/></g>"#;
@@ -1202,6 +1244,11 @@ mod tests {
         assert!(labels.len() >= 19, "found {} labels", labels.len());
         let none: Vec<&String> = labels.iter().filter(|l| button_icon(l).is_none()).collect();
         assert!(none.is_empty(), "buttons without an icon: {none:?}");
+        // Initial Caps on every word (the user, 2026-12-02); units stay as written
+        let lower: Vec<&String> = labels.iter()
+            .filter(|l| l.split(' ').any(|w| w.chars().next().is_some_and(|c| c.is_lowercase()) && !matches!(w, "ms" | "s")))
+            .collect();
+        assert!(lower.is_empty(), "buttons not in Initial Caps: {lower:?}");
     }
 
     /// Buttons, fields and chips share one height, so side-by-side rows line up.

@@ -19,6 +19,8 @@ pub struct Config {
     pub sub_languages: String,
     pub export_mode: u8,  // 0 lossless, 1 smart cut
     pub export_scale: u8, // percent: 100, 66, 50, 33, 25
+    /// clip export applies the colour, filter and HDR settings shown on screen
+    pub export_fx: bool,
     pub repeat_playlist: bool,
     /// the window stays above other windows
     pub always_on_top: bool,
@@ -56,6 +58,7 @@ impl Default for Config {
             sub_languages: "en".into(),
             export_mode: 1,
             export_scale: 100,
+            export_fx: false,
             repeat_playlist: false,
             always_on_top: false,
             pip_rect: None,

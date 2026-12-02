@@ -211,6 +211,174 @@ pub fn probe(src: &Path) -> Result<Stream, String> {
 pub enum Mode {
     Lossless,
     Smart,
+    /// The whole range re-encoded to H.264 or H.265 at the source's own bitrate.
+    H264,
+    H265,
+}
+
+impl Mode {
+    pub fn target(self) -> Option<&'static str> {
+        match self {
+            Mode::H264 => Some("h264"),
+            Mode::H265 => Some("hevc"),
+            _ => None,
+        }
+    }
+}
+
+/// The on-screen picture settings, for a clip exported with them applied.
+#[derive(Clone, Debug, Default)]
+pub struct Effects {
+    /// mpv's -100..100 values
+    pub brightness: i32,
+    pub contrast: i32,
+    pub saturation: i32,
+    pub gamma: i32,
+    /// a .cube file for libplacebo's own LUT stage
+    pub lut: String,
+    /// mpv user shaders, in mpv's order
+    pub shaders: Vec<String>,
+    /// mpv's glsl-shader-opts: name=value,...
+    pub opts: String,
+    /// the HDR fixer: tone-map with peak detection, else clip
+    pub hdr_fix: bool,
+}
+
+/// A copy of an mpv shader with each //!PARAM default set to its value in `opts`.
+fn shader_with(src: &str, opts: &[(String, String)]) -> String {
+    let mut out = String::new();
+    let mut want: Option<String> = None;
+    for l in src.lines() {
+        let t = l.trim_start();
+        if let Some(name) = t.strip_prefix("//!PARAM") {
+            want = opts.iter().find(|(k, _)| k == name.trim()).map(|(_, v)| v.clone());
+        } else if want.is_some() && !t.starts_with("//!") {
+            out.push_str(&want.take().unwrap());
+            out.push('\n');
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+/// The libplacebo filter chain for `fx`. Writes the shaders and LUT into `dir`; ffmpeg
+/// runs there, so the filter names files without drive colons. HDR goes to SDR BT.709
+/// as on screen; `st` gets the output's colour tags.
+fn fx_chain(fx: &Effects, st: &mut Stream, dir: &Path) -> Result<String, String> {
+    let opts: Vec<(String, String)> = fx.opts.split(',').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
+    let mut parts: Vec<String> = Vec::new();
+    for (i, s) in fx.shaders.iter().enumerate() {
+        let text = std::fs::read_to_string(s).map_err(|e| format!("shader {s}: {e}"))?;
+        let name = format!("fx{i}.glsl");
+        std::fs::write(dir.join(&name), shader_with(&text, &opts)).map_err(|e| e.to_string())?;
+        parts.push(format!("libplacebo=custom_shader_path={name}"));
+    }
+    let gamma = (8f64.ln() * fx.gamma as f64 / 100.0).exp();
+    let mut last = format!(
+        "libplacebo=brightness={:.4}:contrast={:.4}:saturation={:.4}:gamma={:.4}",
+        fx.brightness as f64 / 100.0,
+        (fx.contrast + 100) as f64 / 100.0,
+        (fx.saturation + 100) as f64 / 100.0,
+        gamma
+    );
+    if !fx.lut.is_empty() {
+        std::fs::copy(&fx.lut, dir.join("fx.cube")).map_err(|e| format!("LUT: {e}"))?;
+        last.push_str(":lut=fx.cube");
+    }
+    if st.trc == "smpte2084" || st.trc == "arib-std-b67" {
+        last.push_str(if fx.hdr_fix { ":tonemapping=auto:peak_detect=1" } else { ":tonemapping=clip:peak_detect=0" });
+        last.push_str(":colorspace=bt709:color_primaries=bt709:color_trc=bt709");
+        st.trc = "bt709".into();
+        st.primaries = "bt709".into();
+        st.space = "bt709".into();
+    }
+    if !st.pix_fmt.is_empty() {
+        last.push_str(&format!(":format={}", st.pix_fmt));
+    }
+    parts.push(last);
+    Ok(parts.join(","))
+}
+
+/// Container for a clip: the source's, but WebM holds neither H.264 nor H.265.
+pub fn clip_container(src: &Path, mode: Mode) -> String {
+    let e = container(src);
+    if mode.target().is_some() && e == "webm" { "mp4".into() } else { e }
+}
+
+/// Video bits per second over [a, b], from the packet sizes there.
+fn range_bitrate(src: &Path, a: f64, b: f64) -> Option<u64> {
+    let mut c = cmd("ffprobe");
+    c.args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,size", "-of", "csv=p=0"]);
+    c.args(["-read_intervals", &format!("{:.3}%{:.3}", a.max(0.0), b)]);
+    c.arg(src);
+    let out = run(c).ok()?;
+    let mut bytes = 0u64;
+    for l in out.lines() {
+        let mut it = l.split(',');
+        let (Some(t), Some(sz)) = (it.next().and_then(|x| x.trim().parse::<f64>().ok()), it.next().and_then(|x| x.trim().parse::<u64>().ok())) else { continue };
+        if t >= a - 1e-4 && t < b - 1e-4 {
+            bytes += sz;
+        }
+    }
+    let bps = (bytes as f64 * 8.0 / (b - a)) as u64;
+    (bps > 0).then_some(bps)
+}
+
+/// Encoders for `codec` (h264 | hevc) at `bps`, graphics card first. The pixel format,
+/// colour tags and frame timing stay the source's.
+fn target_encoders(s: &Stream, codec: &str, bps: u64) -> Vec<Vec<String>> {
+    let pf = s.pix_fmt.as_str();
+    let ten = pf.contains("10");
+    let p420 = pf.starts_with("yuv420p") || pf == "nv12" || pf == "p010le";
+    let (b, max, buf) = (bps.to_string(), (bps * 3 / 2).to_string(), (bps * 2).to_string());
+    let rate = |v: &mut Vec<String>| v.extend(["-b:v".into(), b.clone(), "-maxrate".into(), max.clone(), "-bufsize".into(), buf.clone()]);
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let hw_ok = std::env::var_os("ARKVID_NO_HW").is_none() && p420 && !pf.contains("12") && !(codec == "h264" && ten);
+    if hw_ok {
+        let pix = if ten { "p010le" } else { "nv12" };
+        let only = std::env::var("ARKVID_HW").ok();
+        let list: Vec<(String, Vec<&str>)> = ["nvenc", "qsv", "amf", "mf"].iter().map(|k| {
+            let name = format!("{}_{k}", if codec == "h264" { "h264" } else { "hevc" });
+            let extra: Vec<&str> = match *k {
+                "nvenc" => vec!["-preset", "p7", "-tune", "hq", "-rc", "vbr", "-multipass", "fullres"],
+                "qsv" => vec!["-preset", "veryslow"],
+                "amf" => vec!["-quality", "quality", "-rc", "vbr_peak"],
+                _ => vec!["-hw_encoding", "1", "-rate_control", "pc_vbr"],
+            };
+            (name, extra)
+        }).collect();
+        for (name, extra) in list {
+            if only.as_deref().is_some_and(|o| o != name) || !hw_works(&name, pix) {
+                continue;
+            }
+            let mut v: Vec<String> = vec!["-c:v".into(), name.clone()];
+            v.extend(extra.iter().map(|x| x.to_string()));
+            rate(&mut v);
+            if codec == "hevc" {
+                v.extend(["-profile:v".into(), if ten { "main10" } else { "main" }.into()]);
+            }
+            v.extend(["-pix_fmt".into(), pix.into()]);
+            color_args(s, &mut v);
+            out.push(v);
+        }
+    }
+    let mut v: Vec<String> = Vec::new();
+    if codec == "h264" {
+        v.extend(["-c:v", "libx264", "-preset", "slow"].map(String::from));
+        let prof = if pf.contains("444") { "high444" } else if pf.contains("422") { "high422" } else if ten { "high10" } else { "high" };
+        v.extend(["-profile:v".into(), prof.into()]);
+    } else {
+        v.extend(["-c:v", "libx265", "-preset", "slow", "-x265-params", "log-level=error"].map(String::from));
+    }
+    rate(&mut v);
+    if !pf.is_empty() {
+        v.extend(["-pix_fmt".into(), pf.into()]);
+    }
+    color_args(s, &mut v);
+    out.push(v);
+    out
 }
 
 #[derive(Debug)]
@@ -433,23 +601,100 @@ fn secs(t: f64) -> String {
     format!("{t:.6}")
 }
 
+/// Encoder arguments without -x264-params / -x265-params and their values: a whole
+/// encode needs no repeated headers. Dropping only the flag left its value as a
+/// stray argument, which ffmpeg read as a second output ("Invalid argument").
+fn strip_params(e: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = e.iter();
+    while let Some(x) = it.next() {
+        if x == "-x264-params" || x == "-x265-params" {
+            it.next();
+            continue;
+        }
+        out.push(x.clone());
+    }
+    out
+}
+
 /// Export [a, b] of `src`. Sends progress on `tx`; returns when done.
-/// `to`: the file the user chose; None takes `out_path`'s.
-pub fn export(src: PathBuf, a: f64, b: f64, mode: Mode, scale: u8, to: Option<PathBuf>, tx: Sender<Progress>) {
-    let r = export_inner(&src, a, b, mode, scale, to, &tx);
+/// `to`: the file the user chose; None takes `out_path`'s. `fx`: the on-screen picture
+/// settings, applied over the whole range.
+#[allow(clippy::too_many_arguments)]
+pub fn export(src: PathBuf, a: f64, b: f64, mode: Mode, scale: u8, to: Option<PathBuf>, fx: Option<Effects>, tx: Sender<Progress>) {
+    let r = export_inner(&src, a, b, mode, scale, to, fx, &tx);
     let _ = tx.send(match r {
         Ok(p) => Progress::Done(p),
         Err(e) => Progress::Failed(e),
     });
 }
 
-fn export_inner(src: &Path, a: f64, b: f64, mode: Mode, scale: u8, to: Option<PathBuf>, tx: &Sender<Progress>) -> Result<PathBuf, String> {
+#[allow(clippy::too_many_arguments)]
+fn export_inner(src: &Path, a: f64, b: f64, mode: Mode, scale: u8, to: Option<PathBuf>, fx: Option<Effects>, tx: &Sender<Progress>) -> Result<PathBuf, String> {
     if b <= a {
         return Err("B must come after A".into());
     }
-    let ext = container(src);
+    let ext = clip_container(src, mode);
     let out = to.unwrap_or_else(|| out_path(src, a, b, scale, &ext));
     let st = probe(src)?;
+
+    // a new codec, or the on-screen effects: the whole range is encoded
+    if mode.target().is_some() || fx.is_some() {
+        let codec = mode.target().unwrap_or(st.codec.as_str()).to_string();
+        let what = match mode.target() { Some("h264") => "H.264", Some(_) => "H.265", None => "the source format" };
+        let _ = tx.send(Progress::Step(format!("Encoding to {what}")));
+        let f = scale as f64 / 100.0;
+        let tmp = std::env::temp_dir().join(format!("arkvid-fx-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let mut so = st.clone();
+        let mut chain: Vec<String> = Vec::new();
+        if scale != 100 {
+            chain.push(format!("scale=trunc(iw*{f}/2)*2:-2:flags=lanczos"));
+        }
+        if let Some(fx) = &fx {
+            chain.push(fx_chain(fx, &mut so, &tmp)?);
+        }
+        let mut encs = if mode.target().is_some() {
+            // the source's own rate over the range; scaled clips get the share of pixels
+            let bps = range_bitrate(src, a, b).unwrap_or(8_000_000);
+            let bps = ((bps as f64) * f * f).max(100_000.0) as u64;
+            crate::log(&format!("export target {codec} at {bps} b/s"));
+            target_encoders(&so, &codec, bps)
+        } else {
+            let mut e = encoders(&so);
+            if e.is_empty() {
+                e.push(["-c:v", "libx264", "-crf", "16"].map(String::from).to_vec());
+            }
+            e
+        };
+        let strip = |e: &[String]| -> Vec<String> { strip_params(e) };
+        let n = packets(src, a - 1.0, b + 1.0)?.iter().filter(|p| p.pts >= a - 1e-4 && p.pts < b - 1e-4).count().max(1);
+        let mp4 = matches!(ext.as_str(), "mp4" | "mov" | "m4v");
+        let vf = chain.join(",");
+        crate::log(&format!("export filter: {vf}"));
+        let r = run_with(&mut encs, |e| {
+            let mut c = cmd("ffmpeg");
+            c.current_dir(&tmp);
+            c.args(["-v", "error", "-y", "-ss", &secs(a), "-to", &secs(b), "-i"]).arg(src);
+            c.args(["-frames:v", &n.to_string(), "-fps_mode", "passthrough"]);
+            c.args(["-map", "0:v:0", "-map", "0:a?"]);
+            if !vf.is_empty() {
+                c.args(["-vf", &vf]);
+            }
+            c.args(strip(e));
+            if mp4 && codec == "hevc" {
+                c.args(["-tag:v", "hvc1"]);
+            }
+            c.args(["-c:a", "copy"]).arg(&out);
+            c
+        });
+        let _ = std::fs::remove_dir_all(&tmp);
+        if r.is_err() {
+            let _ = std::fs::remove_file(&out);
+        }
+        r?;
+        return Ok(out);
+    }
 
     if scale != 100 {
         let _ = tx.send(Progress::Step(format!("Encoding at {scale}%")));
@@ -458,7 +703,7 @@ fn export_inner(src: &Path, a: f64, b: f64, mode: Mode, scale: u8, to: Option<Pa
         if encs.is_empty() {
             encs.push(["-c:v", "libx264", "-crf", "16"].map(String::from).to_vec());
         }
-        let strip = |e: &[String]| -> Vec<String> { e.iter().filter(|x| !x.starts_with("repeat-headers") && *x != "-x264-params" && *x != "-x265-params").cloned().collect() };
+        let strip = |e: &[String]| -> Vec<String> { strip_params(e) };
         let vf = format!("scale=trunc(iw*{f}/2)*2:-2:flags=lanczos");
         // the frames shown in [a, b), from the packet list: -to on the output rounded
         // to one frame more (554 of 553)
@@ -545,7 +790,7 @@ fn cut(src: &Path, a: f64, b: f64, mode: Mode, st: &Stream, ext: &str, out: &Pat
                 _ => (None, 0),
             }
         }
-        Mode::Lossless => {
+        Mode::Lossless | Mode::H264 | Mode::H265 => {
             let i0 = keys.iter().copied().rev().find(|&i| pk[i].pts <= a + eps).or(keys.first().copied());
             let iend = keys.iter().copied().find(|&i| pk[i].pts > b - eps).unwrap_or(pk.len());
             (i0, iend)
@@ -650,7 +895,7 @@ fn cut(src: &Path, a: f64, b: f64, mode: Mode, st: &Stream, ext: &str, out: &Pat
                     }
                     (v_from, v_to) = (a, b);
                 }
-                Mode::Lossless => (v_from, v_to) = (k1, tail_from),
+                Mode::Lossless | Mode::H264 | Mode::H265 => (v_from, v_to) = (k1, tail_from),
             }
         }
     }

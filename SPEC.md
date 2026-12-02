@@ -101,14 +101,14 @@ IINA's standard controls, plus:
 
 ## Per-video file
 
-- Name: `movie.mkv.arkvid` next to the video. Dot prefix on macOS, hidden flag on Windows.
+- It lives in ArkVid's local app folder (`sidecars\<hash of the video's path>.arkvid`), never in the video's folder (the user, 2026-12-02).
 - It holds: last position, markers, colour correction, zoom.
-- It is created the first time the video opens.
-- A read-only folder (network share, USB stick) moves the file to ArkVid's local app folder.
+- It is created the first time the video's settings are saved.
+- A `movie.mkv.arkvid` that an older version left beside the video moves to the app folder when the video opens, and the old file is deleted.
 
 ## Image processing (playback only)
 
-All three run as GPU shaders in one chain. Each one has a toggle to show the original at once. None of them apply to exported clips.
+All three run as GPU shaders in one chain. Each one has a toggle to show the original at once. They apply to an exported clip only with the Loop Cutter's "Export Video With Applied Effects" on.
 
 - **HDR Fixer:** off by default. mpv tone mapping with per-scene peak detection. Aim: HDR looks right on an SDR screen. It cannot match a hand-graded SDR release.
 - **Colour Correction:** brightness, contrast, saturation, gamma, temperature, curves, LUT files. Saved per video.
@@ -127,9 +127,15 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - Re-encoded pieces hold the frames shown in [A, B) as the source's packet list counts them. A rounded duration once added a frame when A fell between two frames.
 
 - Set A and B (I and O). The section between them loops while the Loop button is in A-B form.
-- Export the section to a new file. Two modes:
-  1. **Lossless:** stream copy, cut at the nearest keyframes.
-  2. **Smart cut:** exact cut points. Only the frames at each edge are re-encoded.
+- I (or O) on the play head's own A (or B), within half a frame, removes that point. Removing one closes the Loop Cutter. While the play head sits on A (or B), that button turns red (#FB7185) instead of blue. Each point shows its own tick on the seek bar; the band between them needs both.
+- A press or drag on the seek bar snaps to A, B or a marker within 8 px (times the interface scale). Measured: 5 px right and 7 px left of each land on it; 12 px does not.
+- The Loop Cutter stays off until A and B are both set: the bar button and the menu row are grey, and E shows "Set A (I) and B (O) first".
+- Export the section to a new file. Two modes; each chip's hint sits under the chips:
+  1. **Lossless:** stream copy, cut at the nearest keyframes. "No re-encode; cuts land on keyframes."
+  2. **Smart Cut:** exact cut points. "Exact frames. Source export re-encodes only the edge frames." Its export row has three buttons:
+     - **Source:** the smart cut below, in the source's format.
+     - **H.264** and **H.265:** the whole range re-encoded to that codec at the source's own video bitrate over A to B (packet sizes), with its pixel format, colour tags and frame timing. Graphics card first, CPU last. Measured over 20 s: source 7.04 Mbps, H.264 6.83, H.265 6.98, 600 of 600 frames. A WebM source gives an MP4.
+- **Export Video With Applied Effects** (a toggle above the export buttons, off at every start, never saved): the clip gets colour correction, the filter shaders, the LUT and the HDR Fixer as shown, through ffmpeg's libplacebo filter with mpv's own shaders and values. Lossless is grey while it is on; the hint reads "Color correction, filters and HDR fixer settings will be applied to the exported output." An HDR source comes out SDR BT.709, tone-mapped (Fixer on) or clipped (off). Measured: brightness +45 took frame luma from 126 to 205.
      - The re-encode copies the source codec, profile, level, pixel format and colour tags, at a very high quality.
      - The joins must play without a stutter. Tested on H.264, HEVC and AV1: every frame matches the source.
      - Open-GOP HEVC (CRA keyframes, x265's default) does not join behind a re-encoded piece. For such files smart cut encodes the whole A-B range at the same settings.
@@ -239,6 +245,8 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - Right-click on the video opens a menu with every bar action: Open; Play/Pause, Stop, Previous and Next video; Loop (submenu: Loop, Add In Point, Add Out Point, Loop Cutter); Speed (submenu of the 12 stops); Subtitles; Mute; Video (submenu: Zoom with its own submenu, Black Bar Removal, HDR Fixer, Colour Correction, Filters); Snapshot; Playlist; Fullscreen; Bar style (submenu); Check for updates. The first row, above a separator, is Install ArkVid on a portable copy and Reinstall ArkVid once installed. Rows show shortcuts and current values; toggles show a tick.
 - Menus are popup windows of their own: they open down and right of the cursor, flip left or move up near an edge, and stay inside the monitor's work area even past the video window's edges. A submenu opens beside its row. Esc, a click elsewhere, leaving the app, or moving or resizing the window closes them. A menu taller than the work area is cut to it and scrolls: a strip at the top or bottom shows only where there is more, and resting the cursor on it scrolls 6 px a frame. The main menu has no tick column (Mute reads Unmute while muted); submenus of choices keep one.
 - Tooltips show at once (no delay), fade in and out over 125 ms, and let the mouse through.
+- With a panel open, every other bar button still shows its tooltip, over the panel; only the button that owns the open panel shows none.
+- Every button label is in Initial Caps (units such as "ms" stay as written). A test fails on any other.
 - A click on the right-hand time switches it between the total and the time left ("-00:40:00"), saved as `show_remaining`.
 - The seek track takes the room between the controls; the times drop out when it would be under 48 px. Compact at a narrow window (no room between its button groups) draws the track as a line along the bar's top edge.
 - The window title always names the app and its version: "ArkVid 0.7.8", or "<video> - ArkVid 0.7.8".
