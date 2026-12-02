@@ -32,6 +32,7 @@ pub enum Item {
     AbLoop,
     AbOut,
     Cutter,
+    Convert,
     // Speed
     Speed(u8),
     // Video
@@ -85,12 +86,12 @@ impl Item {
     }
 }
 
-const ALL: [Item; 32] = [
+const ALL: [Item; 33] = [
     Item::Open, Item::Play, Item::Stop, Item::Prev, Item::Next, Item::LoopSub, Item::SpeedSub,
     Item::Subtitles, Item::Mute, Item::VideoSub, Item::Snapshot, Item::Playlist, Item::Fullscreen,
     Item::StyleSub, Item::Updates, Item::Install, Item::LoopToggle, Item::AbLoop, Item::Cutter,
     Item::ZoomSub, Item::Bars, Item::Hdr, Item::Color, Item::Filters, Item::FitWindow,
-    Item::MarkersSub, Item::AddMarker, Item::OnTop, Item::Pip, Item::Delete, Item::DeleteForGood, Item::AbOut,
+    Item::MarkersSub, Item::AddMarker, Item::OnTop, Item::Pip, Item::Delete, Item::DeleteForGood, Item::AbOut, Item::Convert,
 ];
 
 /// Which menu a window shows.
@@ -156,12 +157,12 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
                 row(Item::LoopSub, "Loop", SUB, false),
                 None,
                 row(Item::SpeedSub, "Speed", &format!("{:.2}\u{00D7} {SUB}", s.speed), false),
-                row(Item::Subtitles, "Subtitles\u{2026}", "C", false),
+                row(Item::Subtitles, "Subtitles\u{2026}", "S", false),
                 // no tick column in the main menu: the label says what a click does
                 row(Item::Mute, if s.muted { "Unmute" } else { "Mute" }, "M", false),
                 row(Item::VideoSub, "Video", SUB, false),
                 None,
-                row(Item::Snapshot, "Snapshot", "S", false),
+                row(Item::Snapshot, "Snapshot", "W", false),
                 row(Item::Playlist, "Playlist", "P", false),
                 row(Item::Fullscreen, "Fullscreen", "F", false),
                 row(Item::OnTop, if s.on_top { "Always on top: on" } else { "Always on top" }, "T", false),
@@ -177,10 +178,11 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
             v
         }
         Level::Loop => vec![
-            row(Item::LoopToggle, "Loop", "L", s.looping),
+            row(Item::LoopToggle, "Loop", "R", s.looping),
             row(Item::AbLoop, "Add In Point", "I", false),
             row(Item::AbOut, "Add Out Point", "O", false),
-            row(Item::Cutter, "Loop Cutter\u{2026}", "E", false),
+            row(Item::Cutter, "Loop Cutter\u{2026}", "C", false),
+            row(Item::Convert, "Quick Convert\u{2026}", "Q", false),
         ],
         Level::Speed => SPEEDS.iter().enumerate().map(|(i, l)| row(Item::Speed(i as u8), l, "", i == s.speed_stop)).collect(),
         Level::Video => vec![

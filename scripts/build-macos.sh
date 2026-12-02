@@ -32,6 +32,8 @@ if [ "${BREW_LIBS:-0}" = 1 ]; then
   python3 scripts/bundle-libs.py "$APP" "$BREW/lib/libmpv.2.dylib" "$BREW/bin/ffmpeg" "$BREW/bin/ffprobe"
 elif [ -f "$LIBS/libmpv.2.dylib" ]; then
   python3 scripts/bundle-libs.py "$APP" "$LIBS/libmpv.2.dylib" "$LIBS/ffmpeg" "$LIBS/ffprobe"
+  # Vulkan for ffmpeg's libplacebo filter (the effects export); ffmpeg loads it by name
+  [ -f "$LIBS/libMoltenVK.dylib" ] && cp "$LIBS/libMoltenVK.dylib" "$APP/Contents/Frameworks/"
 else
   echo "no $LIBS/libmpv.2.dylib: run scripts/build-mac-libs.sh (or BREW_LIBS=1)" >&2; exit 1
 fi
@@ -43,7 +45,9 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/ArkVid.icns"
 # the oldest macOS the app runs on: the newest minimum among the bundled libraries
 # (Homebrew builds for the macOS it runs on; 10 libraries once needed 27.2 while the
 # plist said 27.0)
-MINOS=$(for f in "$APP"/Contents/Frameworks/*.dylib "$APP"/Contents/MacOS/*; do vtool -show-build "$f" 2>/dev/null | awk '/minos/{print $2}'; done | sort -V | tail -1)
+# MoltenVK (macOS 12) is left out: only the effects export loads it, and on 11 that
+# export is unavailable while the app runs
+MINOS=$(for f in "$APP"/Contents/Frameworks/*.dylib "$APP"/Contents/MacOS/*; do [ "${f##*/}" = libMoltenVK.dylib ] && continue; vtool -show-build "$f" 2>/dev/null | awk '/minos/{print $2}'; done | sort -V | tail -1)
 echo "needs macOS $MINOS or later, $(uname -m)"
 
 exts() { tr -d '\r' < src/playlist.rs | grep "pub const $1" | grep -o '"[a-z0-9]*"' | tr -d '"'; }

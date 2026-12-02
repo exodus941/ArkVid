@@ -313,7 +313,7 @@ pub fn draw(pl: &Playlist, st: &DrawState, s: f32, w: f32, h: f32, fonts: &mut F
 
     // Up next
     let qz_top = y;
-    let qlabel = if pl.queue.is_empty() { "Up next \u{00B7} right-click a row or press Q" } else { "Up next" };
+    let qlabel = if pl.queue.is_empty() { "Up next \u{00B7} right-click a row or press E" } else { "Up next" };
     fonts.draw(&mut pm, qlabel, d(12.0), Face::Medium, x0, y + d(16.0), if st.drop_queue { ACCENT } else { S400 });
     y += d(24.0);
     for (k, e) in pl.queue.iter().enumerate() {

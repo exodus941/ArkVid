@@ -35,6 +35,13 @@ fn cmd(name: &str) -> Command {
     let mut c = Command::new(tool(name));
     #[cfg(windows)]
     c.creation_flags(NO_WINDOW);
+    // macOS: ffmpeg loads Vulkan (MoltenVK, for the libplacebo filter) by its bare name,
+    // which dyld finds only on the fallback path; MoltenVK logs errors only
+    #[cfg(target_os = "macos")]
+    if let Some(fw) = tool(name).parent().map(|d| d.join("../Frameworks")).filter(|d| d.join("libMoltenVK.dylib").exists()) {
+        c.env("DYLD_FALLBACK_LIBRARY_PATH", fw);
+        c.env("MVK_CONFIG_LOG_LEVEL", "1");
+    }
     c.stdin(Stdio::null());
     c
 }
@@ -211,9 +218,12 @@ pub fn probe(src: &Path) -> Result<Stream, String> {
 pub enum Mode {
     Lossless,
     Smart,
-    /// The whole range re-encoded to H.264 or H.265 at the source's own bitrate.
+    /// The whole range re-encoded to a new format: H.264, H.265 and AV1 at the
+    /// source's own bitrate, ProRes 422 HQ (4444 for a 4:4:4 source) in MOV.
     H264,
     H265,
+    ProRes,
+    Av1,
 }
 
 impl Mode {
@@ -221,8 +231,44 @@ impl Mode {
         match self {
             Mode::H264 => Some("h264"),
             Mode::H265 => Some("hevc"),
+            Mode::ProRes => Some("prores"),
+            Mode::Av1 => Some("av1"),
             _ => None,
         }
+    }
+
+    /// The format menus' order: 0 Source, 1 H.264, 2 H.265, 3 ProRes, 4 AV1.
+    pub fn from_index(i: u8) -> Mode {
+        match i {
+            1 => Mode::H264,
+            2 => Mode::H265,
+            3 => Mode::ProRes,
+            4 => Mode::Av1,
+            _ => Mode::Smart,
+        }
+    }
+
+    pub fn label(i: u8) -> &'static str {
+        ["Source", "H.264", "H.265", "MOV (ProRes)", "AV1"][i.min(4) as usize]
+    }
+}
+
+/// The format menu index of a codec, when it is one of the targets.
+pub fn index_of_codec(codec: &str) -> Option<u8> {
+    match codec {
+        "h264" => Some(1),
+        "hevc" => Some(2),
+        "prores" => Some(3),
+        "av1" => Some(4),
+        _ => None,
+    }
+}
+
+/// The format word in an output name.
+fn tag(codec: &str) -> String {
+    match codec {
+        "hevc" => "h265".into(),
+        c => c.to_string(),
     }
 }
 
@@ -301,10 +347,17 @@ fn fx_chain(fx: &Effects, st: &mut Stream, dir: &Path) -> Result<String, String>
     Ok(parts.join(","))
 }
 
-/// Container for a clip: the source's, but WebM holds neither H.264 nor H.265.
+/// Container for an export: ProRes goes in MOV; a new format keeps an MKV source in
+/// MKV (all its tracks fit) and puts any other in MP4 (the user, 2026-12-02); Source and
+/// Lossless keep the source's.
 pub fn clip_container(src: &Path, mode: Mode) -> String {
     let e = container(src);
-    if mode.target().is_some() && e == "webm" { "mp4".into() } else { e }
+    match mode.target() {
+        Some("prores") => "mov".into(),
+        Some(_) if e == "mkv" => e,
+        Some(_) => "mp4".into(),
+        None => e,
+    }
 }
 
 /// Video bits per second over [a, b], from the packet sizes there.
@@ -326,30 +379,64 @@ fn range_bitrate(src: &Path, a: f64, b: f64) -> Option<u64> {
     (bps > 0).then_some(bps)
 }
 
-/// Encoders for `codec` (h264 | hevc) at `bps`, graphics card first. The pixel format,
-/// colour tags and frame timing stay the source's.
+/// The video stream's bits per second over the whole file: its tag, else the file's
+/// rate less its audio.
+fn file_bitrate(src: &Path) -> Option<u64> {
+    let mut c = cmd("ffprobe");
+    c.args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=bit_rate:format=duration", "-of", "default=nw=1"]);
+    c.arg(src);
+    let out = run(c).ok()?;
+    let get = |k: &str| out.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().parse::<f64>().ok());
+    if let Some(b) = get("bit_rate=").filter(|b| *b > 0.0) {
+        return Some(b as u64);
+    }
+    let dur = get("duration=").filter(|d| *d > 0.0)?;
+    let size = std::fs::metadata(src).ok()?.len() as f64;
+    let audio: u64 = tracks(src).iter().filter(|t| t.kind == 'a').map(|t| t.bps).sum();
+    Some(((size * 8.0 / dur) as u64).saturating_sub(audio).max(100_000))
+}
+
+/// Encoders for `codec` (h264 | hevc | av1 | prores) at `bps`, graphics card first.
+/// The frame timing and colour tags stay the source's; the pixel format too, where the
+/// encoder takes it (ProRes is 10-bit 4:2:2, or 4:4:4 from a 4:4:4 source).
 fn target_encoders(s: &Stream, codec: &str, bps: u64) -> Vec<Vec<String>> {
     let pf = s.pix_fmt.as_str();
-    let ten = pf.contains("10");
+    let ten = pf.contains("10") || pf.contains("12");
+    let p444 = pf.contains("444");
     let p420 = pf.starts_with("yuv420p") || pf == "nv12" || pf == "p010le";
     let (b, max, buf) = (bps.to_string(), (bps * 3 / 2).to_string(), (bps * 2).to_string());
     let rate = |v: &mut Vec<String>| v.extend(["-b:v".into(), b.clone(), "-maxrate".into(), max.clone(), "-bufsize".into(), buf.clone()]);
+    let only = std::env::var("ARKVID_HW").ok();
+    let no_hw = std::env::var_os("ARKVID_NO_HW").is_some();
     let mut out: Vec<Vec<String>> = Vec::new();
-    let hw_ok = std::env::var_os("ARKVID_NO_HW").is_none() && p420 && !pf.contains("12") && !(codec == "h264" && ten);
+    if codec == "prores" {
+        // ProRes has no target bitrate: its profile sets the rate
+        let (pix, ks, vt) = if p444 { ("yuv444p10le", "4", "4444") } else { ("yuv422p10le", "3", "hq") };
+        if !no_hw && only.as_deref().is_none_or(|o| o == "prores_videotoolbox") && hw_works("prores_videotoolbox", "p210le") {
+            let mut v: Vec<String> = ["-c:v", "prores_videotoolbox", "-profile:v", vt].map(String::from).to_vec();
+            v.extend(["-pix_fmt".into(), if p444 { "p410le".into() } else { "p210le".into() }]);
+            color_args(s, &mut v);
+            out.push(v);
+        }
+        let mut v: Vec<String> = ["-c:v", "prores_ks", "-profile:v", ks, "-vendor", "apl0", "-pix_fmt", pix].map(String::from).to_vec();
+        color_args(s, &mut v);
+        out.push(v);
+        return out;
+    }
+    let hw_ok = !no_hw && p420 && !pf.contains("12") && !(codec == "h264" && ten);
     if hw_ok {
         let pix = if ten { "p010le" } else { "nv12" };
-        let only = std::env::var("ARKVID_HW").ok();
-        let list: Vec<(String, Vec<&str>)> = ["nvenc", "qsv", "amf", "mf"].iter().map(|k| {
-            let name = format!("{}_{k}", if codec == "h264" { "h264" } else { "hevc" });
+        let kinds: &[&str] = if codec == "av1" { &["nvenc", "qsv", "amf"] } else { &["nvenc", "qsv", "amf", "mf", "videotoolbox"] };
+        for k in kinds {
+            let name = format!("{codec}_{k}");
             let extra: Vec<&str> = match *k {
                 "nvenc" => vec!["-preset", "p7", "-tune", "hq", "-rc", "vbr", "-multipass", "fullres"],
                 "qsv" => vec!["-preset", "veryslow"],
                 "amf" => vec!["-quality", "quality", "-rc", "vbr_peak"],
+                // the Mac's own encoder; it takes -b:v as its target
+                "videotoolbox" => vec!["-allow_sw", "0", "-prio_speed", "0"],
                 _ => vec!["-hw_encoding", "1", "-rate_control", "pc_vbr"],
             };
-            (name, extra)
-        }).collect();
-        for (name, extra) in list {
             if only.as_deref().is_some_and(|o| o != name) || !hw_works(&name, pix) {
                 continue;
             }
@@ -365,20 +452,99 @@ fn target_encoders(s: &Stream, codec: &str, bps: u64) -> Vec<Vec<String>> {
         }
     }
     let mut v: Vec<String> = Vec::new();
-    if codec == "h264" {
-        v.extend(["-c:v", "libx264", "-preset", "slow"].map(String::from));
-        let prof = if pf.contains("444") { "high444" } else if pf.contains("422") { "high422" } else if ten { "high10" } else { "high" };
-        v.extend(["-profile:v".into(), prof.into()]);
-    } else {
-        v.extend(["-c:v", "libx265", "-preset", "slow", "-x265-params", "log-level=error"].map(String::from));
+    let mut pix = pf.to_string();
+    match codec {
+        "h264" => {
+            v.extend(["-c:v", "libx264", "-preset", "slow"].map(String::from));
+            let prof = if p444 { "high444" } else if pf.contains("422") { "high422" } else if ten { "high10" } else { "high" };
+            v.extend(["-profile:v".into(), prof.into()]);
+        }
+        "hevc" => v.extend(["-c:v", "libx265", "-preset", "slow", "-x265-params", "log-level=error"].map(String::from)),
+        // SVT-AV1 takes 4:2:0 only; libaom keeps 4:2:2 and 4:4:4
+        _ if p420 && has_encoder("libsvtav1") => {
+            v.extend(["-c:v", "libsvtav1", "-preset", "6"].map(String::from));
+            pix = if ten { "yuv420p10le".into() } else { "yuv420p".into() };
+        }
+        _ => v.extend(["-c:v", "libaom-av1", "-cpu-used", "6", "-row-mt", "1"].map(String::from)),
     }
     rate(&mut v);
-    if !pf.is_empty() {
-        v.extend(["-pix_fmt".into(), pf.into()]);
+    if !pix.is_empty() {
+        v.extend(["-pix_fmt".into(), pix]);
     }
     color_args(s, &mut v);
     out.push(v);
     out
+}
+
+/// One audio or subtitle track of the source.
+#[derive(Clone, Debug, Default)]
+struct Track {
+    kind: char,
+    codec: String,
+    bps: u64,
+}
+
+fn tracks(src: &Path) -> Vec<Track> {
+    let mut c = cmd("ffprobe");
+    c.args(["-v", "error", "-show_entries", "stream=codec_type,codec_name,bit_rate", "-of", "csv=p=0"]);
+    c.arg(src);
+    let out = run(c).unwrap_or_default();
+    out.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(',').collect();
+            let (codec, kind, bps) = (f.first()?.to_string(), f.get(1)?, f.get(2).and_then(|b| b.trim().parse().ok()).unwrap_or(0));
+            let k = match *kind {
+                "audio" => 'a',
+                "subtitle" => 's',
+                _ => return None,
+            };
+            Some(Track { kind: k, codec, bps })
+        })
+        .collect()
+}
+
+/// Maps and codecs for every audio and subtitle track, the chapters and the metadata.
+/// Copied where the container holds them; otherwise the nearest: lossless audio to ALAC,
+/// lossy audio to AAC at its own rate, text subtitles to MP4 text. Picture subtitles
+/// cannot go in MP4 or MOV and stay out. `inp`: the source's input number; `subs`: the
+/// input that holds the subtitles (None: leave them out); `chap`: the input with the
+/// chapters (a clip's own list from `clip_chapters`).
+fn track_args(src: &Path, ext: &str, inp: usize, subs: Option<usize>, chap: usize) -> Vec<String> {
+    let mut v: Vec<String> = vec!["-map_metadata".into(), inp.to_string(), "-map_chapters".into(), chap.to_string()];
+    let mkv = ext == "mkv";
+    let (mut ai, mut si) = (0, 0);
+    for t in tracks(src) {
+        if t.kind == 'a' {
+            v.extend(["-map".into(), format!("{inp}:a:{ai}")]);
+            let ok = mkv
+                || match ext {
+                    "mov" => matches!(t.codec.as_str(), "aac" | "alac" | "mp3" | "ac3" | "eac3") || t.codec.starts_with("pcm_"),
+                    _ => matches!(t.codec.as_str(), "aac" | "alac" | "mp3" | "ac3" | "eac3" | "opus" | "flac"),
+                };
+            let o = format!("-c:a:{ai}");
+            if ok {
+                v.extend([o, "copy".into()]);
+            } else if matches!(t.codec.as_str(), "flac" | "truehd" | "mlp") || t.codec.starts_with("pcm_") {
+                v.extend([o, "alac".into()]);
+            } else {
+                let bps = if t.bps > 0 { t.bps } else { 256_000 };
+                v.extend([o, "aac".into(), format!("-b:a:{ai}"), bps.max(96_000).to_string()]);
+            }
+            ai += 1;
+        } else {
+            let text = matches!(t.codec.as_str(), "subrip" | "ass" | "ssa" | "mov_text" | "webvtt" | "text");
+            if let (Some(sn), true) = (subs, mkv || text) {
+                v.extend(["-map".into(), format!("{sn}:s:{si}")]);
+                v.extend([format!("-c:s:{}", v.iter().filter(|x| x.starts_with(&format!("{sn}:s:"))).count() - 1), if mkv { "copy".into() } else { "mov_text".into() }]);
+            }
+            si += 1;
+        }
+    }
+    if mkv {
+        // the fonts a styled subtitle names
+        v.extend(["-map".into(), format!("{inp}:t?"), "-c:t".into(), "copy".into()]);
+    }
+    v
 }
 
 #[derive(Debug)]
@@ -388,16 +554,32 @@ pub enum Progress {
     Failed(String),
 }
 
-fn stamp(t: f64) -> String {
-    let s = t.max(0.0);
-    format!("{:02}-{:02}-{:02}", (s / 3600.0) as u64, (s / 60.0) as u64 % 60, s as u64 % 60)
+/// 83.5 s at 24 fps: "00h01m23s12f".
+fn stamp(t: f64, fps: f64) -> String {
+    let t = t.max(0.0);
+    let whole = (t + 1e-6).floor();
+    let fps = if fps > 0.0 { fps } else { 30.0 };
+    let f = (((t - whole) * fps).round() as u64).min(fps.ceil() as u64 - 1);
+    let w = whole as u64;
+    format!("{:02}h{:02}m{:02}s{:02}f", w / 3600, w / 60 % 60, w % 60, f)
 }
 
-/// Where the clip goes: beside the source, or Videos when that folder is read-only.
-pub fn out_path(src: &Path, a: f64, b: f64, scale: u8, ext: &str) -> PathBuf {
+/// A clip's name: "<name>_<in>-<out>-<format>.<ext>" (the user, 2026-12-02).
+/// `range` None is a whole-file convert: "<name>_<format>.<ext>".
+pub fn out_name(src: &Path, range: Option<(f64, f64)>, mode: Mode, ext: &str) -> String {
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
-    let tag = if scale == 100 { String::new() } else { format!(" {scale}%") };
-    let name = format!("{stem} [{} to {}]{tag}.{ext}", stamp(a), stamp(b));
+    let st = probe(src).unwrap_or_default();
+    let fmt = tag(mode.target().unwrap_or(st.codec.as_str()));
+    match range {
+        Some((a, b)) => format!("{stem}_{}-{}-{fmt}.{ext}", stamp(a, st.fps), stamp(b, st.fps)),
+        None => format!("{stem}_{fmt}.{ext}"),
+    }
+}
+
+/// Where an export goes by default: beside the source, or Videos when that folder is
+/// read-only.
+pub fn out_path(src: &Path, range: Option<(f64, f64)>, mode: Mode, ext: &str) -> PathBuf {
+    let name = out_name(src, range, mode, ext);
     let dir = src.parent().map(Path::to_path_buf).unwrap_or_default();
     let probe = dir.join(".arkvid-write-test");
     if std::fs::write(&probe, b"").is_ok() {
@@ -433,6 +615,39 @@ pub fn container(src: &Path) -> String {
 }
 
 /// Whether the ffmpeg in use has this encoder (asked once per run).
+/// Whether the bundled ffmpeg has filter `name` (libplacebo runs the effects export).
+/// Asked once; the first call runs ffmpeg, so `warm` asks it at start on a thread.
+pub fn has_filter(name: &str) -> bool {
+    static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let mut c = cmd("ffmpeg");
+        c.args(["-hide_banner", "-filters"]);
+        run(c).unwrap_or_default()
+    });
+    list.split_whitespace().any(|w| w == name)
+}
+
+/// Whether the effects export can run: ffmpeg has the libplacebo filter and a Vulkan
+/// device starts (MoltenVK needs macOS 12). One tiny real run, asked once.
+pub fn fx_works() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        has_filter("libplacebo") && {
+            let mut c = cmd("ffmpeg");
+            c.args(["-v", "error", "-init_hw_device", "vulkan", "-f", "lavfi", "-i", "testsrc2=s=64x64:d=0.04", "-vf", "libplacebo=w=64:h=64", "-frames:v", "1", "-f", "null", "-"]);
+            run(c).is_ok()
+        }
+    })
+}
+
+/// Ask once, off the main thread, whether the effects export can run.
+pub fn warm() {
+    std::thread::spawn(|| {
+        let ok = fx_works();
+        crate::log(&format!("effects export (libplacebo): {ok}"));
+    });
+}
+
 fn has_encoder(name: &str) -> bool {
     static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| {
@@ -461,7 +676,8 @@ fn hw_works(name: &str, pix: &str) -> bool {
 }
 
 /// Graphics-card encoders for the source codec, best first (NVIDIA NVENC, Intel Quick
-/// Sync, AMD AMF, then Windows' Media Foundation for any other card), at near-lossless
+/// Sync, AMD AMF, then Windows' Media Foundation for any other card; the Mac's
+/// VideoToolbox), at near-lossless
 /// quality. None for formats they cannot keep (H.264 10-bit, 4:2:2, 4:4:4) or codecs
 /// they do not make here. ARKVID_NO_HW turns them off; ARKVID_HW=<encoder> keeps only
 /// that one (tests).
@@ -486,6 +702,8 @@ fn hw_encoders(s: &Stream) -> Vec<Vec<String>> {
                 ("h264_amf", vec!["-quality", "quality", "-rc", "cqp", "-qp_i", "16", "-qp_p", "16", "-qp_b", "16"]),
                 // Windows' Media Foundation: the card's own encoder, whatever its maker
                 ("h264_mf", vec!["-hw_encoding", "1", "-rate_control", "quality", "-quality", "95"]),
+                // the Mac's own encoder, at constant quality
+                ("h264_videotoolbox", vec!["-allow_sw", "0", "-q:v", "90", "-profile:v", prof]),
             ]
         }
         "hevc" => {
@@ -495,6 +713,7 @@ fn hw_encoders(s: &Stream) -> Vec<Vec<String>> {
                 ("hevc_qsv", vec!["-preset", "veryslow", "-global_quality", "18", "-profile:v", prof]),
                 ("hevc_amf", vec!["-quality", "quality", "-rc", "cqp", "-qp_i", "18", "-qp_p", "18"]),
                 ("hevc_mf", vec!["-hw_encoding", "1", "-rate_control", "quality", "-quality", "95"]),
+                ("hevc_videotoolbox", vec!["-allow_sw", "0", "-q:v", "90", "-profile:v", prof]),
             ]
         }
         "av1" => vec![
@@ -537,10 +756,79 @@ fn encoders(s: &Stream) -> Vec<Vec<String>> {
 
 /// Run `make(args)` with each encoder in turn until one works; the one that worked
 /// moves to the front, so the next piece starts with it.
-fn run_with(encs: &mut Vec<Vec<String>>, make: impl Fn(&[String]) -> std::process::Command) -> Result<(), String> {
+/// Set by the Cancel button; the running encode stops at its next progress line.
+static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub const CANCELLED: &str = "Cancelled";
+
+/// Stop the export that is running (the Loop Cutter's or Quick Convert's Cancel).
+pub fn cancel() {
+    CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// What a long encode reports: its step name, the output's length in seconds, the channel.
+type Watch<'a> = Option<(&'a str, f64, &'a Sender<Progress>)>;
+
+/// Run ffmpeg with `-progress` on stdout: the step shows its percentage ("Encoding to
+/// H.265 42%"), and Cancel kills it. A 2 h convert ran 20 min with no sign of life.
+fn run_watched(c: Command, label: &str, dur: f64, tx: &Sender<Progress>) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Read};
+    // cmd() takes the bare name ("ffmpeg"): the full path got ".exe" added twice
+    let name = Path::new(c.get_program()).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut w = cmd(&name);
+    w.args(["-progress", "pipe:1", "-nostats"]).args(c.get_args());
+    if let Some(d) = c.get_current_dir() {
+        w.current_dir(d);
+    }
+    w.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = w.spawn().map_err(|e| format!("cannot run {:?}: {e}", c.get_program()))?;
+    let mut err = child.stderr.take();
+    let errs = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(e) = err.as_mut() {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    });
+    let mut shown = -1i64;
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CANCELLED.into());
+            }
+            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<f64>().ok()) {
+                let pct = if dur > 0.0 { (us / 1e6 / dur * 100.0).clamp(0.0, 99.0) as i64 } else { 0 };
+                if pct != shown {
+                    shown = pct;
+                    let _ = tx.send(Progress::Step(format!("{label} {pct}%")));
+                }
+            }
+        }
+    }
+    let st = child.wait().map_err(|e| e.to_string())?;
+    let err = errs.join().unwrap_or_default();
+    if CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(CANCELLED.into());
+    }
+    if !st.success() {
+        let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
+        return Err(format!("{:?} failed: {last}", c.get_program()));
+    }
+    Ok(String::new())
+}
+
+fn run_with(encs: &mut Vec<Vec<String>>, make: impl Fn(&[String]) -> std::process::Command, watch: Watch) -> Result<(), String> {
     let mut last = String::from("no encoder for this video");
     for i in 0..encs.len() {
-        match run(make(&encs[i])) {
+        let r = match watch {
+            Some((label, dur, tx)) => run_watched(make(&encs[i]), label, dur, tx),
+            None => run(make(&encs[i])),
+        };
+        if r.as_ref().err().map(String::as_str) == Some(CANCELLED) {
+            return Err(CANCELLED.into());
+        }
+        match r {
             Ok(_) => {
                 if i > 0 {
                     let e = encs.remove(i);
@@ -597,6 +885,13 @@ fn annexb(codec: &str) -> Option<&'static str> {
     }
 }
 
+/// Where a whole-range encode starts reading: 5 s before A, then it drops to A on the
+/// output side. A seek straight to A copied audio and subtitles into MKV from the file's
+/// start and left the video at A's time (8 s clip: 12 s of audio, video from 4 s).
+fn pre_roll(a: f64) -> f64 {
+    (a - 5.0).max(0.0)
+}
+
 fn secs(t: f64) -> String {
     format!("{t:.6}")
 }
@@ -621,8 +916,10 @@ fn strip_params(e: &[String]) -> Vec<String> {
 /// `to`: the file the user chose; None takes `out_path`'s. `fx`: the on-screen picture
 /// settings, applied over the whole range.
 #[allow(clippy::too_many_arguments)]
-pub fn export(src: PathBuf, a: f64, b: f64, mode: Mode, scale: u8, to: Option<PathBuf>, fx: Option<Effects>, tx: Sender<Progress>) {
-    let r = export_inner(&src, a, b, mode, scale, to, fx, &tx);
+/// `range` None converts the whole file (Quick Convert).
+pub fn export(src: PathBuf, range: Option<(f64, f64)>, mode: Mode, scale: u8, to: Option<PathBuf>, fx: Option<Effects>, tx: Sender<Progress>) {
+    CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+    let r = export_inner(&src, range, mode, scale, to, fx, &tx);
     let _ = tx.send(match r {
         Ok(p) => Progress::Done(p),
         Err(e) => Progress::Failed(e),
@@ -630,18 +927,25 @@ pub fn export(src: PathBuf, a: f64, b: f64, mode: Mode, scale: u8, to: Option<Pa
 }
 
 #[allow(clippy::too_many_arguments)]
-fn export_inner(src: &Path, a: f64, b: f64, mode: Mode, scale: u8, to: Option<PathBuf>, fx: Option<Effects>, tx: &Sender<Progress>) -> Result<PathBuf, String> {
-    if b <= a {
+fn export_inner(src: &Path, range: Option<(f64, f64)>, mode: Mode, scale: u8, to: Option<PathBuf>, fx: Option<Effects>, tx: &Sender<Progress>) -> Result<PathBuf, String> {
+    let (a, b) = range.unwrap_or((0.0, 0.0));
+    if range.is_some() && b <= a {
         return Err("B must come after A".into());
     }
     let ext = clip_container(src, mode);
-    let out = to.unwrap_or_else(|| out_path(src, a, b, scale, &ext));
+    let out = to.unwrap_or_else(|| out_path(src, range, mode, &ext));
     let st = probe(src)?;
 
-    // a new codec, or the on-screen effects: the whole range is encoded
-    if mode.target().is_some() || fx.is_some() {
+    // a new codec, the on-screen effects, or a whole-file convert: everything is encoded
+    if mode.target().is_some() || fx.is_some() || range.is_none() {
         let codec = mode.target().unwrap_or(st.codec.as_str()).to_string();
-        let what = match mode.target() { Some("h264") => "H.264", Some(_) => "H.265", None => "the source format" };
+        let what = match mode.target() {
+            Some("h264") => "H.264",
+            Some("hevc") => "H.265",
+            Some("prores") => "ProRes",
+            Some(_) => "AV1",
+            None => "the source format",
+        };
         let _ = tx.send(Progress::Step(format!("Encoding to {what}")));
         let f = scale as f64 / 100.0;
         let tmp = std::env::temp_dir().join(format!("arkvid-fx-{}", std::process::id()));
@@ -656,7 +960,11 @@ fn export_inner(src: &Path, a: f64, b: f64, mode: Mode, scale: u8, to: Option<Pa
         }
         let mut encs = if mode.target().is_some() {
             // the source's own rate over the range; scaled clips get the share of pixels
-            let bps = range_bitrate(src, a, b).unwrap_or(8_000_000);
+            let bps = match range {
+                Some(_) => range_bitrate(src, a, b),
+                None => file_bitrate(src),
+            }
+            .unwrap_or(8_000_000);
             let bps = ((bps as f64) * f * f).max(100_000.0) as u64;
             crate::log(&format!("export target {codec} at {bps} b/s"));
             target_encoders(&so, &codec, bps)
@@ -668,16 +976,37 @@ fn export_inner(src: &Path, a: f64, b: f64, mode: Mode, scale: u8, to: Option<Pa
             e
         };
         let strip = |e: &[String]| -> Vec<String> { strip_params(e) };
-        let n = packets(src, a - 1.0, b + 1.0)?.iter().filter(|p| p.pts >= a - 1e-4 && p.pts < b - 1e-4).count().max(1);
+        let n = match range {
+            Some(_) => packets(src, a - 1.0, b + 1.0)?.iter().filter(|p| p.pts >= a - 1e-4 && p.pts < b - 1e-4).count().max(1),
+            None => 0,
+        };
         let mp4 = matches!(ext.as_str(), "mp4" | "mov" | "m4v");
         let vf = chain.join(",");
+        let chap = range.map(|_| clip_chapters(src, a, b, &tmp));
+        let keep = track_args(src, &ext, 0, Some(0), if chap.is_some() { 1 } else { 0 });
         crate::log(&format!("export filter: {vf}"));
         let r = run_with(&mut encs, |e| {
             let mut c = cmd("ffmpeg");
             c.current_dir(&tmp);
-            c.args(["-v", "error", "-y", "-ss", &secs(a), "-to", &secs(b), "-i"]).arg(src);
-            c.args(["-frames:v", &n.to_string(), "-fps_mode", "passthrough"]);
-            c.args(["-map", "0:v:0", "-map", "0:a?"]);
+            // macOS: the libplacebo there has no Vulkan loader to make its own device
+            // ("Generic error in an external library"); ffmpeg's device, on MoltenVK
+            if fx.is_some() && cfg!(target_os = "macos") {
+                c.args(["-init_hw_device", "vulkan"]);
+            }
+            c.args(["-v", "error", "-y"]);
+            if range.is_some() {
+                c.args(["-ss", &secs(pre_roll(a))]);
+            }
+            c.arg("-i").arg(src);
+            if let Some(p) = &chap {
+                // the output seek below moves these too: start them that much later
+                c.args(["-itsoffset", &secs(a - pre_roll(a)), "-i"]).arg(p);
+            }
+            if range.is_some() {
+                c.args(["-ss", &secs(a - pre_roll(a)), "-t", &secs(b - a), "-frames:v", &n.to_string()]);
+            }
+            c.args(["-fps_mode", "passthrough", "-map", "0:v:0"]);
+            c.args(&keep);
             if !vf.is_empty() {
                 c.args(["-vf", &vf]);
             }
@@ -685,9 +1014,9 @@ fn export_inner(src: &Path, a: f64, b: f64, mode: Mode, scale: u8, to: Option<Pa
             if mp4 && codec == "hevc" {
                 c.args(["-tag:v", "hvc1"]);
             }
-            c.args(["-c:a", "copy"]).arg(&out);
+            c.arg(&out);
             c
-        });
+        }, Some((&format!("Encoding to {what}"), range.map_or_else(|| file_duration(src), |_| b - a), tx)));
         let _ = std::fs::remove_dir_all(&tmp);
         if r.is_err() {
             let _ = std::fs::remove_file(&out);
@@ -708,15 +1037,25 @@ fn export_inner(src: &Path, a: f64, b: f64, mode: Mode, scale: u8, to: Option<Pa
         // the frames shown in [a, b), from the packet list: -to on the output rounded
         // to one frame more (554 of 553)
         let n = packets(src, a - 1.0, b + 1.0)?.iter().filter(|p| p.pts >= a - 1e-4 && p.pts < b - 1e-4).count().max(1);
-        run_with(&mut encs, |e| {
+        let tmp = std::env::temp_dir().join(format!("arkvid-scale-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let chap = clip_chapters(src, a, b, &tmp);
+        let keep = track_args(src, &ext, 0, Some(0), 1);
+        let r = run_with(&mut encs, |e| {
             let mut c = cmd("ffmpeg");
-            c.args(["-v", "error", "-y", "-ss", &secs(a), "-to", &secs(b), "-i"]).arg(src);
-            c.args(["-frames:v", &n.to_string(), "-fps_mode", "passthrough"]);
-            c.args(["-map", "0:v:0", "-map", "0:a?", "-vf", &vf]);
+            c.args(["-v", "error", "-y", "-ss", &secs(pre_roll(a)), "-i"]).arg(src);
+            c.args(["-itsoffset", &secs(a - pre_roll(a)), "-i"]).arg(&chap);
+            c.args(["-ss", &secs(a - pre_roll(a)), "-t", &secs(b - a), "-frames:v", &n.to_string(), "-fps_mode", "passthrough"]);
+            c.args(["-map", "0:v:0"]).args(&keep).args(["-vf", &vf]);
             c.args(strip(e));
-            c.args(["-c:a", "copy"]).arg(&out);
+            c.arg(&out);
             c
-        })?;
+        }, Some((&format!("Encoding at {scale}%"), b - a, tx)));
+        let _ = std::fs::remove_dir_all(&tmp);
+        if r.is_err() {
+            let _ = std::fs::remove_file(&out);
+        }
+        r?;
         return Ok(out);
     }
 
@@ -790,7 +1129,7 @@ fn cut(src: &Path, a: f64, b: f64, mode: Mode, st: &Stream, ext: &str, out: &Pat
                 _ => (None, 0),
             }
         }
-        Mode::Lossless | Mode::H264 | Mode::H265 => {
+        Mode::Lossless | Mode::H264 | Mode::H265 | Mode::ProRes | Mode::Av1 => {
             let i0 = keys.iter().copied().rev().find(|&i| pk[i].pts <= a + eps).or(keys.first().copied());
             let iend = keys.iter().copied().find(|&i| pk[i].pts > b - eps).unwrap_or(pk.len());
             (i0, iend)
@@ -814,7 +1153,7 @@ fn cut(src: &Path, a: f64, b: f64, mode: Mode, st: &Stream, ext: &str, out: &Pat
             c.args(e);
             c.args(["-f", fmt]).arg(&p);
             c
-        })?;
+        }, (to - from > 30.0).then_some(("Encoding", to - from, tx)))?;
         Ok(p)
     };
     // Copy packets [from, to) in decode order. A seek may land on any earlier
@@ -895,7 +1234,7 @@ fn cut(src: &Path, a: f64, b: f64, mode: Mode, st: &Stream, ext: &str, out: &Pat
                     }
                     (v_from, v_to) = (a, b);
                 }
-                Mode::Lossless | Mode::H264 | Mode::H265 => (v_from, v_to) = (k1, tail_from),
+                Mode::Lossless | Mode::H264 | Mode::H265 | Mode::ProRes | Mode::Av1 => (v_from, v_to) = (k1, tail_from),
             }
         }
     }
@@ -922,11 +1261,17 @@ fn finish(src: &Path, parts: &[PathBuf], v_from: f64, v_to: f64, st: &Stream, ex
     // Video and audio both start at 0: the video's own start is subtracted,
     // and the audio is cut to the span the video shows.
     let vstart = start_time(&joined)?;
+    let subs = clip_subs(src, v_from, v_to, tmp);
     let mut c = cmd("ffmpeg");
     c.args(["-v", "error", "-y", "-itsoffset", &secs(-vstart), "-i"]).arg(&joined);
     c.args(["-ss", &secs(v_from), "-to", &secs(v_to), "-i"]).arg(src);
-    // audio packets before A (codec pre-roll) would shift every stream: drop them
-    c.args(["-map", "0:v:0", "-map", "1:a?", "-c", "copy", "-bsf:a", "trim=start=0"]);
+    c.arg("-i").arg(clip_chapters(src, v_from, v_to, tmp));
+    if let Some(p) = &subs {
+        c.arg("-i").arg(p);
+    }
+    // every audio and subtitle track, the chapters and the metadata, as the encodes keep
+    // them; audio packets before A (codec pre-roll) would shift every stream: drop them
+    c.args(["-map", "0:v:0", "-c", "copy"]).args(track_args(src, ext, 1, subs.as_ref().map(|_| 3), 2)).args(["-bsf:a", "trim=start=0"]);
     if ext == "mp4" || ext == "mov" || ext == "m4v" {
         c.args(["-movflags", "+faststart"]);
         if st.codec == "hevc" {
@@ -936,6 +1281,57 @@ fn finish(src: &Path, parts: &[PathBuf], v_from: f64, v_to: f64, st: &Stream, ex
     c.arg(out);
     run(c)?;
     Ok(())
+}
+
+/// The source's chapters cut to `a`..`b` and timed from 0, as an FFMETADATA file. ffmpeg's
+/// own copy kept a chapter that ends at A with no length, and a copy with an input seek
+/// left the last one ending at its file time (12 s in a 4 s clip).
+fn clip_chapters(src: &Path, a: f64, b: f64, tmp: &Path) -> PathBuf {
+    let mut c = cmd("ffprobe");
+    c.args(["-v", "error", "-show_chapters", "-of", "json"]).arg(src);
+    let j: serde_json::Value = run(c).ok().and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default();
+    let esc = |t: &str| t.chars().flat_map(|ch| if matches!(ch, '=' | ';' | '#' | '\\' | '\n') { vec!['\\', ch] } else { vec![ch] }).collect::<String>();
+    let mut m = String::from(";FFMETADATA1\n");
+    for ch in j["chapters"].as_array().into_iter().flatten() {
+        let num = |k: &str| ch[k].as_str().and_then(|v| v.parse::<f64>().ok());
+        let (Some(s0), Some(e0)) = (num("start_time"), num("end_time")) else { continue };
+        let (s1, e1) = (s0.max(a) - a, e0.min(b) - a);
+        // shorter than a millisecond: a chapter that ends at A or starts at B
+        if e1 - s1 < 0.001 {
+            continue;
+        }
+        m += &format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={}\nEND={}\n", (s1 * 1000.0).round(), (e1 * 1000.0).round());
+        if let Some(t) = ch["tags"]["title"].as_str() {
+            m += &format!("title={}\n", esc(t));
+        }
+    }
+    let p = tmp.join("chapters.txt");
+    let _ = std::fs::write(&p, m);
+    p
+}
+
+/// The source's subtitles from `a` to `b`, timed from 0, in a file of their own. A copy
+/// with an input seek keeps their file times (a 5 s clip from 5 s got lines at 1 s and
+/// 9 s); the seek on the output side moves them. None: no subtitles, or none in the span.
+fn clip_subs(src: &Path, a: f64, b: f64, tmp: &Path) -> Option<PathBuf> {
+    if !tracks(src).iter().any(|t| t.kind == 's') {
+        return None;
+    }
+    let p = tmp.join("subs.mkv");
+    let mut c = cmd("ffmpeg");
+    c.args(["-v", "error", "-y", "-ss", &secs(pre_roll(a)), "-i"]).arg(src);
+    c.args(["-ss", &secs(a - pre_roll(a)), "-t", &secs(b - a), "-map", "0:s", "-c", "copy"]).arg(&p);
+    run(c).ok()?;
+    let mut q = cmd("ffprobe");
+    q.args(["-v", "error", "-show_entries", "packet=pts", "-of", "csv=p=0"]).arg(&p);
+    run(q).ok().filter(|o| !o.trim().is_empty()).map(|_| p)
+}
+
+/// The file's length in seconds (0 when ffprobe cannot tell).
+fn file_duration(src: &Path) -> f64 {
+    let mut c = cmd("ffprobe");
+    c.args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]).arg(src);
+    run(c).ok().and_then(|o| o.trim().parse().ok()).unwrap_or(0.0)
 }
 
 /// The first video frame's presentation time.

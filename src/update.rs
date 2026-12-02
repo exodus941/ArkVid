@@ -228,10 +228,11 @@ fn patched(a: &ureq::Agent, rel: &serde_json::Value, current: &str, tagv: &str, 
     if crate::delta::sha256(&old) != from_sha {
         return Err("this exe is not the released file the patch starts from".into());
     }
-    let psize = assets.iter().find(|x| x["name"].as_str() == Some(name)).and_then(|x| x["size"].as_u64()).unwrap_or(0);
+    // since 1.0: the patch lives in the repo's `patches` branch; the entry gives its link and size
+    let psize = entry["size"].as_u64().or_else(|| assets.iter().find(|x| x["name"].as_str() == Some(name)).and_then(|x| x["size"].as_u64())).unwrap_or(0);
     on_found(&format!("{tagv} ({:.1} MB)", psize as f64 / 1e6));
     let mut patch = Vec::new();
-    let url = link(name).ok_or("the patch is not on the release")?;
+    let url = entry["url"].as_str().map(String::from).or_else(|| link(name)).ok_or("the patch is not on the release")?;
     a.get(&url).call().map_err(|e| format!("patch: {e}"))?.into_body().into_reader().take(256 << 20).read_to_end(&mut patch).map_err(|e| format!("patch: {e}"))?;
     let b = crate::delta::apply(&old, &patch, len)?;
     if crate::delta::sha256(&b) != want {
@@ -382,14 +383,27 @@ mod mac {
     fn patched(a: &ureq::Agent, rel: &serde_json::Value, app: &Path, work: &Path, tagv: &str, on_found: &dyn Fn(&str)) -> Result<PathBuf, String> {
         let current = env!("CARGO_PKG_VERSION");
         let name = format!("ArkVid-macOS-{current}-to-{tagv}.zpatch");
-        let asset = rel["assets"].as_array().and_then(|v| v.iter().find(|x| x["name"].as_str() == Some(name.as_str()))).ok_or_else(|| format!("no patch from {current}"))?;
-        let url = asset["browser_download_url"].as_str().ok_or("no patch link")?;
-        let size = asset["size"].as_u64().unwrap_or(0);
+        let assets = rel["assets"].as_array().ok_or("no assets")?;
+        let asset = assets.iter().find(|x| x["name"].as_str() == Some(name.as_str()));
+        // since 1.0: `ArkVid-macOS-patches.json` on the release lists each patch in the repo's `patches` branch
+        let listed = match (asset, assets.iter().find(|x| x["name"] == "ArkVid-macOS-patches.json").and_then(|x| x["browser_download_url"].as_str())) {
+            (None, Some(m)) => {
+                let text = a.get(m).call().map_err(|e| format!("patch list: {e}"))?.into_body().read_to_string().map_err(|e| format!("patch list: {e}"))?;
+                let list: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("patch list: {e}"))?;
+                list.as_array().and_then(|l| l.iter().find(|e| e["asset"].as_str() == Some(name.as_str())).cloned())
+            }
+            _ => None,
+        };
+        let (url, size, want) = match (asset, &listed) {
+            (Some(x), _) => (x["browser_download_url"].as_str().ok_or("no patch link")?.to_string(), x["size"].as_u64().unwrap_or(0), x["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase)),
+            (None, Some(e)) => (e["url"].as_str().ok_or("no patch link")?.to_string(), e["size"].as_u64().unwrap_or(0), e["sha256"].as_str().map(str::to_ascii_lowercase)),
+            _ => return Err(format!("no patch from {current}")),
+        };
         on_found(&format!("{tagv} ({})", size_text(size)));
         let mut patch = Vec::with_capacity(size as usize);
-        a.get(url).call().map_err(|e| format!("patch: {e}"))?.into_body().with_config().limit(1 << 30).reader().read_to_end(&mut patch).map_err(|e| format!("patch: {e}"))?;
-        if let Some(want) = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")) {
-            if crate::delta::sha256(&patch) != want.to_ascii_lowercase() {
+        a.get(&url).call().map_err(|e| format!("patch: {e}"))?.into_body().with_config().limit(1 << 30).reader().read_to_end(&mut patch).map_err(|e| format!("patch: {e}"))?;
+        if let Some(want) = want {
+            if crate::delta::sha256(&patch) != want {
                 return Err("patch checksum mismatch".into());
             }
         }

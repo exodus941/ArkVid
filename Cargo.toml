@@ -1,6 +1,6 @@
 [package]
 name = "arkvid"
-version = "0.9.9"
+version = "1.0.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -25,6 +25,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Dwm",
   "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_System_Com",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Controls_Dialogs",

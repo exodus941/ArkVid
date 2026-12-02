@@ -2,7 +2,7 @@
 # Adds the Mac files to the release Windows published (tools/publish.ps1 makes it).
 # Run after scripts/build-macos.sh, from the same commit Windows published from.
 #   1. a patch from every archived published app to this one, each checked by applying it
-#   2. uploads the zip, the DMG and the patches to v<version>
+#   2. pushes the patches to the `patches` branch; uploads the zip, the DMG and the patch list to v<version>
 #   3. downloads them back and compares SHA-256
 #   4. archives the published zip and app: later patches start from these exact files
 # Archive: ~/Library/Caches/arkvid-releases-mac/<version>/; never delete or rebuild one.
@@ -21,6 +21,7 @@ gh release view "v$VER" -R $REPO >/dev/null || { echo "refused: no v$VER release
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/arkvid-macrel.XXXXXX")
 assets=("$DIST/ArkVid-macOS.zip" "$DIST/ArkVid-$VER-macOS.dmg")
+patches=()
 for old in "$ARCH"/*/ArkVid.app; do
   [ -d "$old" ] || continue
   from=$(basename "$(dirname "$old")")
@@ -29,8 +30,26 @@ for old in "$ARCH"/*/ArkVid.app; do
   "$BIN" --apply-mac-patch "$old" "$p" "$WORK/check-$from.app"
   diff -r "$WORK/check-$from.app" "$APP" >/dev/null || { echo "refused: the patch from $from does not remake the app" >&2; exit 1; }
   echo "patch from $from: $(stat -f%z "$p") bytes"
-  assets+=("$p")
+  patches+=("$p")
+  # 0.9.9 and older read the patch from the release itself
+  [ "$from" = "0.9.9" ] && assets+=("$p")
 done
+
+# the patches go in the public repo's `patches` branch (publish.ps1 makes it); the
+# release carries only ArkVid-macOS-patches.json, which lists each one
+if [ ${#patches[@]} -gt 0 ]; then
+  git clone -q --depth 1 -b patches "https://github.com/$REPO.git" "$WORK/pb"
+  cp "${patches[@]}" "$WORK/pb/"
+  sep=""; printf '[' > "$WORK/ArkVid-macOS-patches.json"
+  for p in "${patches[@]}"; do
+    n=$(basename "$p")
+    printf '%s{"asset":"%s","size":%s,"sha256":"%s","url":"https://raw.githubusercontent.com/%s/patches/%s"}' "$sep" "$n" "$(stat -f%z "$p")" "$(shasum -a 256 < "$p" | cut -d' ' -f1)" "$REPO" "$n" >> "$WORK/ArkVid-macOS-patches.json"
+    sep=","
+  done
+  printf ']' >> "$WORK/ArkVid-macOS-patches.json"
+  assets+=("$WORK/ArkVid-macOS-patches.json")
+  (cd "$WORK/pb" && git add -A && git -c user.name=exodus941 -c user.email=100357602+exodus941@users.noreply.github.com commit -q -m "Mac patches to $VER" && git push -q origin patches)
+fi
 
 gh release upload "v$VER" "${assets[@]}" -R $REPO --clobber
 mkdir -p "$WORK/dl"

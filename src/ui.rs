@@ -47,7 +47,7 @@ impl Style {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Act {
-    Stop, Prev, Play, Next, FPrev, FNext, Loop, PointA, PointB, Cut,
+    Stop, Prev, Play, Next, FPrev, FNext, Loop, PointA, PointB, Cut, Convert,
     Speed, Sub, Zoom, Bars, Hdr, Color, Filter, Snap,
     Mute, Vol, Seek, Time, Open, Style, List, Full, MarkAdd, Markers, Top, Pip, Back5, Fwd5,
     Marker(usize),
@@ -59,10 +59,10 @@ impl Act {
             // every tooltip names its key, so the keys can be found
             Act::Stop => "Stop (X)", Act::Prev => "Previous video (PgUp)", Act::Play => "Play / Pause (Space)",
             Act::Next => "Next video (PgDn)", Act::FPrev => concat!("Previous frame (, or ", ctrl!(), " + wheel up)"), Act::FNext => concat!("Next frame (. or ", ctrl!(), " + wheel down)"),
-            Act::Loop => "Loop (L)", Act::PointA => "Add In Point (I)", Act::PointB => "Add Out Point (O)", Act::Cut => "Loop Cutter (E)",
-            Act::Speed => concat!("Playback speed ([ and ], hold ", ctrl!(), " to speed up)"), Act::Sub => "Subtitles (C)", Act::Zoom => "Zoom (Z)",
+            Act::Loop => "Loop (R)", Act::PointA => "Add In Point (I)", Act::PointB => "Add Out Point (O)", Act::Cut => "Loop Cutter (C or L)", Act::Convert => "Quick Convert (Q)",
+            Act::Speed => concat!("Playback speed ([ and ], hold ", ctrl!(), " to speed up)"), Act::Sub => "Subtitles (S)", Act::Zoom => "Zoom (Z)",
             Act::Bars => "Smart Black Bar Removal (B)", Act::Hdr => "HDR Fixer (H)",
-            Act::Color => "Colour Correction (G)", Act::Filter => "Filters (V)", Act::Snap => "Snapshot (S)",
+            Act::Color => "Colour Correction (G)", Act::Filter => "Filters (V)", Act::Snap => "Snapshot (W)",
             Act::Mute => "Mute (M)", Act::Vol => "Volume (Up / Down, wheel)", Act::Seek => "Seek (Left / Right)", Act::MarkAdd => "Add a marker here (K)", Act::Markers => "Markers (Shift+K)",
             Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time (D)", Act::Style => concat!("Settings and bar style (", ctrl!(), "+B)"), Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Top => "Always on top (T)", Act::Pip => "Picture-in-picture (U)", Act::Back5 => "Back 5 s (Left)", Act::Fwd5 => "Forward 5 s (Right)", Act::Marker(_) => "Marker",
         }
@@ -79,7 +79,7 @@ impl Act {
 
     /// Buttons that open a panel above the bar.
     pub fn has_panel(self) -> bool {
-        matches!(self, Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter | Act::Style | Act::Markers)
+        matches!(self, Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Convert | Act::Color | Act::Filter | Act::Style | Act::Markers)
     }
 }
 
@@ -151,7 +151,7 @@ pub const PIP_MIN_W: f32 = 560.0;
 const LEFT: &[Item] = &[
     Item::Btn(Act::Open), Item::Btn(Act::Stop), Item::Btn(Act::Prev), Item::Play, Item::Btn(Act::Next), Item::Sep,
     Item::Btn(Act::FPrev), Item::Btn(Act::FNext), Item::Sep,
-    Item::Btn(Act::Loop), Item::Btn(Act::PointA), Item::Btn(Act::PointB), Item::Btn(Act::MarkAdd), Item::Btn(Act::Markers), Item::Btn(Act::Cut),
+    Item::Btn(Act::Loop), Item::Btn(Act::PointA), Item::Btn(Act::PointB), Item::Btn(Act::MarkAdd), Item::Btn(Act::Markers), Item::Btn(Act::Cut), Item::Btn(Act::Convert),
 ];
 const RIGHT: &[Item] = &[
     Item::Speed, Item::Btn(Act::Sub), Item::Btn(Act::Zoom), Item::Btn(Act::Bars), Item::Sep,
@@ -183,6 +183,8 @@ pub fn icon_svg(a: Act, alt: bool) -> &'static str {
         // "square-letter-a" and "square-letter-b"
         Act::PointA => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14"/><path d="M10 16v-6a2 2 0 1 1 4 0v6"/><path d="M10 13h4"/></g>"#,
         Act::PointB => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14"/><path d="M10 16h2a2 2 0 1 0 0 -4h-2h2a2 2 0 1 0 0 -4h-2v8"/></g>"#,
+        // "transform"
+        Act::Convert => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"/><path d="M21 11v-3a2 2 0 0 0 -2 -2h-6l3 3m0 -6l-3 3"/><path d="M3 13v3a2 2 0 0 0 2 2h6l-3 -3m0 6l3 -3"/><path d="M15 18a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"/></g>"#,
         Act::Cut => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0"/><path d="M3 17a3 3 0 1 0 6 0a3 3 0 1 0 -6 0"/><path d="M8.6 8.6l10.4 10.4"/><path d="M8.6 15.4l10.4 -10.4"/></g>"#,
         Act::Sub => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-10"/><path d="M10 10.5a1.5 1.5 0 0 0 -3 0v3a1.5 1.5 0 0 0 3 0"/><path d="M17 10.5a1.5 1.5 0 0 0 -3 0v3a1.5 1.5 0 0 0 3 0"/></g>"#,
         Act::Zoom => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M7 10l6 0"/><path d="M10 7l0 6"/><path d="M21 21l-6 -6"/></g>"#,
@@ -593,12 +595,12 @@ impl Bar {
 mod fit_tests {
     use super::*;
 
-    /// At the smallest window (1240 px) and at 1280 px, in every bar style and at 100% and
+    /// At the smallest window (1280 px), in every bar style and at 100% and
     /// 150% scale, no two controls overlap and every control lies inside the bar.
     #[test]
     fn bar_fits_smallest_window() {
         for style in 0..4u8 {
-            for (w, s) in [(1240.0, 1.0), (1860.0, 1.5), (1280.0, 1.0)] {
+            for (w, s) in [(1280.0, 1.0), (1920.0, 1.5)] {
                 let mut b = Bar::new();
                 b.style = Style::from_u8(style);
                 b.scale = s;
@@ -665,7 +667,7 @@ mod icon_tests {
     #[test]
     fn every_icon_draws() {
         let mut icons = Icons::new();
-        let acts = [Act::Stop, Act::Prev, Act::Play, Act::Next, Act::FPrev, Act::FNext, Act::Loop, Act::PointA, Act::PointB, Act::Cut, Act::Sub, Act::Zoom, Act::Bars, Act::Hdr, Act::Color, Act::Filter, Act::Snap, Act::Mute, Act::Open, Act::Style, Act::List, Act::Full, Act::MarkAdd, Act::Markers, Act::Top, Act::Pip, Act::Back5, Act::Fwd5];
+        let acts = [Act::Stop, Act::Prev, Act::Play, Act::Next, Act::FPrev, Act::FNext, Act::Loop, Act::PointA, Act::PointB, Act::Cut, Act::Convert, Act::Sub, Act::Zoom, Act::Bars, Act::Hdr, Act::Color, Act::Filter, Act::Snap, Act::Mute, Act::Open, Act::Style, Act::List, Act::Full, Act::MarkAdd, Act::Markers, Act::Top, Act::Pip, Act::Back5, Act::Fwd5];
         for a in acts {
             for alt in [false, true] {
                 let mut pm = Pixmap::new(32, 32).unwrap();
@@ -702,3 +704,4 @@ mod fallback_tests {
         }
     }
 }
+

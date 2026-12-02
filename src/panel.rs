@@ -31,8 +31,14 @@ pub enum Pw {
     CutMode(u8),
     CutScale(u8),
     CutExport,
-    /// Smart cut: 0 Source, 1 H.264, 2 H.265
-    CutEnc(u8),
+    /// the Loop Cutter's format menu field and its rows (0 Source, 1 H.264, 2 H.265,
+    /// 3 ProRes, 4 AV1); Export beside it
+    CutFormat,
+    CutFormatPick(u8),
+    /// Quick Convert: the format menu, its rows, Export
+    ConvFormat,
+    ConvFormatPick(u8),
+    ConvExport,
     CutReveal,
     /// export with the on-screen effects
     CutFx,
@@ -242,6 +248,40 @@ impl<'a> Ui<'a> {
         self.tail = 0.0;
     }
 
+    /// A section label with a value at the right edge (Scale: 1920x1080).
+    pub fn note_pair(&mut self, t: &str, value: &str, c: u32) {
+        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
+        let base = y + self.d(16.0 + self.air);
+        let vw = self.tw(value, 12.0, Face::Mono);
+        self.text(value, 12.0, Face::Mono, x1 - vw, base, S400);
+        let t = self.fonts.fit(t, self.d(12.0), Face::Ui, x1 - x0 - vw - self.d(8.0));
+        self.text(&t, 12.0, Face::Ui, x0, base, c);
+        self.y += self.d(24.0 + self.air);
+        self.tail = 0.0;
+    }
+
+    /// A format menu field and its Export button on one row; returns the field, for
+    /// the menu that opens under it. Busy: both greyed, no targets.
+    pub fn combo_go(&mut self, combo: Pw, value: &str, go: Pw, go_label: &str, busy: bool) -> Rect {
+        let h = self.d(CONTROL_H);
+        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
+        let bw = self.d(GO_W);
+        let fr = rect(x0, y, x1 - x0 - bw - self.d(8.0), h);
+        let br = rect(x1 - bw, y, bw, h);
+        if busy {
+            self.dim = true;
+            self.dim_box(combo, fr, value, "\u{25BE}", None);
+            self.dim = false;
+            self.flat_button(go_label, br);
+        } else {
+            self.value_box(combo, fr, value, "\u{25BE}", None, false);
+            self.button_at(go, go_label, true, br);
+        }
+        self.y += h + self.d(GAP);
+        self.tail = self.d(GAP);
+        fr
+    }
+
     /// A menu row: label, optional right text, check when selected.
     pub fn item(&mut self, id: Pw, label: &str, right: &str, selected: bool) {
         self.item_at(id, label, right, selected, true);
@@ -413,19 +453,6 @@ impl<'a> Ui<'a> {
         self.tail = self.d(GAP);
     }
 
-    /// Three equal buttons in one row.
-    pub fn buttons3(&mut self, b: [(Pw, &str, bool); 3]) {
-        let h = self.d(CONTROL_H);
-        let gap = self.d(8.0);
-        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
-        let cw = (x1 - x0 - 2.0 * gap) / 3.0;
-        for (i, (id, label, primary)) in b.into_iter().enumerate() {
-            self.button_at(id, label, primary, rect(x0 + i as f32 * (cw + gap), y, cw, h));
-        }
-        self.y += h + self.d(GAP);
-        self.tail = self.d(GAP);
-    }
-
     fn button_at(&mut self, id: Pw, label: &str, primary: bool, r: Rect) {
         self.hits.push(PHit { w: id, r, slide: None });
         let hot = self.hot(id);
@@ -526,6 +553,22 @@ impl<'a> Ui<'a> {
             }
         }
         lines.push(line);
+        // a word wider than the column (a file name) breaks between letters
+        let lines: Vec<String> = lines
+            .into_iter()
+            .flat_map(|l| {
+                let mut out = vec![String::new()];
+                for ch in l.chars() {
+                    let cur = out.last_mut().unwrap();
+                    cur.push(ch);
+                    if cur.chars().count() > 1 && self.fonts.width(cur, px, Face::Ui) > x1 - x0 {
+                        cur.pop();
+                        out.push(ch.to_string());
+                    }
+                }
+                out
+            })
+            .collect();
         for l in lines {
             let y = self.y;
             self.text(&l, 12.0, Face::Ui, x0, y + self.d(12.0), c);
@@ -918,16 +961,19 @@ impl<'a> Ui<'a> {
     pub fn toggle_row(&mut self, id: Pw, label: &str, on: bool) {
         let (x0, x1, y) = (self.x0(), self.x1(), self.y);
         let h = self.d(CONTROL_H);
-        self.hits.push(PHit { w: id, r: rect(x0, y, x1 - x0, h), slide: None });
-        let hot = self.hot(id);
-        self.text(label, 13.0, Face::Ui, x0, y + self.d(21.0), mix(S300, S100, hot));
+        // dim: greyed, no target
+        if !self.dim {
+            self.hits.push(PHit { w: id, r: rect(x0, y, x1 - x0, h), slide: None });
+        }
+        let hot = if self.dim { 0.0 } else { self.hot(id) };
+        self.text(label, 13.0, Face::Ui, x0, y + self.d(21.0), if self.dim { S500 } else { mix(S300, S100, hot) });
         let (sw, sh) = (self.d(36.0), self.d(20.0));
         let r = rect(x1 - sw, y + (h - sh) / 2.0, sw, sh);
         let kr = sh / 2.0 - self.s * 2.0;
         let kx = if on { r.right() - sh / 2.0 } else { r.left() + sh / 2.0 };
         if let Some(pm) = self.pm.as_mut() {
-            rrect(pm, r, sh, &paint(if on { ACCENT_FILL } else { S600 }, 1.0));
-            rrect(pm, rect(kx - kr, r.top() + sh / 2.0 - kr, kr * 2.0, kr * 2.0), kr, &paint(S100, 1.0));
+            rrect(pm, r, sh, &paint(if on { ACCENT_FILL } else if self.dim { PANEL2 } else { S600 }, 1.0));
+            rrect(pm, rect(kx - kr, r.top() + sh / 2.0 - kr, kr * 2.0, kr * 2.0), kr, &paint(if self.dim { S500 } else { S100 }, 1.0));
         }
         self.y += h + self.d(GAP);
         self.tail = self.d(GAP);
@@ -1023,7 +1069,7 @@ impl<'a> Ui<'a> {
             return;
         }
         let (rh, pad) = (self.d(28.0), self.d(4.0));
-        let top = under.bottom() + self.d(4.0) + pad;
+        let top = self.menu_box(under, rows.len()).top() + pad;
         let h = rh * rows.len() as f32;
         let th = (h * rows.len() as f32 / total as f32).max(self.d(16.0));
         let ty = top + (h - th) * first as f32 / (total - rows.len()) as f32;
@@ -1033,14 +1079,25 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// A menu box under `under`, drawn over what is there; its rows win the clicks.
+    /// Where a menu of `n` rows goes: under `under`, or above it when the panel ends
+    /// first (a format field on the panel's last row).
+    fn menu_box(&self, under: Rect, n: usize) -> Rect {
+        let h = self.d(28.0) * n as f32 + 2.0 * self.d(4.0);
+        let below = under.bottom() + self.d(4.0);
+        let end = self.pm.as_ref().map_or(f32::MAX, |pm| pm.height() as f32);
+        let y = if below + h > end && under.top() - self.d(4.0) - h >= 0.0 { under.top() - self.d(4.0) - h } else { below };
+        rect(under.left(), y, under.width(), h)
+    }
+
+    /// A menu box under `under` (above it at the panel's end), drawn over what is there;
+    /// its rows win the clicks.
     pub fn dropdown(&mut self, under: Rect, rows: &[(Pw, String, bool)]) {
         if rows.is_empty() {
             return;
         }
         let rh = self.d(28.0);
         let pad = self.d(4.0);
-        let r = rect(under.left(), under.bottom() + self.d(4.0), under.width(), rh * rows.len() as f32 + 2.0 * pad);
+        let r = self.menu_box(under, rows.len());
         let mut hits = vec![PHit { w: Pw::Menu(u16::MAX), r, slide: None }];
         let drop = rect(r.left(), r.top() + self.d(4.0), r.width(), r.height());
         if let Some(pm) = self.pm.as_mut() {
@@ -1126,7 +1183,7 @@ fn button_icon(label: &str) -> Option<(&'static str, bool)> {
         "Find Online" => (SEARCH_ICON, false),
         "Earlier 50 ms" => (CHEV_L_ICON, false),
         "Later 50 ms" => (CHEV_R_ICON, true),
-        "Export Clip" | "Exporting\u{2026}" | "Source" | "H.264" | "H.265" => (DOWNLOAD_ICON, false),
+        "Export Clip" | "Export" | "Exporting\u{2026}" => (DOWNLOAD_ICON, false),
         "Show In Folder" => (FOLDER_ICON, false),
         "Clear LUT" => (ERASER_ICON, false),
         "Unfiltered" => (EYE_OFF_ICON, false),
@@ -1138,6 +1195,9 @@ fn button_icon(label: &str) -> Option<(&'static str, bool)> {
 }
 
 /// The hold-to-compare buttons under the preset fields, in order.
+/// The Export button beside a format menu, in design px.
+const GO_W: f32 = 120.0;
+
 pub const AB_LABELS: [&str; 3] = ["Unfiltered", "Last Kernel", "Last Value"];
 
 // Tabler "eye-off", "history" and "adjustments-horizontal"
@@ -1231,7 +1291,8 @@ mod tests {
     fn every_button_has_an_icon() {
         let src = include_str!("main.rs");
         let mut labels = Vec::new();
-        for (i, _) in src.match_indices("ui.button") {
+        let calls: Vec<usize> = src.match_indices("ui.button").chain(src.match_indices("ui.combo_go")).map(|(i, _)| i).collect();
+        for i in calls {
             let call = &src[i..src[i..].find(';').map_or(src.len(), |e| i + e)];
             // each quoted string after a Pw:: target is a label
             for part in call.split("Pw::").skip(1) {
@@ -1249,6 +1310,21 @@ mod tests {
             .filter(|l| l.split(' ').any(|w| w.chars().next().is_some_and(|c| c.is_lowercase()) && !matches!(w, "ms" | "s")))
             .collect();
         assert!(lower.is_empty(), "buttons not in Initial Caps: {lower:?}");
+        // only buttons take Initial Caps: a switch's line is a sentence (the user,
+        // 2026-12-02); a word in capitals (HDR) stays
+        let mut lines = Vec::new();
+        for (i, _) in src.match_indices("ui.toggle_row(") {
+            let call = &src[i..src[i..].find(';').map_or(src.len(), |e| i + e)];
+            if let Some(q) = call.find('"') {
+                let rest = &call[q + 1..];
+                lines.push(rest[..rest.find('"').unwrap()].to_string());
+            }
+        }
+        assert!(!lines.is_empty());
+        let caps: Vec<&String> = lines.iter()
+            .filter(|l| l.split(' ').skip(1).any(|w| w.chars().next().is_some_and(char::is_uppercase) && w.chars().any(char::is_lowercase)))
+            .collect();
+        assert!(caps.is_empty(), "switch lines in Initial Caps: {caps:?}");
     }
 
     /// Buttons, fields and chips share one height, so side-by-side rows line up.

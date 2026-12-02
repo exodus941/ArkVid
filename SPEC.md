@@ -49,14 +49,19 @@ IINA's standard controls, plus:
 
 1. Stop: stops playback and unloads the file.
 2. Previous frame / Next frame.
-3. Previous video / Next video.
+3. Previous video / Next video (the user, 2026-12-02):
+   - Playlist mode: the playlist holds 2 or more files; the buttons walk it.
+   - One file open: the buttons walk its folder (`folder.rs`), and the playlist holds the new file.
+     - Order: the folder's own sort in Explorer (column and direction), or the Finder on a Mac. No saved sort: by name, digits by value; Downloads by date, newest first.
+     - Episodes: names with S02E03, 2x03, "Episode 3" or "Show - 03" group per show. Each show plays as one run, by season and episode (E02 before E10), at the place of its first episode. Other files keep the folder's order.
+     - At either end the OSD says "Last episode" or "First video in this folder", and nothing changes.
 4. Loop toggle.
 5. Snapshot.
 6. Filters.
 7. HDR Fixer.
 8. Colour Correction.
 9. In and Out points (A and B buttons); the Loop button loops A to B.
-10. Loop Cutter, with a small settings menu.
+10. Loop Cutter, with a small settings menu, and Quick Convert beside it.
 11. Zoom selector.
 12. Smart Black Bar Removal.
 13. Subtitle selector.
@@ -108,7 +113,7 @@ IINA's standard controls, plus:
 
 ## Image processing (playback only)
 
-All three run as GPU shaders in one chain. Each one has a toggle to show the original at once. They apply to an exported clip only with the Loop Cutter's "Export Video With Applied Effects" on.
+All three run as GPU shaders in one chain. Each one has a toggle to show the original at once. They apply to an export only with "Export video with applied effects" on (Loop Cutter or Quick Convert).
 
 - **HDR Fixer:** off by default. mpv tone mapping with per-scene peak detection. Aim: HDR looks right on an SDR screen. It cannot match a hand-graded SDR release.
 - **Colour Correction:** brightness, contrast, saturation, gamma, temperature, curves, LUT files. Saved per video.
@@ -129,18 +134,25 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - Set A and B (I and O). The section between them loops while the Loop button is in A-B form.
 - I (or O) on the play head's own A (or B), within half a frame, removes that point. Removing one closes the Loop Cutter. While the play head sits on A (or B), that button turns red (#FB7185) instead of blue. Each point shows its own tick on the seek bar; the band between them needs both.
 - A press or drag on the seek bar snaps to A, B or a marker within 8 px (times the interface scale). Measured: 5 px right and 7 px left of each land on it; 12 px does not.
-- The Loop Cutter stays off until A and B are both set: the bar button and the menu row are grey, and E shows "Set A (I) and B (O) first".
+- The Loop Cutter stays off until A and B are both set: the bar button and the menu row are grey, and C or L shows "Set A (I) and B (O) first".
 - Export the section to a new file. Two modes; each chip's hint sits under the chips:
   1. **Lossless:** stream copy, cut at the nearest keyframes. "No re-encode; cuts land on keyframes."
-  2. **Smart Cut:** exact cut points. "Exact frames. Source export re-encodes only the edge frames." Its export row has three buttons:
+  2. **Smart Cut:** exact cut points. "Cuts land on exact frames." Its export row is a format dropdown with an Export button beside it (Lossless keeps one Export Clip button). The list opens upward when the panel ends below it.
      - **Source:** the smart cut below, in the source's format.
-     - **H.264** and **H.265:** the whole range re-encoded to that codec at the source's own video bitrate over A to B (packet sizes), with its pixel format, colour tags and frame timing. Graphics card first, CPU last. Measured over 20 s: source 7.04 Mbps, H.264 6.83, H.265 6.98, 600 of 600 frames. A WebM source gives an MP4.
-- **Export Video With Applied Effects** (a toggle above the export buttons, off at every start, never saved): the clip gets colour correction, the filter shaders, the LUT and the HDR Fixer as shown, through ffmpeg's libplacebo filter with mpv's own shaders and values. Lossless is grey while it is on; the hint reads "Color correction, filters and HDR fixer settings will be applied to the exported output." An HDR source comes out SDR BT.709, tone-mapped (Fixer on) or clipped (off). Measured: brightness +45 took frame luma from 126 to 205.
+     - **H.264**, **H.265**, **MOV (ProRes)** and **AV1:** the whole range re-encoded to that format at the source's own video bitrate over A to B (packet sizes), with its frame rate, pixel format, colour tags and frame timing. Graphics card first, CPU last. Measured over 20 s: source 7.04 Mbps, H.264 6.83, H.265 6.98, 600 of 600 frames.
+     - ProRes is 422 HQ, or 4444 for a 4:4:4 source; its rate is fixed by the profile (8 s clip: 90.8 MB). AV1: av1_nvenc, av1_qsv, av1_amf, then libsvtav1 (4:2:0) or libaom-av1.
+     - Container: ProRes is always MOV; an MKV source stays MKV; anything else gives MP4.
+- Every export keeps the frame rate, the colour tags, the metadata, the chapters (cut to A..B and timed from 0, none of zero length) and every audio and subtitle track, copied where the container holds them. Otherwise: lossless audio goes to ALAC and lossy audio to AAC at its own rate; text subtitles go to MP4 text; picture subtitles stay out of MP4 and MOV. MKV also keeps attached fonts. Subtitles that start before A stay out.
+- **Export video with applied effects** (a toggle above the export row, off at every start, never saved): the clip gets colour correction, the filter shaders, the LUT and the HDR Fixer as shown, through ffmpeg's libplacebo filter with mpv's own shaders and values. Lossless is grey while it is on; the hint reads "Color correction, filters and HDR fixer settings will be applied to the exported output." An HDR source comes out SDR BT.709, tone-mapped (Fixer on) or clipped (off). Measured: brightness +45 took frame luma from 126 to 205.
      - The re-encode copies the source codec, profile, level, pixel format and colour tags, at a very high quality.
      - The joins must play without a stutter. Tested on H.264, HEVC and AV1: every frame matches the source.
      - Open-GOP HEVC (CRA keyframes, x265's default) does not join behind a re-encoded piece. For such files smart cut encodes the whole A-B range at the same settings.
-- Scaled export at 25%, 33%, 50% or 66% resolution. This always re-encodes.
-- Export clip first asks where to save, with "<video> [A to B].<ext>" filled in. The dialog opens in the folder used last (`export_dir`); the first time, the video's own folder, or Videos when it cannot be written. "Show in folder" appears when the export ends and opens that folder with the clip selected.
+- **Scale** at 100%, 66%, 50%, 33% or 25%; its label shows the result size at the right ("1920×1080"). Any scale but 100% re-encodes.
+- Only buttons take Initial Caps; labels such as the effects toggle are sentence case.
+- Clip names: `<video>_<A>-<B>-<format>`, each time as `00h01m23s12f` (hours, minutes, seconds, frame), the format as h264, h265, prores or av1 (Lossless and Source: the source's codec).
+- **Quick Convert** (Q; the bar button right of the Loop Cutter, and a menu row): the whole file to another format. It holds Scale, the effects toggle and the format dropdown with Export. With effects off, the source's own format is not in the list, and the default is H.264, or H.265 for an H.264 source. With effects on, all four show and the default is H.264. Its file: `<video>_<format>`. A save goes through the same dialog and status line as a clip; the status wraps a long file name between letters.
+- While an export encodes, the status line shows its percentage ("Encoding to AV1 7%") and its Export button becomes Cancel. Cancel stops ffmpeg, deletes the part-written file and shows "Export cancelled." Measured on a 2 h 1080p H.264 file: 7% after 60 s; Cancel stopped it within 3 s. The whole file to H.265 (hevc_nvenc): 23 min 31 s, 216000 of 216000 frames.
+- Export first asks where to save, with the name filled in. The dialog opens in the folder used last (`export_dir`); the first time, the video's own folder, or Videos when it cannot be written. "Show in folder" appears when the export ends and opens that folder with the clip selected.
 - Exports use the bundled ffmpeg: BtbN's master GPL shared build (ffmpeg, ffprobe, DLLs). The release cuts need its `trim` bitstream filter, which release 9.0 lacks.
 
 ## Playlist and queue
@@ -194,19 +206,21 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 | PageUp / PageDown | Previous / next file |
 | [ and ], - and = | Speed down / up one slider step |
 | < and > | Subtitles 50 ms earlier / later |
-| L | Loop: off, whole video, A-B (A-B only with both points) |
+| R | Loop: off, whole video, A-B (A-B only with both points) |
 | I / O | Add In Point / Add Out Point |
 | K | Marker at the current time |
 | M | Mute |
-| S | Snapshot menu: Unfiltered (Actual) Frame or Filtered Onscreen Output. A save dialog follows, in the folder used last (first time: Pictures\ArkVid), with the name filled in. |
+| W | Snapshot menu: Unfiltered (Actual) Frame or Filtered Onscreen Output. A save dialog follows, in the folder used last (first time: Pictures\ArkVid), with the name filled in. |
 | Ctrl+I (Cmd+I) | Unfiltered snapshot, no menu |
 | Enter / Esc | In a question (delete, restore defaults, preset delete): confirm / cancel |
 | P | Playlist drawer |
 | T | Always on top |
 | U | Picture-in-picture |
 | X | Stop |
-| E | Loop Cutter |
-| C | Subtitles panel |
+| C or L | Loop Cutter |
+| Q | Quick Convert |
+| S | Subtitles panel |
+| Up / Down, Enter (Snapshot, Zoom, Subtitles, Markers, Filters panel) | Move through the list (snapshot kinds, zoom levels, subtitle tracks, markers, filter presets) and pick the lit row. While one of these panels is open, the keys do not change the volume or go fullscreen. |
 | Z | Zoom panel |
 | B | Smart Black Bar Removal |
 | H | HDR Fixer |
@@ -217,7 +231,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 | Delete | Move the playing file to the Recycle Bin (Trash), after a confirmation |
 | Shift + Delete | Delete the playing file directly, after a confirmation |
 | Tab / Shift + Tab (subtitle panel) | Next / previous field |
-| Q, Delete, Enter (drawer) | Queue, remove, play the selected rows |
+| E, Delete, Enter (drawer) | Queue, remove, play the selected rows |
 | Ctrl + O | Add files |
 | Ctrl + B | Next bar style |
 | F, Enter, double-click | Fullscreen; in picture-in-picture, F goes back to the full window in fullscreen |
@@ -242,7 +256,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - With no file open, the bar stays up, the OSD says how to open files, and a click on the empty video opens the file dialog.
 - The Open button is the first button on the bar.
 - Playback speed is a slider with 12 stops: 0.25x steps to 2x, then 2.5x, 3x, 3.5x and 4x. A held speed (8x) shows at the top stop.
-- Right-click on the video opens a menu with every bar action: Open; Play/Pause, Stop, Previous and Next video; Loop (submenu: Loop, Add In Point, Add Out Point, Loop Cutter); Speed (submenu of the 12 stops); Subtitles; Mute; Video (submenu: Zoom with its own submenu, Black Bar Removal, HDR Fixer, Colour Correction, Filters); Snapshot; Playlist; Fullscreen; Bar style (submenu); Check for updates. The first row, above a separator, is Install ArkVid on a portable copy and Reinstall ArkVid once installed. Rows show shortcuts and current values; toggles show a tick.
+- Right-click on the video opens a menu with every bar action: Open; Play/Pause, Stop, Previous and Next video; Loop (submenu: Loop, Add In Point, Add Out Point, Loop Cutter, Quick Convert); Speed (submenu of the 12 stops); Subtitles; Mute; Video (submenu: Zoom with its own submenu, Black Bar Removal, HDR Fixer, Colour Correction, Filters); Snapshot; Playlist; Fullscreen; Bar style (submenu); Check for updates. The first row, above a separator, is Install ArkVid on a portable copy and Reinstall ArkVid once installed. Rows show shortcuts and current values; toggles show a tick.
 - Menus are popup windows of their own: they open down and right of the cursor, flip left or move up near an edge, and stay inside the monitor's work area even past the video window's edges. A submenu opens beside its row. Esc, a click elsewhere, leaving the app, or moving or resizing the window closes them. A menu taller than the work area is cut to it and scrolls: a strip at the top or bottom shows only where there is more, and resting the cursor on it scrolls 6 px a frame. The main menu has no tick column (Mute reads Unmute while muted); submenus of choices keep one.
 - Tooltips show at once (no delay), fade in and out over 125 ms, and let the mouse through.
 - With a panel open, every other bar button still shows its tooltip, over the panel; only the button that owns the open panel shows none.
@@ -255,7 +269,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - Media keys and the system media controls work, also with ArkVid in the background: play/pause, play, pause, stop, next and previous (through ArkVid's playlist), forward and rewind (10 s). Volume keys change the system volume, as in every player.
 - A sideways scroll does nothing: no timeline scrubbing on Windows or macOS.
 - A new OSD message over one that shows replaces it at full strength, with no new fade-in.
-- The window is at least 1240 px wide: the Panel bar needs 1240 px with every button.
+- The window is at least 1280 px wide: the Panel bar needs 1264 px with every button (the user chose 1280, 2026-12-02).
 - Every bar tooltip names its keyboard shortcut.
 
 ## Open items

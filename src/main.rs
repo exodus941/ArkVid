@@ -35,6 +35,7 @@ mod config;
 mod errors;
 mod export;
 mod filters;
+mod folder;
 mod icon;
 mod delta;
 #[cfg(target_os = "macos")]
@@ -458,6 +459,13 @@ struct App {
     filter_scroll_max: std::rc::Rc<std::cell::Cell<usize>>,
     kernels_open: bool,
     kernel_first: usize,
+    /// the open format menu (Pw::CutFormat or Pw::ConvFormat), the Loop Cutter's Smart
+    /// format (0 Source .. 4 AV1), and Quick Convert's pick (None: the default rule)
+    fmt_open: Option<Pw>,
+    /// the list row Up / Down moved to in an open panel; Enter picks it
+    kfocus: Option<Pw>,
+    cut_fmt: u8,
+    conv_fmt: Option<u8>,
     filter_press: Option<(usize, Instant)>,
     /// when Save was pressed: its check shows for 2.5 s
     filter_saved_at: Option<Instant>,
@@ -943,7 +951,7 @@ impl App {
         if let Some(w) = self.window.clone() {
             overlay_win::square_corners(self.hwnd, false);
             w.set_decorations(true);
-            w.set_min_inner_size(Some(LogicalSize::new(1240.0, 540.0)));
+            w.set_min_inner_size(Some(LogicalSize::new(1280.0, 540.0)));
             w.set_minimized(false);
             // the window's own size first, then maximized or fullscreen over it
             if let Some((x, y, rw, rh)) = back.rect.filter(|_| !back.maximized && !back.fullscreen) {
@@ -1349,6 +1357,28 @@ impl App {
         }
     }
 
+    /// One file open: step to the next (+1) or previous (-1) episode, or file in
+    /// the folder's Explorer order. The playlist keeps that one file.
+    fn folder_step(&mut self, dir: i32) {
+        let Some(cur) = self.pl.now_entry().or_else(|| self.pl.items.first().cloned()) else { return };
+        let (kind, list) = folder::order(Path::new(&cur.path));
+        // the same folder: match on the name (the opened path may use / where the list has \)
+        let want = Path::new(&cur.path).file_name().map(|n| n.to_string_lossy().to_lowercase());
+        let same = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().to_lowercase()) == want;
+        let Some(i) = list.iter().position(same) else { return };
+        let j = i as i64 + dir as i64;
+        if j < 0 || j >= list.len() as i64 {
+            let what = if kind == folder::Kind::Episodes { "episode" } else { "video in this folder" };
+            self.osd(format!("{} {what}", if dir > 0 { "Last" } else { "First" }), false);
+            return;
+        }
+        let p = list[j as usize].to_string_lossy().into_owned();
+        log(&format!("folder step {kind:?} {} of {}: {p}", j + 1, list.len()));
+        self.pl.items = vec![Entry::new(&p)];
+        let e = self.pl.play_index(0);
+        self.play_entry(e);
+    }
+
     fn add_files(&mut self, paths: Vec<String>, play: bool) {
         let mut list = Vec::new();
         for p in paths {
@@ -1571,13 +1601,17 @@ impl App {
             Act::Prev => {
                 if self.view.pos > 3.0 {
                     self.cmd(&["seek", "0", "absolute"]);
+                } else if self.pl.items.len() <= 1 && self.pl.queue.is_empty() {
+                    self.folder_step(-1);
                 } else {
                     let e = self.pl.prev();
                     self.play_entry(e);
                 }
             }
             Act::Next => {
-                if self.pl.next().is_some() {
+                if self.pl.items.len() <= 1 && self.pl.queue.is_empty() {
+                    self.folder_step(1);
+                } else if self.pl.next().is_some() {
                     let e = self.pl.advance();
                     self.play_entry(e);
                 }
@@ -1709,7 +1743,7 @@ impl App {
             Act::Cut if self.open != Some(Open::Act(Act::Cut)) && (self.ab.0.is_none() || self.ab.1.is_none()) => {
                 self.osd("Set A (I) and B (O) first", false);
             }
-            Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Color | Act::Filter | Act::Style | Act::Markers | Act::Snap => {
+            Act::Speed | Act::Zoom | Act::Sub | Act::Cut | Act::Convert | Act::Color | Act::Filter | Act::Style | Act::Markers | Act::Snap => {
                 let o = Some(Open::Act(a));
                 self.open_panel(if self.open == o { None } else { o });
             }
@@ -1894,6 +1928,7 @@ impl App {
             self.close_menu();
         }
         if self.open != o {
+            self.kfocus = None;
             if self.sub_edit.is_some() {
                 self.sub_commit();
             }
@@ -2402,6 +2437,7 @@ impl App {
             I::AbLoop => self.act(Act::PointA, false, 0.0),
             I::AbOut => self.act(Act::PointB, false, 0.0),
             I::Cutter => self.menu_panel(Act::Cut),
+            I::Convert => self.menu_panel(Act::Convert),
             I::Speed(i) => {
                 let sp = SPEED_STOPS[(i as usize).min(SPEED_STOPS.len() - 1)];
                 self.set("speed", &format!("{sp:.2}"));
@@ -2452,10 +2488,15 @@ impl App {
         let tracks = self.sub_tracks();
         let sid = self.mpv().get("sid").unwrap_or_default();
         let ab = (self.view.ab_a, self.view.ab_b);
-        let cfg = (self.cfg.export_mode, self.cfg.export_scale, self.cfg.export_fx);
+        let fx_ok = export::fx_works();
+        let cfg = (self.cfg.export_mode, self.cfg.export_scale, self.cfg.export_fx && fx_ok);
         let cut_status = self.cutter.status.clone();
         let cut_last = self.cutter.last.is_some();
         let cut_busy = self.cutter.rx.is_some();
+        let fmt_open = self.fmt_open;
+        let cut_fmt = self.cut_fmt;
+        let (conv_list, conv_sel) = self.conv_formats();
+        let scaled = self.scaled_size();
         let subs_results: Vec<(String, String)> = self.subs.results.iter().map(|f| (f.name.clone(), f.lang.clone())).collect();
         let subs_status = self.subs.status.clone();
         let sub_delay = self.getf("sub-delay").unwrap_or(0.0);
@@ -2563,7 +2604,7 @@ impl App {
                     ui.item(Pw::Install, "Install ArkVid", "for your user", false);
                 }
             })),
-            Open::Act(Act::Snap) => (248.0, Box::new(move |ui: &mut Ui| {
+            Open::Act(Act::Snap) => (288.0, Box::new(move |ui: &mut Ui| {
                 ui.header("Snapshot", None);
                 ui.item(Pw::Snap(false), "Unfiltered (Actual) Frame", concat!(ctrl!(), "+I"), false);
                 ui.item(Pw::Snap(true), "Filtered Onscreen Output", "", false);
@@ -2675,29 +2716,54 @@ impl App {
                 } else if mode == 0 {
                     "No re-encode; cuts land on keyframes."
                 } else {
-                    "Exact frames. Source export re-encodes only the edge frames."
+                    "Cuts land on exact frames."
                 };
                 ui.note_wrap(hint, gfx::S400);
-                ui.note("Size", gfx::S500);
-                let sizes = [100u8, 66, 50, 33, 25];
-                let ids: Vec<Pw> = sizes.iter().map(|&v| Pw::CutScale(v)).collect();
-                ui.chips(&ids, &["100%", "66%", "50%", "33%", "25%"], sizes.iter().position(|&v| v == cfg.1));
+                scale_rows(ui, cfg.1, &scaled);
                 if cfg.1 != 100 {
                     ui.note("Scaled clips are re-encoded.", gfx::S400);
                 }
-                ui.toggle_row(Pw::CutFx, "Export Video With Applied Effects", cfg.2);
-                if cut_busy {
-                    ui.button(Pw::CutExport, "Exporting\u{2026}", false);
-                } else if mode == 1 {
-                    ui.buttons3([(Pw::CutEnc(0), "Source", true), (Pw::CutEnc(1), "H.264", false), (Pw::CutEnc(2), "H.265", false)]);
+                fx_row(ui, fx_ok, cfg.2);
+                let mut menu = None;
+                if mode == 1 {
+                    let r = ui.combo_go(Pw::CutFormat, export::Mode::label(cut_fmt), Pw::CutExport, if cut_busy { "Cancel" } else { "Export" }, false);
+                    if fmt_open == Some(Pw::CutFormat) {
+                        menu = Some(r);
+                    }
+                } else if cut_busy {
+                    ui.button(Pw::CutExport, "Cancel", false);
                 } else {
                     ui.button(Pw::CutExport, "Export Clip", true);
                 }
                 if !cut_status.is_empty() {
-                    ui.note(&cut_status, gfx::S400);
+                    ui.note_wrap(&cut_status, gfx::S400);
                 }
                 if cut_last {
                     ui.button(Pw::CutReveal, "Show In Folder", false);
+                }
+                if let Some(r) = menu {
+                    let rows: Vec<(Pw, String, bool)> = (0..5u8).map(|i| (Pw::CutFormatPick(i), export::Mode::label(i).to_string(), i == cut_fmt)).collect();
+                    ui.dropdown(r, &rows);
+                }
+            })),
+            Open::Act(Act::Convert) => (296.0, Box::new(move |ui: &mut Ui| {
+                ui.header("Quick Convert", None);
+                scale_rows(ui, cfg.1, &scaled);
+                fx_row(ui, fx_ok, cfg.2);
+                if cfg.2 {
+                    ui.note_wrap("Color correction, filters and HDR fixer settings will be applied to the exported output.", gfx::S400);
+                    ui.gap(8.0);
+                }
+                let r = ui.combo_go(Pw::ConvFormat, export::Mode::label(conv_sel), Pw::ConvExport, if cut_busy { "Cancel" } else { "Export" }, false);
+                if !cut_status.is_empty() {
+                    ui.note_wrap(&cut_status, gfx::S400);
+                }
+                if cut_last {
+                    ui.button(Pw::CutReveal, "Show In Folder", false);
+                }
+                if fmt_open == Some(Pw::ConvFormat) {
+                    let rows: Vec<(Pw, String, bool)> = conv_list.iter().map(|&i| (Pw::ConvFormatPick(i), export::Mode::label(i).to_string(), i == conv_sel)).collect();
+                    ui.dropdown(r, &rows);
                 }
             })),
             Open::Act(Act::Color) => (296.0, Box::new(move |ui: &mut Ui| {
@@ -3547,8 +3613,25 @@ impl App {
                 self.cfg.export_scale = v;
                 self.cfg.save();
             }
-            Pw::CutExport => self.export_clip(0),
-            Pw::CutEnc(k) => self.export_clip(k),
+            // while an export runs, its button is Cancel
+            Pw::CutExport | Pw::ConvExport if self.cutter.rx.is_some() => export::cancel(),
+            Pw::CutExport => self.export_clip(),
+            Pw::CutFormat | Pw::ConvFormat if self.cutter.rx.is_some() => {}
+            Pw::CutFormat | Pw::ConvFormat => {
+                self.fmt_open = if self.fmt_open == Some(w) { None } else { Some(w) };
+                self.pdirty = true;
+            }
+            Pw::CutFormatPick(i) => {
+                self.cut_fmt = i;
+                self.fmt_open = None;
+                self.pdirty = true;
+            }
+            Pw::ConvFormatPick(i) => {
+                self.conv_fmt = Some(i);
+                self.fmt_open = None;
+                self.pdirty = true;
+            }
+            Pw::ConvExport => self.convert_file(),
             Pw::CutReveal => {
                 if let Some(p) = &self.cutter.last {
                     overlay_win::reveal(&p.to_string_lossy());
@@ -3803,8 +3886,68 @@ impl App {
 
     // --------------------------------------------------------------- export
 
-    /// `enc`: 0 the chosen cut, 1 H.264, 2 H.265 (the whole range re-encoded).
-    fn export_clip(&mut self, enc: u8) {
+    /// The rows Up / Down walk in the open panel, top to bottom; None: the panel has no
+    /// such list, and the keys keep their usual work.
+    fn key_list(&self) -> Option<Vec<Pw>> {
+        let Some(Open::Act(a)) = self.open else { return None };
+        Some(match a {
+            Act::Snap => vec![Pw::Snap(false), Pw::Snap(true)],
+            Act::Zoom => (0..ZOOMS.len() as u8).map(Pw::Zoom).chain([Pw::Zoom(99)]).collect(),
+            Act::Sub => std::iter::once(Pw::SubOff).chain(self.sub_tracks().into_iter().map(|t| Pw::SubTrack(t.0))).chain((0..self.subs.results.len()).map(Pw::SubResult)).collect(),
+            Act::Markers => (0..self.side.markers.len()).map(Pw::MarkerJump).collect(),
+            Act::Filter => (0..filters::all(&self.cfg.filter_presets).len()).map(Pw::FilterRow).collect(),
+            _ => return None,
+        })
+    }
+
+    /// Up / Down move the lit row (from none: the first or the last), scrolling it into
+    /// view; Enter picks it as a click would.
+    fn key_nav(&mut self, k: NamedKey, list: &[Pw]) {
+        if list.is_empty() {
+            return;
+        }
+        let at = self.kfocus.and_then(|w| list.iter().position(|&x| x == w));
+        let i = match (k, at) {
+            (NamedKey::Enter, Some(i)) => {
+                self.panel_click(list[i], 0.0);
+                self.pdirty = true;
+                return;
+            }
+            (NamedKey::Enter, None) => return,
+            (NamedKey::ArrowDown, None) => 0,
+            (_, None) => list.len() - 1,
+            (NamedKey::ArrowDown, Some(i)) => (i + 1).min(list.len() - 1),
+            (_, Some(i)) => i.saturating_sub(1),
+        };
+        self.kfocus = Some(list[i]);
+        self.phover = Some(list[i]);
+        match self.open {
+            // the subtitle list scrolls in pixels (32 a row); the status line may follow
+            Some(Open::Act(Act::Sub)) => {
+                let rows = list.len() + usize::from(!self.subs.status.is_empty());
+                let vis = rows as f32 * 32.0 - self.sub_scroll_max.get();
+                let (top, bot) = (i as f32 * 32.0, (i + 1) as f32 * 32.0);
+                if top < self.sub_scroll {
+                    self.sub_scroll = top;
+                } else if bot > self.sub_scroll + vis {
+                    self.sub_scroll = bot - vis;
+                }
+            }
+            // the preset list scrolls in rows, with a heading row before each group
+            Some(Open::Act(Act::Filter)) => {
+                let row = i + 1 + usize::from(i >= filters::builtin_count());
+                let total = list.len() + 1 + usize::from(list.len() > filters::builtin_count());
+                let fit = total - self.filter_scroll_max.get().min(total);
+                let first = self.filter_scroll.min(self.filter_scroll_max.get());
+                self.filter_scroll = if row < first + 1 && i == 0 { 0 } else if row < first { row } else if row >= first + fit { row + 1 - fit } else { first };
+            }
+            _ => {}
+        }
+        self.pdirty = true;
+    }
+
+    /// The Loop Cutter: Lossless, or Smart Cut to the format in its menu.
+    fn export_clip(&mut self) {
         if self.cutter.rx.is_some() {
             return;
         }
@@ -3812,26 +3955,61 @@ impl App {
             self.cutter.status = "Set A and B first.".into();
             return;
         };
+        let fx = (self.cfg.export_fx && export::fx_works()).then(|| self.screen_fx());
+        let mode = if self.cfg.export_mode == 0 && fx.is_none() { export::Mode::Lossless } else { export::Mode::from_index(self.cut_fmt) };
+        self.start_export(Some((a, b)), mode, fx, "Export Clip");
+    }
+
+    /// Quick Convert: the whole file to the format in its menu.
+    fn convert_file(&mut self) {
+        if self.cutter.rx.is_some() || self.video.is_none() {
+            return;
+        }
+        let fx = (self.cfg.export_fx && export::fx_works()).then(|| self.screen_fx());
+        let (_, sel) = self.conv_formats();
+        self.start_export(None, export::Mode::from_index(sel), fx, "Quick Convert");
+    }
+
+    /// Quick Convert's formats (1 H.264 .. 4 AV1) and the one selected. Without effects
+    /// the source's own format is left out (the same file again); the default is H.264,
+    /// or H.265 for an H.264 source without effects (the user, 2026-12-02).
+    fn conv_formats(&self) -> (Vec<u8>, u8) {
+        let fx = self.cfg.export_fx && export::fx_works();
+        let codec = self.mpv().get("video-format").unwrap_or_default();
+        let own = export::index_of_codec(&codec);
+        let list: Vec<u8> = (1..=4u8).filter(|&i| fx || Some(i) != own).collect();
+        let default = if !fx && own == Some(1) { 2 } else { 1 };
+        let sel = self.conv_fmt.filter(|i| list.contains(i)).unwrap_or(default);
+        (list, sel)
+    }
+
+    /// The picture size after the Scale setting, as ffmpeg makes it: "1920x1080".
+    fn scaled_size(&self) -> String {
+        let (w, h) = (self.getf("width").unwrap_or(0.0), self.getf("height").unwrap_or(0.0));
+        if w <= 0.0 || h <= 0.0 {
+            return String::new();
+        }
+        let f = self.cfg.export_scale as f64 / 100.0;
+        let ow = ((w * f / 2.0).floor() * 2.0).max(2.0);
+        let oh = ((ow * h / w / 2.0).round() * 2.0).max(2.0);
+        format!("{ow:.0}\u{00D7}{oh:.0}")
+    }
+
+    /// Ask where the file goes, then run the export on a thread.
+    fn start_export(&mut self, range: Option<(f64, f64)>, mode: export::Mode, fx: Option<export::Effects>, title: &str) {
         let Some(src) = self.video.clone() else { return };
-        let fx = self.cfg.export_fx.then(|| self.screen_fx());
-        let mode = match enc {
-            1 => export::Mode::H264,
-            2 => export::Mode::H265,
-            _ if self.cfg.export_mode == 0 && fx.is_none() => export::Mode::Lossless,
-            _ => export::Mode::Smart,
-        };
         let scale = self.cfg.export_scale;
-        // ask where the clip goes: the folder used last (first time: the video's own, or
+        // ask where the file goes: the folder used last (first time: the video's own, or
         // Videos when that cannot be written), the usual name filled in
         let ext = export::clip_container(&src, mode);
-        let auto = export::out_path(&src, a, b, scale, &ext);
+        let auto = export::out_path(&src, range, mode, &ext);
         let name = auto.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut dir = self.cfg.export_dir.clone();
         if dir.is_empty() || !Path::new(&dir).is_dir() {
             dir = auto.parent().map(|d| d.display().to_string()).unwrap_or_default();
         }
         let kind = format!("{} video", ext.to_uppercase());
-        let Some(to) = self.ask_save("Export Clip", &dir, &name, &ext, &kind) else { return };
+        let Some(to) = self.ask_save(title, &dir, &name, &ext, &kind) else { return };
         let to = PathBuf::from(to);
         if let Some(d) = to.parent() {
             self.cfg.export_dir = d.display().to_string();
@@ -3840,9 +4018,10 @@ impl App {
         let (tx, rx) = channel();
         self.cutter.rx = Some(rx);
         self.cutter.status = "Starting".into();
+        self.pdirty = true;
         let p = self.proxy.clone();
         let (txw, rxw) = channel::<Progress>();
-        std::thread::spawn(move || export::export(src, a, b, mode, scale, Some(to), fx, txw));
+        std::thread::spawn(move || export::export(src, range, mode, scale, Some(to), fx, txw));
         std::thread::spawn(move || {
             for m in rxw {
                 let end = matches!(m, Progress::Done(_) | Progress::Failed(_));
@@ -3910,13 +4089,13 @@ impl App {
                         self.cutter.last = Some(p.clone());
                         self.cutter.rx = None;
                         log(&format!("export done: {}", p.display()));
-                        self.toast("Clip exported");
+                        self.toast("Export saved");
                         // the panel shows "Show In Folder" now, not at the next redraw
                         self.pdirty = true;
                         break;
                     }
                     Progress::Failed(e) => {
-                        self.cutter.status = errors::plain("Export failed", &e);
+                        self.cutter.status = if e == export::CANCELLED { "Export cancelled.".into() } else { errors::plain("Export failed", &e) };
                         self.cutter.rx = None;
                         log(&format!("export failed: {e}"));
                         self.pdirty = true;
@@ -4106,7 +4285,7 @@ impl App {
             }
             self.drawn = Some(key);
             // panels that show live values follow the bar
-            if matches!(self.open, Some(Open::Act(Act::Speed | Act::Cut | Act::Sub))) {
+            if matches!(self.open, Some(Open::Act(Act::Speed | Act::Cut | Act::Convert | Act::Sub))) {
                 self.pdirty = true;
             }
         } else {
@@ -4361,6 +4540,10 @@ impl App {
                 }
                 if self.sub_weights_open && !matches!(hit.map(|h| h.w), Some(Pw::SubWeight | Pw::SubWeightPick(_))) {
                     self.sub_weights_open = false;
+                    self.pdirty = true;
+                }
+                if self.fmt_open.is_some() && !matches!(hit.map(|h| h.w), Some(Pw::CutFormat | Pw::ConvFormat | Pw::CutFormatPick(_) | Pw::ConvFormatPick(_) | Pw::Menu(u16::MAX))) {
+                    self.fmt_open = None;
                     self.pdirty = true;
                 }
                 if self.kernels_open && !matches!(hit.map(|h| h.w), Some(Pw::FilterKernel | Pw::FilterKernelPick(_) | Pw::Menu(u16::MAX))) {
@@ -4737,6 +4920,12 @@ impl App {
             self.pdirty = true;
             return;
         }
+        // Up / Down / Enter in a panel with a list (snapshot, zoom, subtitles, markers,
+        // filter presets) move and pick there instead (the user, 2026-12-02)
+        if let (Key::Named(k @ (NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Enter)), Some(list)) = (key, self.key_list()) {
+            self.key_nav(*k, &list);
+            return;
+        }
         let drawer_keys = self.drawer && !self.pl.sel.is_empty();
         match key {
             Key::Named(NamedKey::Space) => self.act(Act::Play, false, 0.0),
@@ -4808,16 +4997,17 @@ impl App {
                 (",", false) => self.act(Act::FPrev, false, 0.0),
                 (".", false) => self.act(Act::FNext, false, 0.0),
                 ("m", false) => self.act(Act::Mute, false, 0.0),
-                ("l", false) => self.act(Act::Loop, false, 0.0),
+                ("l", false) | ("c", false) => self.act(Act::Cut, false, 0.0),
+                ("r", false) => self.act(Act::Loop, false, 0.0),
                 // Ctrl+I (Cmd+I): the unfiltered snapshot, no menu
                 ("i", true) => self.snapshot(false),
                 ("i", false) => self.act(Act::PointA, false, 0.0),
                 ("o", false) => self.act(Act::PointB, false, 0.0),
-                ("s", false) => self.act(Act::Snap, false, 0.0),
+                ("w", false) => self.act(Act::Snap, false, 0.0),
+                ("s", false) => self.act(Act::Sub, false, 0.0),
                 ("k", false) if self.mods.shift_key() => self.act(Act::Markers, false, 0.0),
                 ("x", false) => self.act(Act::Stop, false, 0.0),
-                ("e", false) => self.act(Act::Cut, false, 0.0),
-                ("c", false) => self.act(Act::Sub, false, 0.0),
+                ("q", false) => self.act(Act::Convert, false, 0.0),
                 ("z", false) => self.act(Act::Zoom, false, 0.0),
                 ("b", false) => self.act(Act::Bars, false, 0.0),
                 ("h", false) => self.act(Act::Hdr, false, 0.0),
@@ -4831,7 +5021,7 @@ impl App {
                 }
                 ("p", false) => self.toggle_drawer(),
                 ("t", false) => self.act(Act::Top, false, 0.0),
-                ("q", false) if drawer_keys => {
+                ("e", false) if drawer_keys => {
                     self.pl.queue_selected();
                     self.sync_next();
                     self.ddirty = true;
@@ -4878,12 +5068,20 @@ impl ApplicationHandler<UserEv> for App {
             .with_inner_size(LogicalSize::new(1280.0, 720.0))
             // always opens maximized; 1280x720 is the size it restores to
             .with_maximized(true)
-            .with_min_inner_size(LogicalSize::new(1240.0, 540.0)) // the Panel bar needs 1240 px (ui::fit_tests)
+            .with_min_inner_size(LogicalSize::new(1280.0, 540.0)) // the Panel bar needs 1264 px (ui::fit_tests)
             .with_window_level(if self.cfg.always_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
         #[cfg(windows)]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
             attrs = attrs.with_taskbar_icon(icon::window_icon(256));
+        }
+        // test copies: ARKVID_TEST_POS=x,y (screen pixels) puts the window on a monitor
+        // the user does not work on; it still opens maximized there
+        if let Some((x, y)) = std::env::var("ARKVID_TEST_POS").ok().and_then(|v| {
+            let (x, y) = v.split_once(',')?;
+            Some((x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?))
+        }) {
+            attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
         }
         let window = Arc::new(el.create_window(attrs).expect("window"));
         let hwnd = match window.window_handle().expect("handle").as_raw() {
@@ -4970,6 +5168,7 @@ impl ApplicationHandler<UserEv> for App {
             self.fs_at = Some(Instant::now() + Duration::from_millis(500));
         }
         self.mpv = Some(mpv);
+        export::warm();
         self.window = Some(window);
         self.osd = Some(osd::Osd::new(hwnd as isize));
         let (tx, rx) = spawn_prober(self.dll.clone(), self.proxy.clone());
@@ -5541,6 +5740,8 @@ impl App {
                 Some("esc") => self.key(&Key::Named(NamedKey::Escape)),
                 Some("del") => self.key(&Key::Named(NamedKey::Delete)),
                 Some("enter") => self.key(&Key::Named(NamedKey::Enter)),
+                Some("up") => self.key(&Key::Named(NamedKey::ArrowUp)),
+                Some("down") => self.key(&Key::Named(NamedKey::ArrowDown)),
                 Some("space") => self.key(&Key::Named(NamedKey::Space)),
                 Some(c) => self.key(&Key::Character(c.into())),
                 None => {}
@@ -5827,6 +6028,17 @@ fn main() {
         }
     }
     // --make-patch <old exe> <new exe> <patch>: the publish script's delta step
+    // the order Previous / Next walks from one file, written to a text file
+    if args.first().map(String::as_str) == Some("--folder-order") && args.len() >= 3 {
+        let (k, v) = folder::order(std::path::Path::new(&args[1]));
+        let dir = std::path::Path::new(&args[1]).parent().unwrap_or(std::path::Path::new("."));
+        let mut out = format!("{k:?} explorer sort {:?}\n", folder::explorer_sort(dir));
+        for p in v {
+            out.push_str(&format!("{}\n", p.display()));
+        }
+        let _ = std::fs::write(&args[2], out);
+        return;
+    }
     if args.first().map(String::as_str) == Some("--make-patch") && args.len() >= 4 {
         let (old, new) = (std::fs::read(&args[1]), std::fs::read(&args[2]));
         let r = match (old, new) {
@@ -5883,8 +6095,12 @@ fn main() {
     // Test hook: --export <src> <a> <b> <lossless|smart|h264|h265> <scale> runs one export.
     if args.first().map(String::as_str) == Some("--export") && args.len() >= 6 {
         let (tx, rx) = channel();
-        let mode = match args[4].as_str() { "lossless" => export::Mode::Lossless, "h264" => export::Mode::H264, "h265" => export::Mode::H265, _ => export::Mode::Smart };
-        export::export(PathBuf::from(&args[1]), args[2].parse().unwrap_or(0.0), args[3].parse().unwrap_or(0.0), mode, args[5].parse().unwrap_or(100), None, None, tx);
+        let mode = match args[4].as_str() { "lossless" => export::Mode::Lossless, "h264" => export::Mode::H264, "h265" => export::Mode::H265, "prores" => export::Mode::ProRes, "av1" => export::Mode::Av1, _ => export::Mode::Smart };
+        // a and b both "all": the whole file (Quick Convert)
+        let range = (args[2] != "all").then(|| (args[2].parse().unwrap_or(0.0), args[3].parse().unwrap_or(0.0)));
+        // absolute: the encode runs in a temp folder
+        let src = std::path::absolute(&args[1]).unwrap_or_else(|_| PathBuf::from(&args[1]));
+        export::export(src, range, mode, args[5].parse().unwrap_or(100), None, None, tx);
         for m in rx.try_iter() {
             println!("{m:?}");
         }
@@ -5976,6 +6192,10 @@ fn main() {
         filter_scroll: 0,
         filter_scroll_max: Default::default(),
         kernels_open: false,
+        fmt_open: None,
+        kfocus: None,
+        cut_fmt: 0,
+        conv_fmt: None,
         kernel_first: 0,
         filter_press: None,
         filter_saved_at: None,
@@ -6108,5 +6328,24 @@ mod pip_tests {
         assert_eq!(pip_anchor(mon, (30, 50, 640, 360), (640, 480)), (30, 50));
         let mon2 = (1920, 0, 2560, 1440);
         assert_eq!(pip_anchor(mon2, (1920 + 2560 - 20 - 640, 30, 640, 360), (640, 480)), (1920 + 2560 - 20 - 640, 30));
+    }
+}
+
+/// Scale: its label with the result size at the right, then the chips.
+fn scale_rows(ui: &mut Ui, scale: u8, size: &str) {
+    ui.note_pair("Scale", size, gfx::S500);
+    let sizes = [100u8, 66, 50, 33, 25];
+    let ids: Vec<Pw> = sizes.iter().map(|&v| Pw::CutScale(v)).collect();
+    ui.chips(&ids, &["100%", "66%", "50%", "33%", "25%"], sizes.iter().position(|&v| v == scale));
+}
+
+/// The effects switch; grey, with the reason, when this ffmpeg cannot run them.
+fn fx_row(ui: &mut Ui, fx_ok: bool, on: bool) {
+    ui.dim = !fx_ok;
+    ui.toggle_row(Pw::CutFx, "Export video with applied effects", on);
+    ui.dim = false;
+    if !fx_ok {
+        ui.note_wrap(if cfg!(target_os = "macos") { "The effects export needs macOS 12 or later." } else { "This build's FFmpeg cannot run the libplacebo filter, which the effects export needs." }, gfx::S500);
+        ui.gap(8.0);
     }
 }

@@ -6,6 +6,10 @@
 # library is static inside them. Only system frameworks stay outside.
 # Versions match what Homebrew shipped when this was written, so behaviour stays the same.
 # Build tools: brew install meson ninja nasm pkgconf cmake.
+# Vulkan for FFmpeg's libplacebo filter (the effects export): Khronos's prebuilt
+# MoltenVK (the user's choice over building it, which needs Xcode) is unpacked into
+# $DEPS/dl; FFmpeg loads it at run time. It needs macOS 12; on 11 the effects export is
+# unavailable and the rest of the app runs.
 # Output: $DEPS/out/{libmpv.2.dylib,ffmpeg,ffprobe}; build-macos.sh bundles them and the
 # FFmpeg libraries they name.
 set -euo pipefail
@@ -46,6 +50,17 @@ fetch svtav1 https://gitlab.com/AOMediaCodec/SVT-AV1.git v4.3.0
 fetch libvpx https://chromium.googlesource.com/webm/libvpx v1.17.0
 fetch ffmpeg https://git.ffmpeg.org/ffmpeg.git n9.1
 fetch libplacebo https://code.videolan.org/videolan/libplacebo.git v7.387.0
+fetch vulkan-headers https://github.com/KhronosGroup/Vulkan-Headers.git v1.4.369
+fetch glslang https://github.com/KhronosGroup/glslang.git 16.7.0
+MVK_VER=1.4.2
+MVK=$DEPS/dl/moltenvk-$MVK_VER
+if [ ! -f "$MVK/libMoltenVK.dylib" ]; then
+  rm -rf "$MVK" && mkdir -p "$MVK/x"
+  gh release download "v$MVK_VER" -R KhronosGroup/MoltenVK -p MoltenVK-macos.tar -D "$MVK"
+  tar -xf "$MVK/MoltenVK-macos.tar" -C "$MVK/x"
+  # the arm64 half only
+  lipo "$MVK/x/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" -thin arm64 -output "$MVK/libMoltenVK.dylib"
+fi
 fetch mpv https://github.com/mpv-player/mpv.git v0.42.0
 if [ ! -d "$SRC/x264" ]; then
   git clone --quiet https://code.videolan.org/videolan/x264.git "$SRC/x264"
@@ -83,16 +98,41 @@ if ! done_mark libvpx; then
     --enable-vp9-highbitdepth --disable-examples --disable-tools --disable-docs --disable-unit-tests >/dev/null && make -j"$JOBS" >/dev/null && make install >/dev/null)
   mark libvpx
 fi
+if ! done_mark vulkan-headers; then
+  rm -rf "$SRC/vulkan-headers/b"
+  (cd "$SRC/vulkan-headers" && cmake -S . -B b -G Ninja -DCMAKE_INSTALL_PREFIX="$P" >/dev/null && ninja -C b install >/dev/null)
+  # FFmpeg and libplacebo look for vulkan by pkg-config; the headers carry no .pc
+  v=$(sed -n 's/^#define VK_HEADER_VERSION \([0-9]*\).*/\1/p' "$P/include/vulkan/vulkan_core.h")
+  printf 'prefix=%s\nincludedir=${prefix}/include\n\nName: vulkan\nDescription: Vulkan headers (MoltenVK loads at run time)\nVersion: 1.4.%s\nCflags: -I${includedir}\n' "$P" "$v" > "$P/lib/pkgconfig/vulkan.pc"
+  mark vulkan-headers
+fi
+if ! done_mark glslang; then
+  rm -rf "$SRC/glslang/b"
+  (cd "$SRC/glslang" && cmake -S . -B b -G Ninja -DCMAKE_INSTALL_PREFIX="$P" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DBUILD_SHARED_LIBS=OFF -DENABLE_OPT=OFF \
+    -DGLSLANG_TESTS=OFF -DENABLE_GLSLANG_BINARIES=OFF >/dev/null && ninja -C b install >/dev/null)
+  mark glslang
+fi
+# libplacebo before FFmpeg: its filter needs it. Vulkan without a loader: FFmpeg hands
+# it vkGetInstanceProcAddr from the MoltenVK it loads. Its glslang lookup searches the
+# "vulkan-sdk" folder for SPIRV but not for glslang itself ("C++ static library
+# 'glslang' not found"): the patch gives glslang the same folders.
+sed -i '' "s/cxx.find_library('glslang', required: required, static: static)/cxx.find_library('glslang', required: required, static: static, dirs: vulkan_lib_dirs)/" "$SRC/libplacebo/src/glsl/meson.build"
+CFLAGS="$CFLAGS -I$P/include" CXXFLAGS="$CXXFLAGS -I$P/include" meson_build libplacebo -Dvulkan=enabled -Dvk-proc-addr=disabled -Dvulkan-registry="$P/share/vulkan/registry/vk.xml" -Dvulkan-sdk="$P" \
+  -Dopengl=enabled -Dshaderc=disabled -Dglslang=enabled -Dlcms=disabled -Ddemos=false -Dtests=false -Dd3d11=disabled
+# its lookup also skipped glslang's default resource limits ("GetDefaultResources()"
+# undefined), and glslang is C++: both go on its link line
+pc="$P/lib/pkgconfig/libplacebo.pc"
+grep -q default-resource-limits "$pc" || sed -i '' "s|^Libs: \(.*\)|Libs: \1 $P/lib/libglslang-default-resource-limits.a -lc++|" "$pc"
 if ! done_mark ffmpeg; then
   (cd "$SRC/ffmpeg" && ./configure --prefix="$P" --enable-gpl --enable-version3 --enable-shared --disable-static --enable-pic --install-name-dir="$P/lib" \
     --pkg-config-flags=--static --disable-doc --disable-debug --disable-ffplay \
     --enable-libx264 --enable-libx265 --enable-libsvtav1 --enable-libvpx --enable-libdav1d \
-    --enable-videotoolbox --enable-audiotoolbox \
+    --enable-videotoolbox --enable-audiotoolbox --enable-vulkan --enable-libplacebo \
     --extra-cflags="$CFLAGS" --extra-ldflags="$LDFLAGS" --extra-libs="-lc++" >/dev/null \
     && make -j"$JOBS" >/dev/null && make install >/dev/null)
   mark ffmpeg
 fi
-meson_build libplacebo -Dvulkan=disabled -Dopengl=enabled -Dshaderc=disabled -Dglslang=disabled -Dlcms=disabled -Ddemos=false -Dtests=false -Dd3d11=disabled
 if ! done_mark mpv; then
   # mpv 0.42 with Swift but without Vulkan: view.swift names MetalLayer, which only a
   # Vulkan build compiles ("cannot find type 'MetalLayer'"); Apple's CAMetalLayer has
@@ -108,9 +148,9 @@ if ! done_mark mpv; then
 fi
 
 rm -f "$DEPS"/out/*
-cp "$P/lib/libmpv.2.dylib" "$P/bin/ffmpeg" "$P/bin/ffprobe" "$DEPS/out/"
+cp "$P/lib/libmpv.2.dylib" "$P/bin/ffmpeg" "$P/bin/ffprobe" "$MVK/libMoltenVK.dylib" "$DEPS/out/"
 for f in "$DEPS"/out/* "$P"/lib/libav*.dylib "$P"/lib/libsw*.dylib; do
-  outside=$(otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -vE "^(/System/|/usr/lib/|$P/lib/lib(av|sw|mpv))" || true)
+  outside=$(otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -vE "^(/System/|/usr/lib/|$P/lib/lib(av|sw|mpv)|@rpath/libMoltenVK)" || true)
   [ -z "$outside" ] || { echo "refused: $f needs $outside" >&2; exit 1; }
   [ -L "$f" ] || echo "$(basename "$f"): macOS $(vtool -show-build "$f" | awk '/minos/{print $2}')"
 done
