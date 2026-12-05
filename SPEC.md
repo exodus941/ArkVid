@@ -199,7 +199,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 | Key | Action |
 |---|---|
 | Space | Play / pause |
-| Left / Right | Seek 5 s exactly; Shift 10 s, Ctrl / Cmd 30 s |
+| Left / Right | Seek 5 s exactly; Shift 10 s, Ctrl / Cmd 30 s. With the bar hidden the bar stays hidden, and a 2 px accent line along the window's bottom shows the position while the OSD shows (fades in 250 ms, out 600 ms, eased) |
 | Up / Down, wheel | Volume 5% |
 | , and . | Previous / next frame |
 | Ctrl + wheel | One frame per wheel click |

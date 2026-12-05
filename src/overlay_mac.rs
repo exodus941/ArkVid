@@ -34,6 +34,8 @@ static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 /// The tooltip's id: the mouse goes through it (see overlay_win.rs).
 const TIP_ID: u8 = 3;
+/// The seek line (main.rs LINE) lets the mouse through too.
+const LINE_ID: u8 = 7;
 
 pub fn take_events() -> Vec<OvEvent> {
     std::mem::take(&mut *EVENTS.lock().unwrap())
@@ -83,7 +85,7 @@ extern "C-unwind" fn first_mouse(_: &AnyObject, _: Sel, _: *mut AnyObject) -> Bo
     Bool::YES
 }
 extern "C-unwind" fn hit_test(this: &AnyObject, _: Sel, p: NSPoint) -> *mut AnyObject {
-    if id_of(this) == TIP_ID {
+    if id_of(this) == TIP_ID || id_of(this) == LINE_ID {
         return std::ptr::null_mut();
     }
     let hidden: Bool = unsafe { msg_send![this, isHidden] };

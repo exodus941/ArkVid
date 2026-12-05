@@ -467,7 +467,12 @@ fn target_encoders(s: &Stream, codec: &str, bps: u64) -> Vec<Vec<String>> {
         }
         _ => v.extend(["-c:v", "libaom-av1", "-cpu-used", "6", "-row-mt", "1"].map(String::from)),
     }
-    rate(&mut v);
+    if v.get(1).is_some_and(|e| e == "libsvtav1") {
+        // SVT-AV1 4.3 refuses -maxrate with a target rate ("Invalid argument", no packets)
+        v.extend(["-b:v".into(), b.clone()]);
+    } else {
+        rate(&mut v);
+    }
     if !pix.is_empty() {
         v.extend(["-pix_fmt".into(), pix]);
     }
@@ -509,6 +514,11 @@ fn tracks(src: &Path) -> Vec<Track> {
 /// cannot go in MP4 or MOV and stay out. `inp`: the source's input number; `subs`: the
 /// input that holds the subtitles (None: leave them out); `chap`: the input with the
 /// chapters (a clip's own list from `clip_chapters`).
+/// whether track_args kept a subtitle track
+fn has_subs(keep: &[String]) -> bool {
+    keep.iter().any(|x| x.contains(":s:"))
+}
+
 fn track_args(src: &Path, ext: &str, inp: usize, subs: Option<usize>, chap: usize) -> Vec<String> {
     let mut v: Vec<String> = vec!["-map_metadata".into(), inp.to_string(), "-map_chapters".into(), chap.to_string()];
     let mkv = ext == "mkv";
@@ -780,6 +790,8 @@ fn run_watched(c: Command, label: &str, dur: f64, tx: &Sender<Progress>) -> Resu
         w.current_dir(d);
     }
     w.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // the exact command, so a failed export can be run again by hand
+    crate::log(&format!("export run: {:?}", w));
     let mut child = w.spawn().map_err(|e| format!("cannot run {:?}: {e}", c.get_program()))?;
     let mut err = child.stderr.take();
     let errs = std::thread::spawn(move || {
@@ -1003,7 +1015,13 @@ fn export_inner(src: &Path, range: Option<(f64, f64)>, mode: Mode, scale: u8, to
                 c.args(["-itsoffset", &secs(a - pre_roll(a)), "-i"]).arg(p);
             }
             if range.is_some() {
-                c.args(["-ss", &secs(a - pre_roll(a)), "-t", &secs(b - a), "-frames:v", &n.to_string()]);
+                c.args(["-ss", &secs(a - pre_roll(a)), "-t", &secs(b - a)]);
+                // -frames:v ends the mux before a frame-holding encoder (VideoToolbox,
+                // SVT-AV1) flushes, which drops the subtitle packets: keep subtitles,
+                // accept a frame more
+                if !has_subs(&keep) {
+                    c.args(["-frames:v", &n.to_string()]);
+                }
             }
             c.args(["-fps_mode", "passthrough", "-map", "0:v:0"]);
             c.args(&keep);
@@ -1045,7 +1063,10 @@ fn export_inner(src: &Path, range: Option<(f64, f64)>, mode: Mode, scale: u8, to
             let mut c = cmd("ffmpeg");
             c.args(["-v", "error", "-y", "-ss", &secs(pre_roll(a)), "-i"]).arg(src);
             c.args(["-itsoffset", &secs(a - pre_roll(a)), "-i"]).arg(&chap);
-            c.args(["-ss", &secs(a - pre_roll(a)), "-t", &secs(b - a), "-frames:v", &n.to_string(), "-fps_mode", "passthrough"]);
+            c.args(["-ss", &secs(a - pre_roll(a)), "-t", &secs(b - a), "-fps_mode", "passthrough"]);
+            if !has_subs(&keep) {
+                c.args(["-frames:v", &n.to_string()]);
+            }
             c.args(["-map", "0:v:0"]).args(&keep).args(["-vf", &vf]);
             c.args(strip(e));
             c.arg(&out);

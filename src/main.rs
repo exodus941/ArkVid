@@ -322,6 +322,13 @@ const TIP: u8 = 3;
 /// the right-click menu's windows: the menu, a submenu, and Zoom inside Video
 const MENU0: u8 = 4;
 const MENU_LEVELS: usize = 3;
+/// The seek line: a 2 px progress line along the window's bottom while an arrow-key
+/// seek's OSD shows with the bar hidden. Mouse-transparent, like the tip.
+const LINE: u8 = MENU0 + MENU_LEVELS as u8;
+const LINE_H: f32 = 2.0;
+/// The seek line's fade in and out, in seconds (smoothstep).
+const LINE_IN: f32 = 0.25;
+const LINE_OUT: f32 = 0.6;
 
 static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
@@ -551,6 +558,10 @@ struct App {
     /// the OSD in the upper left (osd.rs): its window, what it shows, what it last drew
     osd: Option<osd::Osd>,
     osd_msg: Option<(String, bool, Instant)>,
+    /// An arrow-key seek with the bar hidden: the bar stays down and the seek line shows.
+    seek_line: Option<Instant>,
+    /// What the seek line last showed: width, height, y, alpha.
+    line_last: Option<(i32, i32, i32, u8)>,
     /// an update downloading: the OSD says so until it ends
     updating: Option<String>,
     /// what the OSD last drew and when: a redraw makes Windows send messages that wake the
@@ -672,6 +683,54 @@ impl App {
         let showing = self.osd_msg.as_ref().is_some_and(|m| m.2.elapsed() < Duration::from_millis(1500));
         let start = if showing { now.checked_sub(Duration::from_millis(250)).unwrap_or(now) } else { now };
         self.osd_msg = Some((text.into(), mono, start));
+    }
+
+    /// The seek line: ACCENT, 2 px tall, from the left edge to the play position, on the
+    /// window's bottom. It shows while the OSD of a silent seek shows (1.75 s from the last
+    /// press, with the OSD's fade) and goes when the bar comes up.
+    fn place_line(&mut self) {
+        const HOLD: f32 = 1.5;
+        const FADE: f32 = 0.25;
+        let Some(o) = self.ov.get_mut(LINE as usize) else { return };
+        let e = self.seek_line.map(|t| t.elapsed().as_secs_f32()).unwrap_or(f32::MAX);
+        let dur = self.view.dur;
+        if self.show || e >= HOLD + FADE || dur <= 0.0 || self.size.0 == 0 {
+            if self.line_last.take().is_some() {
+                o.set_visible(false);
+                log("seek line: hidden");
+            }
+            if e >= HOLD + FADE {
+                self.seek_line = None;
+            }
+            return;
+        }
+        // eased: in over LINE_IN, out over the last LINE_OUT, ending with the OSD
+        let ease = |t: f32| {
+            let t = t.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let a = (ease(e / LINE_IN).min(ease((HOLD + FADE - e) / LINE_OUT)) * 255.0).round() as u8;
+        let pos = self.mpv().get("time-pos").and_then(|p| p.parse::<f64>().ok()).unwrap_or(self.last_pos.0);
+        let frac = (pos / dur).clamp(0.0, 1.0);
+        let w = ((self.size.0 as f64 * frac).round() as i32).max(1);
+        let h = (LINE_H * self.bar.scale).round().max(1.0) as i32;
+        let y = self.size.1 as i32 - h;
+        if self.line_last == Some((w, h, y, a)) {
+            return;
+        }
+        let first = self.line_last.is_none();
+        self.line_last = Some((w, h, y, a));
+        let c = gfx::ACCENT;
+        let px: Vec<u8> = [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255].repeat((w * h) as usize);
+        let o = &mut self.ov[LINE as usize];
+        o.present(&px, w, h, 0, y, a);
+        o.set_visible(true);
+        if std::env::var_os("ARKVID_HITS").is_some() {
+            log(&format!("seek line alpha {a} at {e:.3}"));
+        }
+        if first {
+            log(&format!("seek line: shown w {w} h {h} y {y} of {}x{} frac {frac:.4}", self.size.0, self.size.1));
+        }
     }
 
     /// The OSD for what changed since the last poll: volume, mute, speed, pause, seeks.
@@ -4935,6 +4994,16 @@ impl App {
                 let s = if ctrl { 30 } else if self.mods.shift_key() { 10 } else { 5 };
                 let s = if matches!(key, Key::Named(NamedKey::ArrowLeft)) { -s } else { s };
                 self.cmd(&["seek", &s.to_string(), "relative+exact"]);
+                // with the bar hidden the seek is silent: the bar stays down, and a line
+                // along the bottom shows where the video is
+                if !self.show {
+                    // a press while the line shows keeps it at full strength
+                    let now = Instant::now();
+                    let up = self.line_last.is_some() && self.seek_line.is_some_and(|t| t.elapsed().as_secs_f32() >= LINE_IN);
+                    self.seek_line = Some(if up { now.checked_sub(Duration::from_secs_f32(LINE_IN)).unwrap_or(now) } else { now });
+                    log("seek line: silent seek");
+                    return;
+                }
             }
             Key::Named(NamedKey::ArrowUp) => self.cmd(&["add", "volume", "5"]),
             Key::Named(NamedKey::ArrowDown) => self.cmd(&["add", "volume", "-5"]),
@@ -5155,6 +5224,7 @@ impl ApplicationHandler<UserEv> for App {
         for i in 0..MENU_LEVELS as u8 {
             self.ov.push(Overlay::new_popup(hwnd, MENU0 + i));
         }
+        self.ov.push(Overlay::new(hwnd, LINE));
         for (key, cmd) in MEDIA_KEYS {
             let _ = mpv.command(&["keybind", key, cmd]);
         }
@@ -5654,6 +5724,7 @@ impl ApplicationHandler<UserEv> for App {
         }
         self.place_tip();
         self.place_osd();
+        self.place_line();
         self.menu_scroll_tick();
         // no "playing, so go forward" check here: frame-step unpauses for one frame, and
         // such a check turned back steps into forward ones. Every way to play calls forward().
@@ -5671,7 +5742,10 @@ impl ApplicationHandler<UserEv> for App {
         // the frosted video under a showing OSD moves: 30 frames a second
         // the OSD's frosted video moves under it while it shows
         let osd_live = self.osd_msg.is_some() || self.updating.is_some() || self.menu_scrolling.is_some() || self.back_expect.is_some() || self.play_until.is_some();
-        let next = if osd_live {
+        let next = if self.seek_line.is_some() {
+            // the seek line's fade: 60 steps a second
+            now + Duration::from_millis(16)
+        } else if osd_live {
             now + Duration::from_millis(33)
         } else if fading || hover_moving || self.tip_moving() || self.drag.is_some() || self.pdrag.is_some() || self.hold.is_some() {
             now + Duration::from_millis(16)
@@ -5742,6 +5816,8 @@ impl App {
                 Some("enter") => self.key(&Key::Named(NamedKey::Enter)),
                 Some("up") => self.key(&Key::Named(NamedKey::ArrowUp)),
                 Some("down") => self.key(&Key::Named(NamedKey::ArrowDown)),
+                Some("left") => self.key(&Key::Named(NamedKey::ArrowLeft)),
+                Some("right") => self.key(&Key::Named(NamedKey::ArrowRight)),
                 Some("space") => self.key(&Key::Named(NamedKey::Space)),
                 Some(c) => self.key(&Key::Character(c.into())),
                 None => {}
@@ -6249,6 +6325,8 @@ fn main() {
         toast: None,
         osd: None,
         osd_msg: None,
+        seek_line: None,
+        line_last: None,
         updating: None,
         osd_last: None,
         last_pos: (0.0, Instant::now()),

@@ -31,8 +31,9 @@ for old in "$ARCH"/*/ArkVid.app; do
   diff -r "$WORK/check-$from.app" "$APP" >/dev/null || { echo "refused: the patch from $from does not remake the app" >&2; exit 1; }
   echo "patch from $from: $(stat -f%z "$p") bytes"
   patches+=("$p")
-  # 0.9.9 and older read the patch from the release itself
-  [ "$from" = "0.9.9" ] && assets+=("$p")
+  # 0.9.9 and older read the patch only from the release itself (a 0.9.8 app took
+  # the full download of 1.0.0 when only the 0.9.9 patch was there)
+  [ "$(printf '%s\n' "$from" 0.9.9 | sort -V | tail -1)" = "0.9.9" ] && assets+=("$p")
 done
 
 # the patches go in the public repo's `patches` branch (publish.ps1 makes it); the

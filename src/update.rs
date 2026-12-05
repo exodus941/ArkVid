@@ -138,6 +138,19 @@ fn run(on_found: &dyn Fn(&str)) -> Result<Outcome, String> {
         .into_body()
         .read_json()
         .map_err(|e| format!("Unexpected reply from GitHub: {e}"))?;
+    // GitHub's release list came back empty for hours after 1.0.0 went out (an outage,
+    // 2026-12-02) while /releases/latest had it: ask there when the list has nothing
+    let latest = || -> Option<serde_json::Value> {
+        if std::env::var_os("ARKVID_UPDATE_URL").is_some() {
+            return None;
+        }
+        let r = a.get(&format!("https://api.github.com/repos/{REPO}/releases/latest")).header("Accept", "application/vnd.github+json").call().ok()?;
+        Some(serde_json::Value::Array(vec![r.into_body().read_json().ok()?]))
+    };
+    let list = match pick_release(&list, ASSET) {
+        Some(_) => list,
+        None => latest().unwrap_or(list),
+    };
     let Some(rel) = pick_release(&list, ASSET) else { return Ok(Outcome::UpToDate) };
     let tag = rel["tag_name"].as_str().ok_or("The release has no version tag.")?;
     if !is_newer(tag, current) {
@@ -252,6 +265,8 @@ mod live {
         let exe = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("arkvid-releases").join(&from).join("arkvid.exe");
         let a = super::agent();
         let list: serde_json::Value = a.get(&super::api_url()).call().unwrap().into_body().read_json().unwrap();
+        // the list may be empty while GitHub lags; latest has the release
+        let list = if list.as_array().is_some_and(|v| !v.is_empty()) { list } else { serde_json::Value::Array(vec![a.get(&format!("https://api.github.com/repos/{}/releases/latest", super::REPO)).call().unwrap().into_body().read_json().unwrap()]) };
         let rel = &list[0];
         let asset = rel["assets"].as_array().unwrap().iter().find(|x| x["name"] == "arkvid.exe").unwrap();
         let digest = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase);
