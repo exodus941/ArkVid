@@ -326,8 +326,8 @@ const MENU_LEVELS: usize = 3;
 /// seek's OSD shows with the bar hidden. Mouse-transparent, like the tip.
 const LINE: u8 = MENU0 + MENU_LEVELS as u8;
 const LINE_H: f32 = 2.0;
-/// The seek line's strength at full fade: 50% (the user's choice, 2026-12-06).
-const LINE_ALPHA: f32 = 0.5;
+/// The seek line's strength at full fade: 66%, normal blend (the user's choice, 2026-12-06).
+const LINE_ALPHA: f32 = 0.66;
 /// The OSD shows a message at full strength for OSD_HOLD, fading in and out over
 /// OSD_FADE: gone OSD_HOLD + OSD_FADE after it appears. Hold 1.25 s (the user's choice,
 /// 2026-12-06; it was 1.5 s).
@@ -728,9 +728,7 @@ impl App {
         let first = self.line_last.is_none();
         self.line_last = Some((w, h, y, a));
         let c = gfx::ACCENT;
-        // additive (the user's choice): premultiplied colour with alpha 0 adds to the
-        // video under it, out = video + colour x fade; LINE_ALPHA scales the colour
-        let px: Vec<u8> = [(c >> 16) as u8, (c >> 8) as u8, c as u8, 0].repeat((w * h) as usize);
+        let px: Vec<u8> = [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255].repeat((w * h) as usize);
         let o = &mut self.ov[LINE as usize];
         o.present(&px, w, h, 0, y, a);
         o.set_visible(true);
