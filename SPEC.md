@@ -199,7 +199,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 | Key | Action |
 |---|---|
 | Space | Play / pause |
-| Left / Right | Seek 5 s exactly; Shift 10 s, Ctrl / Cmd 30 s. With the bar hidden the bar stays hidden, and a 2 px accent line along the window's bottom shows the position while the OSD shows (fades in 250 ms, out 600 ms, eased) |
+| Left / Right | Seek 5 s exactly; Shift 10 s, Ctrl / Cmd 30 s. With the bar hidden the bar stays hidden, and a 2 px accent line along the window's bottom shows the position while the OSD shows: added to the video at 50% (additive blend), fading in 250 ms and out 600 ms, eased |
 | Up / Down, wheel | Volume 5% |
 | , and . | Previous / next frame |
 | Ctrl + wheel | One frame per wheel click |
@@ -252,7 +252,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - Crash recovery: a hidden backup process gets the playlist, file, position, pause and window place 4 times a second. A crash, or 15 s without answering, reopens them at that position. Three crashes in a row stop the chain.
 - A watchdog writes the main thread's stack to `freeze.log` (local app folder) after 3 s without a beat. A modal dialog does not count.
 - Updates: at launch, the newest GitHub release with `arkvid.exe` downloads, is checked, replaces the exe and restarts it at the same position. While it downloads, the OSD shows "Downloading ArkVid x.x.x…" until it ends; a failed download says so.
-- OSD, upper left: a frosted pill after ArkImage's (32 px blur, #101010 at 150/255, round ends), 48 px tall, 20 px side padding, 16 px from the video's edges, Geist Medium 18 px (times in Geist Mono). It shows volume, mute, speed, pause, seeks, frame steps and messages for 1.5 s, fading over 250 ms. The OSD copies and blurs the screen under itself 30 times a second (2.6 ms a frame) and is excluded from screen capture, so it is not in screenshots or recordings.
+- OSD, upper left: a frosted pill after ArkImage's (32 px blur, #101010 at 150/255, round ends), 48 px tall, 20 px side padding, 16 px from the video's edges, Geist Medium 18 px (times in Geist Mono). It shows volume, mute, speed, pause, seeks, frame steps and messages at full strength until 1.25 s, fading in and out over 250 ms (gone at 1.5 s). The OSD copies and blurs the screen under itself 30 times a second (2.6 ms a frame) and is excluded from screen capture, so it is not in screenshots or recordings.
 - With no file open, the bar stays up, the OSD says how to open files, and a click on the empty video opens the file dialog.
 - The Open button is the first button on the bar.
 - Playback speed is a slider with 12 stops: 0.25x steps to 2x, then 2.5x, 3x, 3.5x and 4x. A held speed (8x) shows at the top stop.

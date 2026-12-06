@@ -326,6 +326,13 @@ const MENU_LEVELS: usize = 3;
 /// seek's OSD shows with the bar hidden. Mouse-transparent, like the tip.
 const LINE: u8 = MENU0 + MENU_LEVELS as u8;
 const LINE_H: f32 = 2.0;
+/// The seek line's strength at full fade: 50% (the user's choice, 2026-12-06).
+const LINE_ALPHA: f32 = 0.5;
+/// The OSD shows a message at full strength for OSD_HOLD, fading in and out over
+/// OSD_FADE: gone OSD_HOLD + OSD_FADE after it appears. Hold 1.25 s (the user's choice,
+/// 2026-12-06; it was 1.5 s).
+const OSD_HOLD: f32 = 1.25;
+const OSD_FADE: f32 = 0.25;
 /// The seek line's fade in and out, in seconds (smoothstep).
 const LINE_IN: f32 = 0.25;
 const LINE_OUT: f32 = 0.6;
@@ -680,17 +687,17 @@ impl App {
         // a message over one that still shows takes its place at full strength: a fresh
         // fade-in on each volume notch made the OSD blink
         let now = Instant::now();
-        let showing = self.osd_msg.as_ref().is_some_and(|m| m.2.elapsed() < Duration::from_millis(1500));
+        let showing = self.osd_msg.as_ref().is_some_and(|m| m.2.elapsed() < Duration::from_secs_f32(OSD_HOLD));
         let start = if showing { now.checked_sub(Duration::from_millis(250)).unwrap_or(now) } else { now };
         self.osd_msg = Some((text.into(), mono, start));
     }
 
     /// The seek line: ACCENT, 2 px tall, from the left edge to the play position, on the
-    /// window's bottom. It shows while the OSD of a silent seek shows (1.75 s from the last
+    /// window's bottom. It shows while the OSD of a silent seek shows (OSD_HOLD + OSD_FADE from the last
     /// press, with the OSD's fade) and goes when the bar comes up.
     fn place_line(&mut self) {
-        const HOLD: f32 = 1.5;
-        const FADE: f32 = 0.25;
+        const HOLD: f32 = OSD_HOLD;
+        const FADE: f32 = OSD_FADE;
         let Some(o) = self.ov.get_mut(LINE as usize) else { return };
         let e = self.seek_line.map(|t| t.elapsed().as_secs_f32()).unwrap_or(f32::MAX);
         let dur = self.view.dur;
@@ -709,7 +716,7 @@ impl App {
             let t = t.clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         };
-        let a = (ease(e / LINE_IN).min(ease((HOLD + FADE - e) / LINE_OUT)) * 255.0).round() as u8;
+        let a = (ease(e / LINE_IN).min(ease((HOLD + FADE - e) / LINE_OUT)) * LINE_ALPHA * 255.0).round() as u8;
         let pos = self.mpv().get("time-pos").and_then(|p| p.parse::<f64>().ok()).unwrap_or(self.last_pos.0);
         let frac = (pos / dur).clamp(0.0, 1.0);
         let w = ((self.size.0 as f64 * frac).round() as i32).max(1);
@@ -721,7 +728,9 @@ impl App {
         let first = self.line_last.is_none();
         self.line_last = Some((w, h, y, a));
         let c = gfx::ACCENT;
-        let px: Vec<u8> = [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255].repeat((w * h) as usize);
+        // additive (the user's choice): premultiplied colour with alpha 0 adds to the
+        // video under it, out = video + colour x fade; LINE_ALPHA scales the colour
+        let px: Vec<u8> = [(c >> 16) as u8, (c >> 8) as u8, c as u8, 0].repeat((w * h) as usize);
         let o = &mut self.ov[LINE as usize];
         o.present(&px, w, h, 0, y, a);
         o.set_visible(true);
@@ -763,11 +772,11 @@ impl App {
     }
 
     /// Draw and place the OSD: the newest message (fading in and out over 250 ms around
-    /// 1.5 s), or, with no file open, how to open one, for as long as nothing is open.
+    /// OSD_HOLD), or, with no file open, how to open one, for as long as nothing is open.
     /// It is drawn again every tick while it shows, so the frosted video under it moves.
     fn place_osd(&mut self) {
-        const HOLD: f32 = 1.5;
-        const FADE: f32 = 0.25;
+        const HOLD: f32 = OSD_HOLD;
+        const FADE: f32 = OSD_FADE;
         let idle = self.video.is_none() && self.view.dur <= 0.0;
         let msg = match &self.osd_msg {
             Some((m, mono, t)) if t.elapsed().as_secs_f32() < HOLD + FADE => {
@@ -5736,7 +5745,7 @@ impl ApplicationHandler<UserEv> for App {
                 self.set("pause", "no");
             }
         }
-        if self.osd_msg.as_ref().is_some_and(|m| m.2.elapsed() >= Duration::from_millis(1750)) {
+        if self.osd_msg.as_ref().is_some_and(|m| m.2.elapsed() >= Duration::from_secs_f32(OSD_HOLD + OSD_FADE)) {
             self.osd_msg = None;
         }
         // the frosted video under a showing OSD moves: 30 frames a second
