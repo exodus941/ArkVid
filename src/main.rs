@@ -31,6 +31,8 @@ macro_rules! alt {
     };
 }
 
+#[cfg(windows)]
+mod chanvol;
 mod config;
 mod errors;
 mod export;
@@ -6408,6 +6410,14 @@ fn main() {
     }
     update::cleanup();
     let dll = libinit::prepare().unwrap_or_else(|e| fatal(&e));
+    // Windows' stored per-program channel volumes, all near zero, silence this exe with
+    // every visible setting right (chanvol.rs): repaired before any sound opens
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        for f in chanvol::repair(&exe) {
+            log(&format!("Windows volume store {f}"));
+        }
+    }
     // Test hook: --export <src> <a> <b> <lossless|smart|h264|h265> <scale> runs one export.
     if args.first().map(String::as_str) == Some("--export") && args.len() >= 6 {
         let (tx, rx) = channel();
