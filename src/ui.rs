@@ -49,7 +49,7 @@ impl Style {
 pub enum Act {
     Stop, Prev, Play, Next, FPrev, FNext, Loop, PointA, PointB, Cut, Convert,
     Speed, Sub, Zoom, Bars, Hdr, Color, Filter, Snap,
-    Mute, Vol, Seek, Time, Open, Style, List, Full, MarkAdd, Markers, Top, Pip, Back5, Fwd5,
+    Mute, Vol, Seek, Time, Open, Style, List, Full, MarkAdd, Markers, Top, Pip, Back5, Fwd5, Audio, Device,
     Marker(usize),
 }
 
@@ -64,7 +64,7 @@ impl Act {
             Act::Bars => "Smart Black Bar Removal (B)", Act::Hdr => "HDR Fixer (H)",
             Act::Color => "Colour Correction (G)", Act::Filter => "Filters (V)", Act::Snap => "Snapshot (W)",
             Act::Mute => "Mute (M)", Act::Vol => "Volume (Up / Down, wheel)", Act::Seek => "Seek (Left / Right)", Act::MarkAdd => "Add a marker here (K)", Act::Markers => "Markers (Shift+K)",
-            Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time (D)", Act::Style => concat!("Settings and bar style (", ctrl!(), "+B)"), Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Top => "Always on top (T)", Act::Pip => "Picture-in-picture (U)", Act::Back5 => "Back 5 s (Left)", Act::Fwd5 => "Forward 5 s (Right)", Act::Marker(_) => "Marker",
+            Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time (D)", Act::Style => concat!("Settings and bar style (", ctrl!(), "+B)"), Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Top => "Always on top (T)", Act::Pip => "Picture-in-picture (U)", Act::Back5 => "Back 5 s (Left)", Act::Fwd5 => "Forward 5 s (Right)", Act::Audio => "Audio track (A)", Act::Device => "Audio device", Act::Marker(_) => "Marker",
         }
     }
     /// The tooltip: the name, then its shortcut in brackets after a `\u{1F}` mark, which
@@ -117,6 +117,10 @@ pub struct View {
     /// hover blends (gfx::Fades::now)
     pub hov: Vec<(Act, f32)>,
     pub drag_seek: Option<f64>,
+    /// the video has more than one audio track: the Audio track button shows
+    pub audio_tracks: bool,
+    /// the system has more than one audio output: the Audio device button shows
+    pub audio_devs: bool,
 }
 
 impl View {
@@ -154,9 +158,9 @@ const LEFT: &[Item] = &[
     Item::Btn(Act::Loop), Item::Btn(Act::PointA), Item::Btn(Act::PointB), Item::Btn(Act::MarkAdd), Item::Btn(Act::Markers), Item::Btn(Act::Cut), Item::Btn(Act::Convert),
 ];
 const RIGHT: &[Item] = &[
-    Item::Speed, Item::Btn(Act::Sub), Item::Btn(Act::Zoom), Item::Btn(Act::Bars), Item::Sep,
+    Item::Speed, Item::Btn(Act::Audio), Item::Btn(Act::Sub), Item::Btn(Act::Zoom), Item::Btn(Act::Bars), Item::Sep,
     Item::Btn(Act::Hdr), Item::Btn(Act::Color), Item::Btn(Act::Filter), Item::Btn(Act::Snap), Item::Sep,
-    Item::Vol, Item::Sep, Item::Btn(Act::Style), Item::Btn(Act::Top), Item::Btn(Act::Pip), Item::Btn(Act::List), Item::Btn(Act::Full),
+    Item::Btn(Act::Device), Item::Vol, Item::Sep, Item::Btn(Act::Style), Item::Btn(Act::Top), Item::Btn(Act::Pip), Item::Btn(Act::List), Item::Btn(Act::Full),
 ];
 
 pub fn icon_svg(a: Act, alt: bool) -> &'static str {
@@ -166,6 +170,9 @@ pub fn icon_svg(a: Act, alt: bool) -> &'static str {
         Act::Pip if alt => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17a1 1 0 0 1 1 -1h3a1 1 0 0 1 1 1v3a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1l0 -3"/><path d="M4 12v-6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-6"/><path d="M12 8h4v4"/><path d="M16 8l-5 5"/></g>"#,
         Act::Pip => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 19h-6a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v4"/><path d="M14 15a1 1 0 0 1 1 -1h5a1 1 0 0 1 1 1v3a1 1 0 0 1 -1 1h-5a1 1 0 0 1 -1 -1l0 -3"/></g>"#,
         // "chevrons-left" and "chevrons-right"
+        // "wave-sine" (audio track) and "device-speaker" (audio device)
+        Act::Audio => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12h-2c-.894 0 -1.662 -.857 -1.761 -2c-.296 -3.45 -.749 -6 -2.749 -6s-2.5 3.582 -2.5 8s-.5 8 -2.5 8s-2.452 -2.547 -2.749 -6c-.1 -1.147 -.867 -2 -1.763 -2h-2"/></g>"#,
+        Act::Device => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2l0 -14"/><path d="M9 14a3 3 0 1 0 6 0a3 3 0 1 0 -6 0"/><path d="M12 7l0 .01"/></g>"#,
         Act::Back5 => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 7l-5 5l5 5"/><path d="M17 7l-5 5l5 5"/></g>"#,
         Act::Fwd5 => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7l5 5l-5 5"/><path d="M13 7l5 5l-5 5"/></g>"#,
         Act::Top if alt => r#"<path d="M16 3a1 1 0 0 1 .117 1.993l-.117 .007v4.764l1.894 3.789a1 1 0 0 1 .1 .331l.006 .116v2a1 1 0 0 1 -.883 .993l-.117 .007h-4v4a1 1 0 0 1 -1.993 .117l-.007 -.117v-4h-4a1 1 0 0 1 -.993 -.883l-.007 -.117v-2a1 1 0 0 1 .06 -.34l.046 -.107l1.894 -3.791v-4.762a1 1 0 0 1 -.117 -1.993l.117 -.007h8z" fill="C"/>"#,
@@ -368,6 +375,12 @@ impl Bar {
         let gap = 4.0 * s;
 
         let (left, right) = if self.pip { (PIP_LEFT, PIP_RIGHT) } else { (LEFT, RIGHT) };
+        // the audio buttons show only when there is a choice to make
+        let right: Vec<&Item> = right.iter().filter(|it| match it {
+            Item::Btn(Act::Audio) => v.audio_tracks,
+            Item::Btn(Act::Device) => v.audio_devs,
+            _ => true,
+        }).collect();
         let t = self.time_text(v);
         self.time_w = (self.fonts.width(&t.1, 12.0 * s, Face::Mono) / s + 8.0).ceil();
         let mut x = pad;
@@ -377,10 +390,20 @@ impl Bar {
             x += iw + gap;
         }
         let left_end = x - gap;
-        let total: f32 = right.iter().map(|it| self.item_w(it) * s + gap).sum::<f32>() - gap;
+        let width_of = |items: &[&Item], b: &Self| items.iter().map(|it| b.item_w(it) * s + gap).sum::<f32>() - gap;
+        // a narrow window: the audio buttons give way (device first), so nothing overlaps;
+        // the right-click menu still has both
+        let mut right = right;
+        for drop in [Act::Device, Act::Audio] {
+            if left_end + gap + 8.0 * s + width_of(&right, self) + pad <= w {
+                break;
+            }
+            right.retain(|it| !matches!(it, Item::Btn(a) if *a == drop));
+        }
+        let total = width_of(&right, self);
         let mut x = w - pad - total;
         let right_start = x;
-        for it in right {
+        for it in right.iter().copied() {
             let iw = self.item_w(it) * s;
             self.draw_item(&mut pm, it, x, row_cy * s, iw, v);
             x += iw + gap;
@@ -605,7 +628,8 @@ mod fit_tests {
                 b.style = Style::from_u8(style);
                 b.scale = s;
                 b.width = w;
-                let v = View { dur: 100.0, pos: 10.0, speed: 1.0, volume: 100.0, ..Default::default() };
+                // both audio buttons shown: the widest bar
+                let v = View { dur: 100.0, pos: 10.0, speed: 1.0, volume: 100.0, audio_tracks: true, audio_devs: true, ..Default::default() };
                 b.draw(&v);
                 // the seek track counts too: it must not run into a button either
                 let hits: Vec<&Hit> = b.hits.iter().filter(|h| !matches!(h.act, Act::Marker(_))).collect();
@@ -631,6 +655,27 @@ mod fit_tests {
 
 
 
+
+#[cfg(test)]
+mod audio_button_tests {
+    use super::*;
+
+    /// The audio buttons show only with a choice to make, and give way on a narrow bar.
+    #[test]
+    fn audio_buttons_show_with_a_choice() {
+        let shown = |w: f32, tracks: bool, devs: bool| {
+            let mut b = Bar::new();
+            b.width = w;
+            b.draw(&View { dur: 100.0, speed: 1.0, volume: 100.0, audio_tracks: tracks, audio_devs: devs, ..Default::default() });
+            (b.rect_of(Act::Audio).is_some(), b.rect_of(Act::Device).is_some())
+        };
+        assert_eq!(shown(1920.0, false, false), (false, false));
+        assert_eq!(shown(1920.0, true, false), (true, false));
+        assert_eq!(shown(1920.0, false, true), (false, true));
+        assert_eq!(shown(1920.0, true, true), (true, true));
+        println!("at 1280: {:?}, 1400: {:?}", shown(1280.0, true, true), shown(1400.0, true, true));
+    }
+}
 
 #[cfg(test)]
 mod pip_fit_tests {
@@ -667,7 +712,7 @@ mod icon_tests {
     #[test]
     fn every_icon_draws() {
         let mut icons = Icons::new();
-        let acts = [Act::Stop, Act::Prev, Act::Play, Act::Next, Act::FPrev, Act::FNext, Act::Loop, Act::PointA, Act::PointB, Act::Cut, Act::Convert, Act::Sub, Act::Zoom, Act::Bars, Act::Hdr, Act::Color, Act::Filter, Act::Snap, Act::Mute, Act::Open, Act::Style, Act::List, Act::Full, Act::MarkAdd, Act::Markers, Act::Top, Act::Pip, Act::Back5, Act::Fwd5];
+        let acts = [Act::Stop, Act::Prev, Act::Play, Act::Next, Act::FPrev, Act::FNext, Act::Loop, Act::PointA, Act::PointB, Act::Cut, Act::Convert, Act::Sub, Act::Zoom, Act::Bars, Act::Hdr, Act::Color, Act::Filter, Act::Snap, Act::Mute, Act::Open, Act::Style, Act::List, Act::Full, Act::MarkAdd, Act::Markers, Act::Top, Act::Pip, Act::Back5, Act::Fwd5, Act::Audio, Act::Device];
         for a in acts {
             for alt in [false, true] {
                 let mut pm = Pixmap::new(32, 32).unwrap();

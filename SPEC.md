@@ -31,6 +31,9 @@ Status: agreed on 2026-11-26. Built on Windows on 2026-11-26; open items are at 
   2. Glass: no panel, white icons over a fade from black, 112 px.
   3. Compact: one 56 px row, the seek bar between the two button groups.
   4. Compact Glass: Compact's row at the foot of Glass's 112 px fade.
+- Audio track (bar button, right-click menu, A): shown only when the video has more than one audio track. The button opens a menu above it with each track (language, title, codec, channels); the current one is ticked. A picks the next track. The OSD names the track.
+- Audio device (bar button, right-click menu): shown only when the system has more than one audio output. The menu lists System default, then each output. The choice persists in ArkVid.ini (audio_device); an output that is gone at the next start falls back to the system default. When mpv reports that no output opened for a file with sound, ArkVid falls back to the system default, selects the last track again and retries every 3 s. A quiet passage keeps its output open and never counts.
+- Both audio buttons give way on a narrow bar (Audio device first), so no control overlaps; the right-click menu still has both. A press anywhere else in the window closes an open menu.
 - Always on top (bar button, right-click menu, T): the window stays above other windows. The setting persists.
 - Picture-in-picture (bar button, right-click menu, a double right click; the menu the first click opened closes unused):
   - The same window turns borderless, with square corners and a light shadow (24 px, 25 % at the edge), above every other window (games too).
@@ -220,6 +223,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 | C or L | Loop Cutter |
 | Q | Quick Convert |
 | S | Subtitles panel |
+| A | Next audio track (only with more than one) |
 | Up / Down, Enter (Snapshot, Zoom, Subtitles, Markers, Filters panel) | Move through the list (snapshot kinds, zoom levels, subtitle tracks, markers, filter presets) and pick the lit row. While one of these panels is open, the keys do not change the volume or go fullscreen. |
 | Z | Zoom panel |
 | B | Smart Black Bar Removal |

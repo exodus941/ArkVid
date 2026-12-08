@@ -21,6 +21,7 @@ pub const EVENT_SHUTDOWN: c_int = 1;
 pub const EVENT_END_FILE: c_int = 7;
 pub const EVENT_FILE_LOADED: c_int = 8;
 pub const EVENT_CLIENT_MESSAGE: c_int = 16;
+pub const EVENT_AUDIO_RECONFIG: c_int = 18;
 
 pub struct Mpv {
     _lib: Library,

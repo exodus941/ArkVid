@@ -49,6 +49,11 @@ pub enum Item {
     // Markers
     AddMarker,
     Marker(u8),
+    // Audio track and Audio device: an index into State's lists
+    AudioSub,
+    DeviceSub,
+    Track(u8),
+    Device(u8),
 }
 
 impl Item {
@@ -60,6 +65,8 @@ impl Item {
             Item::StyleSub => Some(Level::Style),
             Item::MarkersSub => Some(Level::Markers),
             Item::ZoomSub => Some(Level::Zoom),
+            Item::AudioSub => Some(Level::Audio),
+            Item::DeviceSub => Some(Level::Device),
             _ => None,
         }
     }
@@ -71,6 +78,8 @@ impl Item {
             Item::Zoom(i) => 200 + i as u16,
             Item::Style(i) => 300 + i as u16,
             Item::Marker(i) => 400 + i as u16,
+            Item::Track(i) => 700 + i as u16,
+            Item::Device(i) => 1000 + i as u16,
             other => ALL.iter().position(|x| *x == other).unwrap_or(0) as u16,
         }
     }
@@ -81,17 +90,20 @@ impl Item {
             200..=299 => Some(Item::Zoom((c - 200) as u8)),
             300..=399 => Some(Item::Style((c - 300) as u8)),
             400..=655 => Some(Item::Marker((c - 400) as u8)),
+            700..=955 => Some(Item::Track((c - 700) as u8)),
+            1000..=1255 => Some(Item::Device((c - 1000) as u8)),
             _ => ALL.get(c as usize).copied(),
         }
     }
 }
 
-const ALL: [Item; 33] = [
+const ALL: [Item; 35] = [
     Item::Open, Item::Play, Item::Stop, Item::Prev, Item::Next, Item::LoopSub, Item::SpeedSub,
     Item::Subtitles, Item::Mute, Item::VideoSub, Item::Snapshot, Item::Playlist, Item::Fullscreen,
     Item::StyleSub, Item::Updates, Item::Install, Item::LoopToggle, Item::AbLoop, Item::Cutter,
     Item::ZoomSub, Item::Bars, Item::Hdr, Item::Color, Item::Filters, Item::FitWindow,
     Item::MarkersSub, Item::AddMarker, Item::OnTop, Item::Pip, Item::Delete, Item::DeleteForGood, Item::AbOut, Item::Convert,
+    Item::AudioSub, Item::DeviceSub,
 ];
 
 /// Which menu a window shows.
@@ -104,6 +116,8 @@ pub enum Level {
     Style,
     Zoom,
     Markers,
+    Audio,
+    Device,
 }
 
 /// A row as drawn: what it does, its label, the text at its right, ticked or not.
@@ -124,6 +138,9 @@ pub struct State {
     /// the video's markers: time label and name
     pub markers: Vec<(String, String)>,
     pub on_top: bool,
+    /// the video's audio tracks and the system's outputs: label, current
+    pub tracks: Vec<(String, bool)>,
+    pub devices: Vec<(String, bool)>,
 }
 
 pub const SPEEDS: [&str; 12] = ["0.25\u{00D7}", "0.50\u{00D7}", "0.75\u{00D7}", "1.00\u{00D7}", "1.25\u{00D7}", "1.50\u{00D7}", "1.75\u{00D7}", "2.00\u{00D7}", "2.50\u{00D7}", "3.00\u{00D7}", "3.50\u{00D7}", "4.00\u{00D7}"];
@@ -174,6 +191,20 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
                 row(Item::StyleSub, "Bar style", SUB, false),
                 None,
             ]);
+            // Audio track and Audio device sit after Subtitles, each only with a choice to make
+            if let Some(i) = v.iter().position(|r| matches!(r, Some((Item::Subtitles, ..)))) {
+                let mut at = i + 1;
+                if s.devices.len() > 1 {
+                    let cur = s.devices.iter().find(|d| d.1).map(|d| d.0.clone()).unwrap_or_default();
+                    v.insert(at, row(Item::DeviceSub, "Audio device", &format!("{} {SUB}", short(&cur)), false));
+                }
+                if s.tracks.len() > 1 {
+                    let cur = s.tracks.iter().position(|t| t.1).map(|n| format!("{} {SUB}", n + 1)).unwrap_or_else(|| SUB.to_string());
+                    v.insert(at, row(Item::AudioSub, "Audio track", &cur, false));
+                    at += 1;
+                }
+                let _ = at;
+            }
             v.push(row(Item::Updates, "Check for updates", concat!("v", env!("CARGO_PKG_VERSION")), false));
             v
         }
@@ -215,6 +246,8 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
             }
             v
         }
+        Level::Audio => s.tracks.iter().enumerate().take(200).map(|(i, (l, on))| row(Item::Track(i as u8), l, "", *on)).collect(),
+        Level::Device => s.devices.iter().enumerate().take(200).map(|(i, (l, on))| row(Item::Device(i as u8), l, "", *on)).collect(),
         Level::Style => vec![
             row(Item::Style(0), "Panel", concat!(ctrl!(), "+B"), s.style == 0),
             row(Item::Style(1), "Glass", "", s.style == 1),
@@ -222,6 +255,12 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
             row(Item::Style(3), "Compact Glass", "", s.style == 3),
         ],
     }
+}
+
+/// A device name short enough for the right-hand column of a menu row.
+fn short(name: &str) -> String {
+    let n: String = name.chars().take(14).collect();
+    if name.chars().count() > 14 { format!("{}\u{2026}", n.trim_end()) } else { n }
 }
 
 /// A rectangle in screen pixels.

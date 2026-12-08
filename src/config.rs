@@ -24,6 +24,8 @@ pub struct Config {
     pub repeat_playlist: bool,
     /// the window stays above other windows
     pub always_on_top: bool,
+    /// the audio output chosen with the Audio device button (mpv's name); empty: the system's
+    pub audio_device: String,
     /// the picture-in-picture window: x, y, width, height in screen pixels
     pub pip_rect: Option<(i32, i32, u32, u32)>,
     pub resume_playback: bool,
@@ -61,6 +63,7 @@ impl Default for Config {
             export_fx: false,
             repeat_playlist: false,
             always_on_top: false,
+            audio_device: String::new(),
             pip_rect: None,
             resume_playback: true,
             show_remaining: false,
@@ -303,6 +306,7 @@ impl Config {
             }
             "repeat_playlist" => self.repeat_playlist = b(v),
             "always_on_top" => self.always_on_top = b(v),
+            "audio_device" => self.audio_device = v.trim().to_string(),
             "pip_rect" => {
                 let n: Vec<i64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 if n.len() == 4 && n[2] >= 160 && n[3] >= 90 {
@@ -376,6 +380,8 @@ impl Config {
              repeat_playlist = {}\n\
              ; the window stays above other windows\n\
              always_on_top = {}\n\
+             ; the audio output (Audio device button); empty follows the system's default\n\
+             audio_device = {}\n\
              ; the picture-in-picture window: x, y, width, height (empty: a third of the screen)\n\
              pip_rect = {}\n\
              ; reopen each video where it was left (playlist drawer: Resume)\n\
@@ -402,6 +408,7 @@ impl Config {
             self.export_scale,
             self.repeat_playlist as u8,
             self.always_on_top as u8,
+            self.audio_device,
             self.pip_rect.map(|(x, y, w, h)| format!("{x},{y},{w},{h}")).unwrap_or_default(),
             self.resume_playback as u8,
             self.show_remaining as u8,

@@ -344,6 +344,8 @@ pub enum UserEv {
     Wake,
     FileLoaded,
     EndFile,
+    /// mpv opened, closed or failed to open the sound output
+    AudioReconfig,
     /// script-message from mpv's IPC (test hooks)
     Message(Vec<String>),
     /// files from a second launch (ipc.rs): they replace what plays
@@ -589,6 +591,15 @@ struct App {
     guard: Option<backup::Guard>,
     /// after a takeover: the state to reopen, until its file has loaded
     restore: Option<backup::State>,
+    /// the video's audio tracks (id, label, current) and the system's outputs (mpv name,
+    /// description), read once a second (refresh_audio)
+    audio_tracks: Vec<(i64, String, bool)>,
+    audio_devs: Vec<(String, String)>,
+    audio_read: Option<Instant>,
+    /// an audio track is on but no sound output opened: since when (refresh_audio retries)
+    audio_lost: Option<Instant>,
+    /// the audio track last heard: the one the recovery turns back on
+    audio_aid: i64,
     side_path: PathBuf,
     side: Sidecar,
     side_saved: Option<Sidecar>,
@@ -878,6 +889,7 @@ impl App {
     // ---------------------------------------------------------------- state
 
     fn poll_view(&mut self) {
+        self.refresh_audio(false);
         let m = self.mpv();
         let f = |n: &str| m.get(n).and_then(|s| s.parse::<f64>().ok());
         let b = |n: &str| m.get(n).as_deref() == Some("yes");
@@ -913,6 +925,8 @@ impl App {
             hover: self.view.hover,
             hov: self.view.hov.clone(),
             drag_seek: self.view.drag_seek,
+            audio_tracks: self.audio_tracks.len() > 1,
+            audio_devs: self.audio_devs.len() > 1,
         };
         // While the speed hold runs, the bar shows the held speed but the
         // speed menu keeps its own value.
@@ -1746,6 +1760,8 @@ impl App {
                 self.toast(if self.side.hdr { "HDR Fixer on" } else { "HDR Fixer off" });
             }
             Act::Mute => self.cmd(&["cycle", "mute"]),
+            Act::Audio => self.open_menu_over(Act::Audio, menu::Level::Audio),
+            Act::Device => self.open_menu_over(Act::Device, menu::Level::Device),
             Act::Full => self.toggle_fullscreen(),
             Act::Open => self.open_files_dialog(true),
             // a marker at the current time, with the name panel open
@@ -2175,6 +2191,8 @@ impl App {
             installed: true,
             markers: self.side.markers.iter().map(|m| (gfx::fmt_time(m.t), m.name.clone())).collect(),
             on_top: self.cfg.always_on_top,
+            tracks: self.audio_tracks.iter().map(|t| (t.1.clone(), t.2)).collect(),
+            devices: self.audio_device_rows(),
         }
     }
 
@@ -2195,7 +2213,8 @@ impl App {
     /// Draw menu `level` whole with its hover: (pixels, width, height, hits).
     fn draw_menu(&mut self, level: menu::Level, hover: Option<Pw>) -> (Vec<u8>, i32, i32, Vec<PHit>) {
         let rows = menu::rows(level, &self.menu_state());
-        let width = if level == menu::Level::Speed { 160.0 } else { 232.0 };
+        // output names run long ("Speakers (M-Audio M-Track Solo and Duo)")
+        let width = match level { menu::Level::Speed => 160.0, menu::Level::Device => 360.0, _ => 232.0 };
         // submenus of choices keep a tick column; the main menu has none
         let ticks = level != menu::Level::Main;
         let cut_off = self.ab.0.is_none() || self.ab.1.is_none();
@@ -2489,6 +2508,9 @@ impl App {
             I::Prev => self.act(Act::Prev, false, 0.0),
             I::Next => self.act(Act::Next, false, 0.0),
             I::Subtitles => self.menu_panel(Act::Sub),
+            I::Track(i) => self.pick_track(i as usize),
+            I::Device(i) => self.pick_device(i as usize),
+            I::AudioSub | I::DeviceSub => {}
             I::Mute => self.act(Act::Mute, false, 0.0),
             I::Snapshot => self.act(Act::Snap, false, 0.0),
             I::OnTop => self.act(Act::Top, false, 0.0),
@@ -2530,6 +2552,169 @@ impl App {
     }
 
     /// A menu row that opens a bar panel: the bar comes up, and the panel above its button.
+    /// Read the audio tracks and outputs again: at most once a second, or now when `now`.
+    fn refresh_audio(&mut self, now: bool) {
+        if !now && self.audio_read.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.audio_read = Some(Instant::now());
+        let m = self.mpv();
+        let n = m.get("track-list/count").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        let mut tracks = Vec::new();
+        for i in 0..n {
+            if m.get(&format!("track-list/{i}/type")).as_deref() != Some("audio") {
+                continue;
+            }
+            let g = |k: &str| m.get(&format!("track-list/{i}/{k}")).unwrap_or_default();
+            let id = g("id").parse().unwrap_or(0);
+            let mut parts: Vec<String> = [g("lang"), g("title")].into_iter().filter(|s| !s.is_empty()).collect();
+            let codec = g("codec");
+            let ch = g("demux-channel-count");
+            if !codec.is_empty() {
+                parts.push(if ch.is_empty() { codec } else { format!("{codec} {ch} ch") });
+            }
+            let label = format!("{}. {}", tracks.len() + 1, if parts.is_empty() { format!("Track {id}") } else { parts.join(" \u{00B7} ") });
+            tracks.push((id, label, g("selected") == "yes"));
+        }
+        let c = m.get("audio-device-list/count").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        let mut devs = Vec::new();
+        for i in 0..c {
+            let name = m.get(&format!("audio-device-list/{i}/name")).unwrap_or_default();
+            // "auto" is the system default: its own row (audio_device_rows); a name without
+            // a driver prefix ("openal") is another route to the default, not an output
+            if !name.contains('/') {
+                continue;
+            }
+            let desc = m.get(&format!("audio-device-list/{i}/description")).unwrap_or_else(|| name.clone());
+            devs.push((name, desc));
+        }
+        if devs != self.audio_devs {
+            log(&format!("audio outputs: {}", devs.iter().map(|d| d.1.as_str()).collect::<Vec<_>>().join(" | ")));
+        }
+        if tracks.len() != self.audio_tracks.len() {
+            log(&format!("audio tracks: {}", tracks.len()));
+        }
+        if let Some(t) = tracks.iter().find(|t| t.2) {
+            self.audio_aid = t.0;
+        }
+        self.audio_tracks = tracks;
+        self.audio_devs = devs;
+        // a failed output is retried every 3 s until one opens (check_sound starts it)
+        if self.audio_lost.is_some_and(|t| t.elapsed() >= Duration::from_secs(3)) {
+            self.check_sound();
+        }
+    }
+
+    /// After mpv's audio-reconfig event: when the file has sound but no output opened (the
+    /// device was busy, unplugged or failed to start), mpv turns the audio track off and
+    /// stays silent for the whole file. Drop a chosen output for the system default, turn
+    /// the last track back on and reopen the output. A quiet passage keeps its output open,
+    /// so it never counts. ArkVid never turns audio off itself (mute is separate).
+    fn check_sound(&mut self) {
+        let Some(m) = self.mpv.as_ref() else { return };
+        let n = m.get("track-list/count").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        let ids: Vec<(i64, bool)> = (0..n)
+            .filter(|i| m.get(&format!("track-list/{i}/type")).as_deref() == Some("audio"))
+            .map(|i| (m.get(&format!("track-list/{i}/id")).and_then(|s| s.parse().ok()).unwrap_or(0), m.get(&format!("track-list/{i}/selected")).as_deref() == Some("yes")))
+            .collect();
+        let playing = !ids.is_empty() && m.get("idle-active").as_deref() != Some("yes");
+        let open = m.get("current-ao").is_some_and(|s| !s.is_empty()) && ids.iter().any(|t| t.1);
+        if !playing || open {
+            if self.audio_lost.take().is_some() && open {
+                log("sound output open again");
+            }
+            return;
+        }
+        let dev = m.get("audio-device").unwrap_or_default();
+        let aid = if ids.iter().any(|t| t.0 == self.audio_aid) { self.audio_aid } else { ids[0].0 };
+        let first = self.audio_lost.is_none();
+        self.audio_lost = Some(Instant::now());
+        if dev != "auto" && !dev.is_empty() {
+            log(&format!("no sound output on {dev}: system default"));
+            self.set("audio-device", "auto");
+            self.osd("Sound device did not start: system default", false);
+        } else {
+            log("no sound output: retrying");
+            if first {
+                self.osd("No sound device answered: retrying", false);
+            }
+        }
+        self.set("aid", &aid.to_string());
+        self.cmd(&["ao-reload"]);
+    }
+
+    /// The Audio device menu: the system default first, then each output; one is current.
+    fn audio_device_rows(&self) -> Vec<(String, bool)> {
+        let cur = self.mpv.as_ref().and_then(|m| m.get("audio-device")).unwrap_or_else(|| "auto".into());
+        let mut v = vec![("System default".to_string(), cur == "auto" || cur.is_empty())];
+        v.extend(self.audio_devs.iter().map(|(n, d)| (d.clone(), *n == cur)));
+        v
+    }
+
+    fn pick_track(&mut self, i: usize) {
+        let Some((id, label, _)) = self.audio_tracks.get(i).cloned() else { return };
+        self.set("aid", &id.to_string());
+        log(&format!("audio track {id}"));
+        self.osd(format!("Audio: {label}"), false);
+        self.refresh_audio(true);
+    }
+
+    /// Row `i` of the Audio device menu: 0 is the system default. The choice is kept in
+    /// the settings; an output that is gone at the next start falls back to the default.
+    fn pick_device(&mut self, i: usize) {
+        let (name, desc) = if i == 0 { ("auto".to_string(), "System default".to_string()) } else {
+            let Some(d) = self.audio_devs.get(i - 1).cloned() else { return };
+            d
+        };
+        self.set("audio-device", &name);
+        self.cfg.audio_device = if name == "auto" { String::new() } else { name.clone() };
+        self.cfg.save();
+        log(&format!("audio device {name}"));
+        self.osd(format!("Audio device: {desc}"), false);
+        self.refresh_audio(true);
+    }
+
+    /// The saved output, if the system still has it; otherwise the default stays.
+    fn apply_audio_device(&mut self) {
+        let want = self.cfg.audio_device.clone();
+        if want.is_empty() {
+            return;
+        }
+        self.refresh_audio(true);
+        if self.audio_devs.iter().any(|d| d.0 == want) {
+            self.set("audio-device", &want);
+            log(&format!("audio device {want} (saved)"));
+        } else {
+            log(&format!("saved audio device {want} is gone: system default"));
+        }
+    }
+
+    /// A button's menu (Audio track, Audio device): it opens above the button, inside the
+    /// screen; a second press closes it.
+    fn open_menu_over(&mut self, a: Act, level: menu::Level) {
+        if self.menus.first().is_some_and(|m| m.level == level) {
+            self.close_menu();
+            return;
+        }
+        self.refresh_audio(true);
+        self.close_menu();
+        self.open_panel(None);
+        let Some(r) = self.bar.rect_of(a) else { return };
+        // above the bar's content, as the panels open
+        let top = self.size.1 as f32 - self.bar.height_px() as f32 + self.bar.content_top_px();
+        let p = self.menu_point(r.left() as i32, top as i32);
+        let work = self.menu_work(p.x, p.y);
+        let (_, w, full_h, hits) = self.draw_menu(level, None);
+        let h = full_h.min(work.h);
+        let gap = (8.0 * self.bar.scale).round() as i32;
+        let x = p.x.clamp(work.x, (work.x + work.w - w).max(work.x));
+        let y = (p.y - gap - h).clamp(work.y, (work.y + work.h - h).max(work.y));
+        self.menus.push(MenuWin { level, area: menu::Area { x, y, w, h }, full_h, scroll: 0, hits, hover: None, fades: Default::default() });
+        self.show_menu(0);
+        self.ov[MENU0 as usize].set_visible(true);
+        log(&format!("{level:?} menu at {x},{y} {w}x{h} over the button"));
+    }
+
     fn menu_panel(&mut self, a: Act) {
         self.poke();
         self.open_panel(Some(Open::Act(a)));
@@ -4507,6 +4692,10 @@ impl App {
             }
             Kind::Down(x, y, right) => {
                 self.tip_act = None;
+                // a press anywhere else closes an open menu (its own button toggles it)
+                if !self.menus.is_empty() && !matches!(self.bar.hit(x, y), Some(Act::Audio | Act::Device)) {
+                    self.close_menu();
+                }
                 if let Some(a) = self.bar.hit(x, y) {
                     if !a.has_panel() && !matches!(a, Act::Marker(_)) && !(a == Act::Seek && right) && self.open.is_some() {
                         self.open_panel(None);
@@ -4595,6 +4784,7 @@ impl App {
                 self.hovering_bar = true;
             }
             Kind::Down(x, y, _) => {
+                self.close_menu();
                 let hit = panel::hit(&self.phits, x, y);
                 if std::env::var_os("ARKVID_HITS").is_some() {
                     log(&format!("panel down at {},{}: {:?}", (x + ox).round(), (y + oy).round(), hit.map(|h| h.w)));
@@ -4729,6 +4919,7 @@ impl App {
                 }
             }
             Kind::Down(x, y, right) => {
+                self.close_menu();
                 let Some(w) = hit(&self.dhits, x, y) else { return };
                 match w {
                     Dw::Add => self.open_files_dialog(false),
@@ -5081,6 +5272,11 @@ impl App {
                 ("o", false) => self.act(Act::PointB, false, 0.0),
                 ("w", false) => self.act(Act::Snap, false, 0.0),
                 ("s", false) => self.act(Act::Sub, false, 0.0),
+                // A: the next audio track, when there is more than one
+                ("a", false) if self.audio_tracks.len() > 1 => {
+                    let i = self.audio_tracks.iter().position(|t| t.2).map(|i| (i + 1) % self.audio_tracks.len()).unwrap_or(0);
+                    self.pick_track(i);
+                }
                 ("k", false) if self.mods.shift_key() => self.act(Act::Markers, false, 0.0),
                 ("x", false) => self.act(Act::Stop, false, 0.0),
                 ("q", false) => self.act(Act::Convert, false, 0.0),
@@ -5245,6 +5441,7 @@ impl ApplicationHandler<UserEv> for App {
             self.fs_at = Some(Instant::now() + Duration::from_millis(500));
         }
         self.mpv = Some(mpv);
+        self.apply_audio_device();
         export::warm();
         self.window = Some(window);
         self.osd = Some(osd::Osd::new(hwnd as isize));
@@ -5316,6 +5513,7 @@ impl ApplicationHandler<UserEv> for App {
             },
             UserEv::FileLoaded => self.on_file_loaded(),
             UserEv::EndFile => self.save_side(),
+            UserEv::AudioReconfig => self.check_sound(),
             UserEv::Message(a) if a.first().map(String::as_str) == Some("arkvid-media") => match a.get(1).map(String::as_str) {
                 Some("playpause") => self.act(Act::Play, false, 0.0),
                 Some("play") => {
@@ -5971,6 +6169,7 @@ fn spawn_events(mpv: Arc<mpv::Mpv>, proxy: EventLoopProxy<UserEv>) {
             mpv::EVENT_SHUTDOWN => break,
             mpv::EVENT_FILE_LOADED => UserEv::FileLoaded,
             mpv::EVENT_END_FILE => UserEv::EndFile,
+            mpv::EVENT_AUDIO_RECONFIG => UserEv::AudioReconfig,
             mpv::EVENT_CLIENT_MESSAGE => UserEv::Message(args),
             _ => UserEv::Wake,
         };
@@ -6344,6 +6543,11 @@ fn main() {
         subkey_asked: false,
         guard: None,
         restore: takeover.as_ref().map(|t| t.state.clone()),
+        audio_tracks: Vec::new(),
+        audio_devs: Vec::new(),
+        audio_read: None,
+        audio_lost: None,
+        audio_aid: 0,
         side_path: PathBuf::new(),
         side: Sidecar::default(),
         side_saved: None,
