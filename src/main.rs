@@ -600,6 +600,9 @@ struct App {
     audio_lost: Option<Instant>,
     /// the audio track last heard: the one the recovery turns back on
     audio_aid: i64,
+    /// the open file, held so another program cannot delete, move or rename it while
+    /// ArkVid has it loaded (hold_video)
+    held: Option<(PathBuf, std::fs::File)>,
     side_path: PathBuf,
     side: Sidecar,
     side_saved: Option<Sidecar>,
@@ -889,6 +892,7 @@ impl App {
     // ---------------------------------------------------------------- state
 
     fn poll_view(&mut self) {
+        self.hold_video();
         self.refresh_audio(false);
         let m = self.mpv();
         let f = |n: &str| m.get(n).and_then(|s| s.parse::<f64>().ok());
@@ -3146,6 +3150,34 @@ impl App {
     /// The subtitle style's number fields: 0 size, 1 leading, 2 tracking, 3 hue,
     /// 4 saturation, 5 brightness.
     /// Del or Shift+Del: pause, then ask before deleting the playing file.
+    /// Keep a handle on the loaded file that shares reading and writing but not deleting:
+    /// Explorer and other programs then cannot delete, move or rename it ("open in
+    /// ArkVid"). It follows `video`; a stop, the next file or a quit lets go.
+    fn hold_video(&mut self) {
+        if self.held.as_ref().map(|h| &h.0) == self.video.as_ref() {
+            return;
+        }
+        if let Some((old, _)) = self.held.take() {
+            log(&format!("let go of {}", old.display()));
+        }
+        let Some(p) = self.video.clone() else { return };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ | FILE_SHARE_WRITE, no FILE_SHARE_DELETE
+            match std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).open(&p) {
+                Ok(f) => {
+                    log(&format!("holding {}", p.display()));
+                    self.held = Some((p, f));
+                }
+                Err(e) => log(&format!("cannot hold {}: {e}", p.display())),
+            }
+        }
+        // macOS: an open file can always be deleted; nothing to hold
+        #[cfg(not(windows))]
+        let _ = p;
+    }
+
     fn ask_delete(&mut self, forever: bool) {
         if self.video.is_none() || self.pip.is_some() {
             return;
@@ -3160,6 +3192,8 @@ impl App {
     /// 3 s while Windows still holds the file open.
     fn delete_playing(&mut self, forever: bool) {
         let Some(path) = self.video.clone() else { return };
+        // ArkVid's own Delete: let go of the file first
+        self.held = None;
         let p = path.to_string_lossy().to_string();
         let side = sidecar::fallback(&path);
         let idx = self.pl.items.iter().position(|e| e.path == p);
@@ -6548,6 +6582,7 @@ fn main() {
         audio_read: None,
         audio_lost: None,
         audio_aid: 0,
+        held: None,
         side_path: PathBuf::new(),
         side: Sidecar::default(),
         side_saved: None,
