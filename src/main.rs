@@ -1830,6 +1830,12 @@ impl App {
                     self.scrub_play = true;
                     self.cmd(&["af", "add", "@arkscrub:lavfi=[volume=0]"]);
                 }
+                // a resting cursor sends the same spot again; a keyframe seek lands on the
+                // keyframe in the jump's direction, which flips with where playback is: the
+                // picture flickered between the keyframes before and after the spot
+                if self.view.drag_seek.is_some_and(|d| (d - t).abs() < 0.0005) {
+                    return;
+                }
                 self.view.drag_seek = Some(t);
                 self.cmd(&["seek", &format!("{t:.3}"), "absolute+keyframes"]);
             }
