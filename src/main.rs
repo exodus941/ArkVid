@@ -34,6 +34,8 @@ macro_rules! alt {
 #[cfg(windows)]
 mod chanvol;
 mod config;
+#[cfg(target_os = "macos")]
+mod filelock;
 mod errors;
 mod export;
 mod filters;
@@ -327,6 +329,8 @@ const MENU_LEVELS: usize = 3;
 /// The seek line: a 2 px progress line along the window's bottom while an arrow-key
 /// seek's OSD shows with the bar hidden. Mouse-transparent, like the tip.
 const LINE: u8 = MENU0 + MENU_LEVELS as u8;
+/// How long a reconfig with no output open waits before it counts as a failure.
+const AUDIO_DOUBT: Duration = Duration::from_millis(300);
 const LINE_H: f32 = 2.0;
 /// The seek line's strength at full fade: 66%, normal blend (the user's choice, 2026-12-06).
 const LINE_ALPHA: f32 = 0.66;
@@ -412,6 +416,11 @@ struct SubState {
     status: String,
     auto: bool,
 }
+
+#[cfg(windows)]
+type Held = std::fs::File;
+#[cfg(target_os = "macos")]
+type Held = filelock::Lock;
 
 struct App {
     cfg: Config,
@@ -600,11 +609,14 @@ struct App {
     audio_read: Option<Instant>,
     /// an audio track is on but no sound output opened: since when (refresh_audio retries)
     audio_lost: Option<Instant>,
+    /// a reconfig found no output open: checked again AUDIO_DOUBT later, since a device
+    /// switch passes through that state (on the Mac a picked output fell back at once)
+    audio_doubt: Option<Instant>,
     /// the audio track last heard: the one the recovery turns back on
     audio_aid: i64,
     /// the open file, held so another program cannot delete, move or rename it while
     /// ArkVid has it loaded (hold_video)
-    held: Option<(PathBuf, std::fs::File)>,
+    held: Option<(PathBuf, Held)>,
     side_path: PathBuf,
     side: Sidecar,
     side_saved: Option<Sidecar>,
@@ -895,6 +907,9 @@ impl App {
 
     fn poll_view(&mut self) {
         self.hold_video();
+        if self.audio_doubt.is_some_and(|t| t.elapsed() >= AUDIO_DOUBT) {
+            self.check_sound();
+        }
         self.refresh_audio(false);
         let m = self.mpv();
         let f = |n: &str| m.get(n).and_then(|s| s.parse::<f64>().ok());
@@ -1249,6 +1264,10 @@ impl App {
             self.cfg.fullscreen = self.is_fullscreen();
         }
         self.cfg.save();
+        // let go of the loaded file (the Mac lock clears its flag on drop)
+        self.held = None;
+        // and keep the next tick from taking it again
+        self.video = None;
         el.exit();
     }
 
@@ -2591,6 +2610,11 @@ impl App {
             if !name.contains('/') {
                 continue;
             }
+            // macOS: mpv lists every output twice, as coreaudio/ and avfoundation/; the
+            // menu showed each output twice. coreaudio is mpv's default driver there.
+            if cfg!(target_os = "macos") && name.starts_with("avfoundation/") {
+                continue;
+            }
             let desc = m.get(&format!("audio-device-list/{i}/description")).unwrap_or_else(|| name.clone());
             devs.push((name, desc));
         }
@@ -2626,11 +2650,23 @@ impl App {
         let playing = !ids.is_empty() && m.get("idle-active").as_deref() != Some("yes");
         let open = m.get("current-ao").is_some_and(|s| !s.is_empty()) && ids.iter().any(|t| t.1);
         if !playing || open {
+            self.audio_doubt = None;
             if self.audio_lost.take().is_some() && open {
                 log("sound output open again");
             }
             return;
         }
+        if self.audio_lost.is_none() {
+            match self.audio_doubt {
+                None => {
+                    self.audio_doubt = Some(Instant::now());
+                    return;
+                }
+                Some(t) if t.elapsed() < AUDIO_DOUBT => return,
+                _ => {}
+            }
+        }
+        self.audio_doubt = None;
         let dev = m.get("audio-device").unwrap_or_default();
         let aid = if ids.iter().any(|t| t.0 == self.audio_aid) { self.audio_aid } else { ids[0].0 };
         let first = self.audio_lost.is_none();
@@ -3175,9 +3211,16 @@ impl App {
                 Err(e) => log(&format!("cannot hold {}: {e}", p.display())),
             }
         }
-        // macOS: an open file can always be deleted; nothing to hold
-        #[cfg(not(windows))]
-        let _ = p;
+        // macOS: an open file can always be deleted, so the file gets Finder's Locked
+        // flag while it is loaded (filelock.rs, the user's choice)
+        #[cfg(target_os = "macos")]
+        match filelock::Lock::take(&p) {
+            Ok(l) => {
+                log(&format!("holding {}", p.display()));
+                self.held = Some((p, l));
+            }
+            Err(e) => log(&format!("cannot hold {}: {e}", p.display())),
+        }
     }
 
     fn ask_delete(&mut self, forever: bool) {
@@ -5819,7 +5862,9 @@ impl ApplicationHandler<UserEv> for App {
                 self.mods = m.state();
                 self.mods_changed();
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+            // is_synthetic: a key still held when the window gets the focus back. Enter that
+            // closed the snapshot save dialog arrived so and toggled fullscreen.
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
                 let modifier = matches!(
                     event.logical_key,
                     Key::Named(NamedKey::Control | NamedKey::Shift | NamedKey::Alt | NamedKey::Super | NamedKey::Meta | NamedKey::AltGraph)
@@ -6410,6 +6455,8 @@ fn main() {
     }
     update::cleanup();
     let dll = libinit::prepare().unwrap_or_else(|e| fatal(&e));
+    #[cfg(target_os = "macos")]
+    filelock::sweep();
     // Windows' stored per-program channel volumes, all near zero, silence this exe with
     // every visible setting right (chanvol.rs): repaired before any sound opens
     #[cfg(windows)]
@@ -6591,6 +6638,7 @@ fn main() {
         audio_devs: Vec::new(),
         audio_read: None,
         audio_lost: None,
+        audio_doubt: None,
         audio_aid: 0,
         held: None,
         side_path: PathBuf::new(),
