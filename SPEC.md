@@ -225,6 +225,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 | C or L | Loop Cutter |
 | Q | Quick Convert |
 | S | Subtitles panel |
+| E | EZS Smooth Motion on for this video, or off (outside the playlist drawer) |
 | A | Next audio track (only with more than one) |
 | Up / Down, Enter (Snapshot, Zoom, Subtitles, Markers, Filters panel) | Move through the list (snapshot kinds, zoom levels, subtitle tracks, markers, filter presets) and pick the lit row. While one of these panels is open, the keys do not change the volume or go fullscreen. |
 | Z | Zoom panel |

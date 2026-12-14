@@ -261,7 +261,7 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
         Level::Device => s.devices.iter().enumerate().take(200).map(|(i, (l, on))| row(Item::Device(i as u8), l, "", *on)).collect(),
         Level::Smooth => vec![
             row(Item::SmoothMode(0), "Disabled", "", s.smooth == 0),
-            row(Item::SmoothMode(1), "Enabled", "", s.smooth == 1),
+            row(Item::SmoothMode(1), "Enabled", "E", s.smooth == 1),
             row(Item::SmoothMode(2), "Enabled only for this folder", "", s.smooth == 2),
             None,
             row(Item::SmoothFps, "Show FPS counter", "", s.smooth_fps),

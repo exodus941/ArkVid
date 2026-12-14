@@ -76,6 +76,8 @@ struct Shared {
     size: AtomicU64,
     /// half a frame plus the model's time, in microseconds: the sound's delay
     latency_us: AtomicU64,
+    /// the lowest refresh rate (Hz) of the monitors the window touches; 0: unknown
+    max_hz: AtomicU32,
     /// made and held pairs, for the log
     made: AtomicU32,
     held: AtomicU32,
@@ -129,6 +131,34 @@ pub fn ask_integrated(card: &str) -> bool {
     unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES }
 }
 
+/// The lowest refresh rate of the monitors that the window `hwnd` overlaps.
+pub fn lowest_refresh(hwnd: isize) -> u32 {
+    use windows_sys::Win32::Foundation::{BOOL, LPARAM as LP, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW};
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, data: LP) -> BOOL {
+        let mut mi: MONITORINFOEXW = std::mem::zeroed();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(m, &mut mi as *mut MONITORINFOEXW as *mut _) != 0 {
+            let mut dm: DEVMODEW = std::mem::zeroed();
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsW(mi.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0 && dm.dmDisplayFrequency > 1 {
+                let low = &mut *(data as *mut u32);
+                *low = if *low == 0 { dm.dmDisplayFrequency } else { (*low).min(dm.dmDisplayFrequency) };
+            }
+        }
+        1
+    }
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    let mut low = 0u32;
+    unsafe {
+        if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd as HWND, &mut r) != 0 {
+            // only the monitors the window's rectangle touches
+            EnumDisplayMonitors(std::ptr::null_mut(), &r, Some(each), &mut low as *mut u32 as LP);
+        }
+    }
+    low
+}
+
 impl Smooth {
     /// Start smoothing on `mpv`, drawing into a new window over `parent`'s client area
     /// (`w` x `h`). The caller then sets mpv's vo to libmpv.
@@ -158,6 +188,7 @@ impl Smooth {
             cv: Condvar::new(),
             size: AtomicU64::new(((w as u64) << 32) | h as u64),
             latency_us: AtomicU64::new(0),
+            max_hz: AtomicU32::new(0),
             made: AtomicU32::new(0),
             held: AtomicU32::new(0),
             presents: AtomicU32::new(0),
@@ -193,6 +224,14 @@ impl Smooth {
     }
 
     /// How late the picture is: half a frame plus the model's time.
+    /// The refresh rate the made frames must fit: the lowest of the monitors the window
+    /// touches (the user's call). Above it the made frames are skipped.
+    pub fn set_max_hz(&self, hz: u32) {
+        if self.shared.max_hz.swap(hz, Ordering::Relaxed) != hz {
+            crate::log(&format!("smooth motion: lowest refresh {hz} Hz"));
+        }
+    }
+
     pub fn latency(&self) -> Duration {
         Duration::from_micros(self.shared.latency_us.load(Ordering::Relaxed))
     }
@@ -559,8 +598,12 @@ fn run(mpv: Arc<crate::mpv::Mpv>, out: isize, sh: Arc<Shared>, ready: &mpsc::Sen
                 core.gpu.ctx.CopyResource(r, tex);
                 let _ = jobs.send(Job::Show(SendCom(r.clone()), due));
             };
+            // twice the frame rate must fit the slowest monitor the window touches; above
+            // it (a 60 fps video on a 60 Hz monitor) only the real frames are shown
+            let hz = sh.max_hz.load(Ordering::Relaxed) as f64;
+            let fits = hz <= 0.0 || 2.0 / interval.as_secs_f64() <= hz * 1.05;
             match pair {
-                Some(p) if p.show => {
+                Some(p) if p.show && fits => {
                     sh.made.fetch_add(1, Ordering::Relaxed);
                     send(t.stream.made(), made_at);
                 }

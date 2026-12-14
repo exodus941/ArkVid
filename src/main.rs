@@ -632,6 +632,8 @@ struct App {
     #[cfg(windows)]
     smooth: Option<smooth_win::Smooth>,
     smooth_delay: f64,
+    /// when the monitors' refresh was last read for smoothing
+    smooth_hz_at: Option<Instant>,
     /// the FPS counter: the last count and when, and the text and window size shown
     fps_at: Option<(Instant, u32)>,
     fps_shown: Option<(String, (u32, u32))>,
@@ -1699,10 +1701,15 @@ impl App {
     }
 
     /// Each tick while smoothing: the output follows the window, and the sound waits as
-    /// long as the picture does.
+    /// long as the picture does. Once a second, the lowest refresh rate of the monitors the
+    /// window touches (it moves, or spans two).
     fn smooth_tick(&mut self) {
         #[cfg(windows)]
         if let Some(sm) = &self.smooth {
+            if self.smooth_hz_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                self.smooth_hz_at = Some(Instant::now());
+                sm.set_max_hz(smooth_win::lowest_refresh(self.hwnd));
+            }
             let d = sm.latency().as_secs_f64();
             if (d - self.smooth_delay).abs() > 0.004 {
                 self.smooth_delay = d;
@@ -5668,6 +5675,11 @@ impl App {
                     self.ddirty = true;
                     self.toast("Added to Up next");
                 }
+                // E: EZS Smooth Motion on for this video, or off (Disabled, folder too)
+                ("e", false) => {
+                    let m = if self.smooth_mode() > 0 { 0 } else { 1 };
+                    self.pick_smooth(m);
+                }
                 // [ and ] step the speed through the slider's stops (SPEC: Keys)
                 ("[", false) | ("-", false) => self.speed_step(-1),
                 // = is the unshifted + key (the user's choice); + works too
@@ -6969,6 +6981,7 @@ fn main() {
         #[cfg(windows)]
         smooth: None,
         smooth_delay: 0.0,
+        smooth_hz_at: None,
         fps_at: None,
         fps_shown: None,
         held: None,
