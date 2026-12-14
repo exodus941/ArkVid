@@ -90,9 +90,11 @@ fn xy(lp: LPARAM) -> (f32, f32) {
 const TIP_ID: isize = 3;
 /// The seek line (main.rs LINE) lets the mouse through too.
 const LINE_ID: isize = 7;
+/// the FPS counter: the mouse goes through it
+const FPS_ID: isize = 8;
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_NCHITTEST && matches!(GetWindowLongPtrW(h, GWLP_USERDATA), TIP_ID | LINE_ID) {
+    if msg == WM_NCHITTEST && matches!(GetWindowLongPtrW(h, GWLP_USERDATA), TIP_ID | LINE_ID | FPS_ID) {
         return HTTRANSPARENT as LRESULT;
     }
     match msg {
@@ -196,7 +198,7 @@ impl Overlay {
             };
             RegisterClassW(&wc); // fails harmlessly after the first window
             let hwnd = CreateWindowExW(
-                if matches!(id as isize, TIP_ID | LINE_ID) { WS_EX_LAYERED | WS_EX_TRANSPARENT } else { WS_EX_LAYERED },
+                if matches!(id as isize, TIP_ID | LINE_ID | FPS_ID) { WS_EX_LAYERED | WS_EX_TRANSPARENT } else { WS_EX_LAYERED },
                 class.as_ptr(),
                 std::ptr::null(),
                 WS_CHILD,

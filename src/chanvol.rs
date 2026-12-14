@@ -104,6 +104,59 @@ pub fn repair(exe: &Path) -> Vec<String> {
     done
 }
 
+/// The live half: Windows keeps the channels of a running session in its audio service and
+/// does not reread the store, so a session already silent stays silent. This repairs the
+/// sessions of process `pid` that way. It runs in a helper process of its own
+/// (`arkvid --fix-channels <pid>`, spawned by `spawn_live`), so a fault in the sound
+/// system cannot end the player.
+pub fn repair_live(pid: u32) -> Vec<String> {
+    use ezs_core::windows::core::Interface;
+    use ezs_core::windows::Win32::Media::Audio::*;
+    use ezs_core::windows::Win32::System::Com::*;
+    let mut done = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return done };
+        let Ok(devs) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return done };
+        for d in 0..devs.GetCount().unwrap_or(0) {
+            let Ok(dev) = devs.Item(d) else { continue };
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+            let Ok(list) = mgr.GetSessionEnumerator() else { continue };
+            for i in 0..list.GetCount().unwrap_or(0) {
+                let Ok(ctl) = list.GetSession(i) else { continue };
+                let Ok(c2) = ctl.cast::<IAudioSessionControl2>() else { continue };
+                if c2.GetProcessId().ok() != Some(pid) {
+                    continue;
+                }
+                let Ok(vol) = ctl.cast::<IChannelAudioVolume>() else { continue };
+                let n = vol.GetChannelCount().unwrap_or(0) as usize;
+                let mut v = vec![0f32; n];
+                if n == 0 || vol.GetAllVolumes(&mut v).is_err() || v.iter().any(|c| *c >= NEAR_ZERO) {
+                    continue;
+                }
+                let ok = vol.SetAllVolumes(&vec![1.0; n], std::ptr::null()).is_ok();
+                done.push(format!("live channels {v:?} set to 1.0 ({})", if ok { "done" } else { "failed" }));
+            }
+        }
+    }
+    done
+}
+
+/// Start the live repair for this process in a helper; its result goes to the log.
+pub fn spawn_live() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let pid = std::process::id();
+    std::thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW
+        if let Ok(out) = std::process::Command::new(exe).args(["--fix-channels", &pid.to_string()]).creation_flags(0x0800_0000).output() {
+            for l in String::from_utf8_lossy(&out.stdout).lines() {
+                crate::log(&format!("Windows {l}"));
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

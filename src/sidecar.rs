@@ -79,6 +79,8 @@ pub struct Sidecar {
     pub zoom: String,
     pub crop: String,
     pub hdr: bool,
+    /// Smooth motion (2x frame generation) for this file; off unless turned on here
+    pub smooth: bool,
     pub markers: Vec<Marker>,
     pub color: Color,
     pub filter: Filter,
@@ -91,6 +93,7 @@ impl Default for Sidecar {
             zoom: "fit".into(),
             crop: String::new(),
             hdr: false,
+            smooth: false,
             markers: Vec::new(),
             color: Color::default(),
             filter: Filter::default(),
@@ -129,7 +132,7 @@ impl Sidecar {
         let c = &self.color;
         let f = &self.filter;
         let mut s = String::from("; ArkVid per-video settings\n");
-        s += &format!("position = {}\nzoom = {}\ncrop = {}\nhdr_fixer = {}\n", fmt_f(self.position), self.zoom, self.crop, self.hdr as u8);
+        s += &format!("position = {}\nzoom = {}\ncrop = {}\nhdr_fixer = {}\nsmooth = {}\n", fmt_f(self.position), self.zoom, self.crop, self.hdr as u8, self.smooth as u8);
         s += &format!(
             "color_on = {}\nbrightness = {}\ncontrast = {}\nsaturation = {}\ngamma = {}\ntemperature = {}\nshadows = {}\nmids = {}\nhighlights = {}\nlut = {}\n",
             c.on as u8, c.brightness, c.contrast, c.saturation, c.gamma, c.temperature, c.shadows, c.mids, c.highlights, c.lut
@@ -162,6 +165,7 @@ impl Sidecar {
                 // "hdr" was saved as 1 for every file while the fixer was on by default
                 // (to 0.7.9): it is ignored, so those files start with the fixer off
                 "hdr_fixer" => s.hdr = b(),
+                "smooth" => s.smooth = b(),
                 "color_on" => s.color.on = b(),
                 "brightness" => s.color.brightness = i(),
                 "contrast" => s.color.contrast = i(),

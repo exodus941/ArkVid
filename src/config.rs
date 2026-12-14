@@ -26,6 +26,10 @@ pub struct Config {
     pub always_on_top: bool,
     /// the audio output chosen with the Audio device button (mpv's name); empty: the system's
     pub audio_device: String,
+    /// folders whose files all play with EZS Smooth Motion (not their subfolders)
+    pub smooth_folders: Vec<String>,
+    /// the FPS counter in the upper right (EZS Smooth Motion menu)
+    pub smooth_fps: bool,
     /// the picture-in-picture window: x, y, width, height in screen pixels
     pub pip_rect: Option<(i32, i32, u32, u32)>,
     pub resume_playback: bool,
@@ -64,6 +68,8 @@ impl Default for Config {
             repeat_playlist: false,
             always_on_top: false,
             audio_device: String::new(),
+            smooth_folders: Vec::new(),
+            smooth_fps: false,
             pip_rect: None,
             resume_playback: true,
             show_remaining: false,
@@ -307,6 +313,8 @@ impl Config {
             "repeat_playlist" => self.repeat_playlist = b(v),
             "always_on_top" => self.always_on_top = b(v),
             "audio_device" => self.audio_device = v.trim().to_string(),
+            "smooth_fps" => self.smooth_fps = b(v),
+            "smooth_folders" => self.smooth_folders = v.split('|').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect(),
             "pip_rect" => {
                 let n: Vec<i64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 if n.len() == 4 && n[2] >= 160 && n[3] >= 90 {
@@ -382,6 +390,10 @@ impl Config {
              always_on_top = {}\n\
              ; the audio output (Audio device button); empty follows the system's default\n\
              audio_device = {}\n\
+             ; folders whose files all play with EZS Smooth Motion, separated by |\n\
+             smooth_folders = {}\n\
+             ; the FPS counter in the upper right: 0 off, 1 on\n\
+             smooth_fps = {}\n\
              ; the picture-in-picture window: x, y, width, height (empty: a third of the screen)\n\
              pip_rect = {}\n\
              ; reopen each video where it was left (playlist drawer: Resume)\n\
@@ -409,6 +421,8 @@ impl Config {
             self.repeat_playlist as u8,
             self.always_on_top as u8,
             self.audio_device,
+            self.smooth_folders.join("|"),
+            self.smooth_fps as u8,
             self.pip_rect.map(|(x, y, w, h)| format!("{x},{y},{w},{h}")).unwrap_or_default(),
             self.resume_playback as u8,
             self.show_remaining as u8,

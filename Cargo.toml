@@ -1,6 +1,6 @@
 [package]
 name = "arkvid"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -38,7 +38,10 @@ windows-sys = { version = "0.59", features = [
   "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
   "Win32_System_Registry",
+  "Win32_Graphics_OpenGL",
 ] }
+# Smooth motion: 2x frame generation (github.com/mhassan999/EZS-Core, used with its author's OK)
+ezs-core = { git = "https://github.com/mhassan999/EZS-Core", branch = "main" }
 winreg = "0.55"
 mslnk = "0.1"
 

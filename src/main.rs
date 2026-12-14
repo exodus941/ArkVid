@@ -33,6 +33,8 @@ macro_rules! alt {
 
 #[cfg(windows)]
 mod chanvol;
+#[cfg(windows)]
+mod smooth_win;
 mod config;
 #[cfg(target_os = "macos")]
 mod filelock;
@@ -329,6 +331,8 @@ const MENU_LEVELS: usize = 3;
 /// The seek line: a 2 px progress line along the window's bottom while an arrow-key
 /// seek's OSD shows with the bar hidden. Mouse-transparent, like the tip.
 const LINE: u8 = MENU0 + MENU_LEVELS as u8;
+/// The FPS counter's overlay (upper right; it lets the mouse through)
+const FPS: u8 = LINE + 1;
 /// How long a reconfig with no output open waits before it counts as a failure.
 const AUDIO_DOUBT: Duration = Duration::from_millis(300);
 const LINE_H: f32 = 2.0;
@@ -362,6 +366,8 @@ pub enum UserEv {
     Update(update::Outcome, bool),
     /// the answer to the install question (asked on its own thread)
     InstallAnswer(bool),
+    /// the answer to the Smooth motion warning on a built-in graphics card
+    SmoothAnswer(u8),
     /// a snapshot's file, or why it failed
     /// a snapshot taken: its temporary file and the name the save dialog suggests
     Snapshot(Result<(String, String), String>),
@@ -622,6 +628,13 @@ struct App {
     audio_doubt: Option<Instant>,
     /// the audio track last heard: the one the recovery turns back on
     audio_aid: i64,
+    /// Smooth motion running on this file (smooth_win.rs), and the sound delay it set
+    #[cfg(windows)]
+    smooth: Option<smooth_win::Smooth>,
+    smooth_delay: f64,
+    /// the FPS counter: the last count and when, and the text and window size shown
+    fps_at: Option<(Instant, u32)>,
+    fps_shown: Option<(String, (u32, u32))>,
     /// the open file, held so another program cannot delete, move or rename it while
     /// ArkVid has it loaded (hold_video)
     held: Option<(PathBuf, Held)>,
@@ -731,6 +744,98 @@ impl App {
     /// The seek line: ACCENT, 2 px tall, from the left edge to the play position, on the
     /// window's bottom. It shows while the OSD of a silent seek shows (OSD_HOLD + OSD_FADE from the last
     /// press, with the OSD's fade) and goes when the bar comes up.
+    /// The FPS counter (EZS Smooth Motion menu): pictures shown a second, in the accent
+    /// colour, Rajdhani SemiBold 16 px with a 2 px black stroke, 4 px from the top and right
+    /// edges (the user's spec). Smoothing: what its window showed; else mpv's frame rate.
+    fn place_fps(&mut self) {
+        if !self.cfg.smooth_fps || self.video.is_none() || self.size.0 == 0 {
+            if self.fps_shown.take().is_some() {
+                if let Some(o) = self.ov.get_mut(FPS as usize) {
+                    o.set_visible(false);
+                }
+            }
+            return;
+        }
+        let now = Instant::now();
+        let due = self.fps_at.is_none_or(|(t, _)| now - t >= Duration::from_secs(1));
+        if !due && self.fps_shown.as_ref().is_some_and(|f| f.1 == self.size) {
+            return;
+        }
+        #[cfg(windows)]
+        let shown = self.smooth.as_ref().map(|s| s.counts().2);
+        #[cfg(not(windows))]
+        let shown: Option<u32> = None;
+        let fps = match (shown, self.fps_at) {
+            (Some(n), Some((t, n0))) if n >= n0 => (n - n0) as f64 / (now - t).as_secs_f64().max(0.001),
+            (Some(_), _) => 0.0,
+            (None, _) => self.getf("estimated-vf-fps").unwrap_or(0.0),
+        };
+        if due {
+            self.fps_at = Some((now, shown.unwrap_or(0)));
+        }
+        // the number alone (the user's call)
+        let text = format!("{fps:.0}");
+        if self.fps_shown.as_ref().is_some_and(|f| f.0 == text && f.1 == self.size) {
+            return;
+        }
+        let s = self.bar.scale;
+        let px = (16.0 * s).round();
+        let stroke = (2.0 * s).round().max(1.0) as i32;
+        let margin = (4.0 * s).round() as i32;
+        let tw = self.bar.fonts.width(&text, px, gfx::Face::Counter).ceil() as i32;
+        let cap = self.bar.fonts.cap_height(px, gfx::Face::Counter).ceil() as i32;
+        let (w, h) = (tw + 2 * stroke + 2, cap + 2 * stroke + 2);
+        let Some(mut ink) = resvg::tiny_skia::Pixmap::new(w as u32, h as u32) else { return };
+        self.bar.fonts.draw(&mut ink, &text, px, gfx::Face::Counter, stroke as f32 + 1.0, (stroke + cap + 1) as f32, gfx::ACCENT);
+        // the stroke: the text's coverage grown by `stroke` px in every direction, in black
+        let a: Vec<u8> = ink.pixels().iter().map(|p| p.alpha()).collect();
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let mut m = 0u8;
+                for dy in -stroke..=stroke {
+                    for dx in -stroke..=stroke {
+                        if dx * dx + dy * dy > stroke * stroke {
+                            continue;
+                        }
+                        let (sx, sy) = (x + dx, y + dy);
+                        if sx >= 0 && sy >= 0 && sx < w && sy < h {
+                            m = m.max(a[(sy * w + sx) as usize]);
+                        }
+                    }
+                }
+                let i = ((y * w + x) * 4) as usize;
+                // black stroke under the accent text (premultiplied)
+                let t = ink.pixels()[(y * w + x) as usize];
+                let ta = t.alpha() as u32;
+                let sa = m as u32 * (255 - ta) / 255;
+                out[i] = t.red();
+                out[i + 1] = t.green();
+                out[i + 2] = t.blue();
+                out[i + 3] = (ta + sa).min(255) as u8;
+            }
+        }
+        // placed by its painted edge, the stroke included: 4 px from the top and right
+        let (mut right, mut top) = (0, h);
+        for yy in 0..h {
+            for xx in 0..w {
+                if out[((yy * w + xx) * 4 + 3) as usize] > 0 {
+                    right = right.max(xx);
+                    top = top.min(yy);
+                }
+            }
+        }
+        let x = self.size.0 as i32 - margin - (right + 1);
+        let y = margin - top;
+        let o = &mut self.ov[FPS as usize];
+        o.present(&out, w, h, x, y, 255);
+        o.set_visible(true);
+        if std::env::var_os("ARKVID_HITS").is_some() {
+            log(&format!("fps counter {text} at {x},{y} {w}x{h}"));
+        }
+        self.fps_shown = Some((text, self.size));
+    }
+
     fn place_line(&mut self) {
         const HOLD: f32 = OSD_HOLD;
         const FADE: f32 = OSD_FADE;
@@ -978,6 +1083,7 @@ impl App {
             drag_seek: self.view.drag_seek,
             audio_tracks: self.audio_tracks.len() > 1,
             audio_devs: self.audio_devs.len() > 1,
+            smooth: self.smooth_mode() > 0,
         };
         // While the speed hold runs, the bar shows the held speed but the
         // speed menu keeps its own value.
@@ -1552,11 +1658,132 @@ impl App {
     // ---------------------------------------------------- apply per-video
 
     fn apply_all(&mut self) {
+        self.apply_smooth();
         self.apply_zoom();
         let crop = self.side.crop.clone();
         self.set("video-crop", crop_value(&crop));
         self.apply_hdr();
         self.apply_shaders();
+    }
+
+    /// Smooth motion on or off as this file's setting says.
+    fn apply_smooth(&mut self) {
+        #[cfg(windows)]
+        {
+            let want = self.smooth_mode() > 0 && self.video.is_some();
+            if want && self.smooth.is_none() {
+                let (w, h) = self.size;
+                match smooth_win::Smooth::start(self.mpv.clone().unwrap(), self.hwnd, w, h) {
+                    Ok(sm) => {
+                        self.smooth = Some(sm);
+                        self.set("vo", "libmpv");
+                        log("smooth motion on");
+                    }
+                    Err(e) => {
+                        log(&format!("smooth motion failed: {e}"));
+                        self.side.smooth = false;
+                        self.osd(format!("EZS Smooth Motion failed: {e}"), false);
+                    }
+                }
+            } else if !want {
+                if let Some(sm) = self.smooth.take() {
+                    // mpv takes its own window output back before the render context goes
+                    self.set("vo", "gpu-next");
+                    sm.stop();
+                    self.set("audio-delay", "0");
+                    self.smooth_delay = 0.0;
+                    log("smooth motion off");
+                }
+            }
+        }
+    }
+
+    /// Each tick while smoothing: the output follows the window, and the sound waits as
+    /// long as the picture does.
+    fn smooth_tick(&mut self) {
+        #[cfg(windows)]
+        if let Some(sm) = &self.smooth {
+            let d = sm.latency().as_secs_f64();
+            if (d - self.smooth_delay).abs() > 0.004 {
+                self.smooth_delay = d;
+                self.set("audio-delay", &format!("{d:.3}"));
+            }
+        }
+    }
+
+    /// The folder a file's "only for this folder" setting is kept under: its own folder,
+    /// never a parent (subfolders are separate, the user's call).
+    fn video_folder(&self) -> Option<String> {
+        self.video.as_ref().and_then(|v| v.parent()).map(|d| d.to_string_lossy().to_lowercase())
+    }
+
+    /// EZS Smooth Motion for this file: 0 off, 1 on for it, 2 on for its whole folder.
+    fn smooth_mode(&self) -> u8 {
+        if self.video_folder().is_some_and(|f| self.cfg.smooth_folders.contains(&f)) {
+            2
+        } else {
+            self.side.smooth as u8
+        }
+    }
+
+    /// A choice from the EZS Smooth Motion menu. Turning it on with a built-in graphics
+    /// card asks first (the user's call): it may be too slow for steady frames.
+    fn pick_smooth(&mut self, mode: u8) {
+        if self.video.is_none() || mode > 2 {
+            return;
+        }
+        if mode > 0 && self.smooth_mode() == 0 {
+            #[cfg(windows)]
+            {
+                let (name, integrated) = smooth_win::adapter();
+                let integrated = integrated || std::env::var_os("ARKVID_TEST_IGPU").is_some();
+                if integrated {
+                    log(&format!("smooth motion: built-in graphics ({name}): asking"));
+                    let proxy = self.proxy.clone();
+                    let test = std::env::var("ARKVID_TEST_SMOOTH_ANSWER").ok();
+                    std::thread::spawn(move || {
+                        let yes = match test.as_deref() {
+                            Some(a) => a == "yes",
+                            None => smooth_win::ask_integrated(&name),
+                        };
+                        let _ = proxy.send_event(UserEv::SmoothAnswer(if yes { mode } else { 0 }));
+                    });
+                    return;
+                }
+            }
+        }
+        self.set_smooth(mode);
+    }
+
+    fn set_smooth(&mut self, mode: u8) {
+        let folder = self.video_folder();
+        if let Some(f) = &folder {
+            let had = self.cfg.smooth_folders.contains(f);
+            if mode == 2 && !had {
+                self.cfg.smooth_folders.push(f.clone());
+                self.cfg.save();
+            } else if mode != 2 && had {
+                self.cfg.smooth_folders.retain(|x| x != f);
+                self.cfg.save();
+            }
+        }
+        // the folder's setting lives in the settings file; the file's own is for "Enabled"
+        self.side.smooth = mode == 1;
+        self.apply_smooth();
+        self.save_side();
+        let on = mode > 0;
+        if self.smooth_running() == on {
+            self.osd(["EZS Smooth Motion: off", "EZS Smooth Motion: on", "EZS Smooth Motion: on for this folder"][mode as usize], false);
+        }
+        log(&format!("smooth mode {mode}"));
+        self.pdirty = true;
+    }
+
+    fn smooth_running(&self) -> bool {
+        #[cfg(windows)]
+        return self.smooth.is_some();
+        #[cfg(not(windows))]
+        false
     }
 
     fn apply_hdr(&self) {
@@ -1681,7 +1908,7 @@ impl App {
     /// values, shaders and LUT as apply_shaders, and the HDR fixer.
     fn screen_fx(&mut self) -> export::Effects {
         let c = self.side.color.clone();
-        let mut fx = export::Effects { hdr_fix: self.side.hdr, ..Default::default() };
+        let mut fx = export::Effects { hdr_fix: self.side.hdr, smooth: self.smooth_mode() > 0, ..Default::default() };
         let dir = self.shader_dir.to_string_lossy().replace('\\', "/");
         let (_, mut shaders) = filters::apply(&self.side.filter, &dir);
         if c.on {
@@ -1727,6 +1954,7 @@ impl App {
                 self.pl.now = None;
                 self.video = None;
                 self.side = Sidecar::default();
+                self.apply_smooth();
                 self.side_saved = None;
                 self.ddirty = true;
                 if let Some(w) = &self.window {
@@ -1815,6 +2043,7 @@ impl App {
                 self.toast(if self.side.hdr { "HDR Fixer on" } else { "HDR Fixer off" });
             }
             Act::Mute => self.cmd(&["cycle", "mute"]),
+            Act::Smooth => self.open_menu_over(Act::Smooth, menu::Level::Smooth),
             Act::Audio => self.open_menu_over(Act::Audio, menu::Level::Audio),
             Act::Device => self.open_menu_over(Act::Device, menu::Level::Device),
             Act::Full => self.toggle_fullscreen(),
@@ -2250,6 +2479,8 @@ impl App {
             muted: self.view.mute,
             zoom: ZOOMS.iter().position(|(k, _)| *k == self.side.zoom).unwrap_or(0),
             hdr: self.side.hdr,
+            smooth: self.smooth_mode(),
+            smooth_fps: self.cfg.smooth_fps,
             style: self.bar.style.to_u8(),
             #[cfg(windows)]
             installed: install::is_installed() || install::running_installed(),
@@ -2281,7 +2512,7 @@ impl App {
     fn draw_menu(&mut self, level: menu::Level, hover: Option<Pw>) -> (Vec<u8>, i32, i32, Vec<PHit>) {
         let rows = menu::rows(level, &self.menu_state());
         // output names run long ("Speakers (M-Audio M-Track Solo and Duo)")
-        let width = match level { menu::Level::Speed => 160.0, menu::Level::Device => 360.0, _ => 232.0 };
+        let width = match level { menu::Level::Speed => 160.0, menu::Level::Device => 360.0, menu::Level::Smooth => 280.0, _ => 232.0 };
         // submenus of choices keep a tick column; the main menu has none
         let ticks = level != menu::Level::Main;
         let cut_off = self.ab.0.is_none() || self.ab.1.is_none();
@@ -2578,6 +2809,13 @@ impl App {
             I::Track(i) => self.pick_track(i as usize),
             I::Device(i) => self.pick_device(i as usize),
             I::AudioSub | I::DeviceSub => {}
+            I::Smooth => {}
+            I::SmoothMode(m) => self.pick_smooth(m),
+            I::SmoothFps => {
+                self.cfg.smooth_fps = !self.cfg.smooth_fps;
+                self.cfg.save();
+                log(&format!("fps counter {}", self.cfg.smooth_fps));
+            }
             I::Mute => self.act(Act::Mute, false, 0.0),
             I::Snapshot => self.act(Act::Snap, false, 0.0),
             I::OnTop => self.act(Act::Top, false, 0.0),
@@ -2692,6 +2930,12 @@ impl App {
         let playing = !ids.is_empty() && m.get("idle-active").as_deref() != Some("yes");
         let open = m.get("current-ao").is_some_and(|s| !s.is_empty()) && ids.iter().any(|t| t.1);
         if !playing || open {
+            // Windows' live channel volumes for this session, all near zero: a helper sets
+            // them back (chanvol.rs); the store's copy was repaired at start
+            #[cfg(windows)]
+            if open {
+                chanvol::spawn_live();
+            }
             self.audio_doubt = None;
             if self.audio_lost.take().is_some() && open {
                 log("sound output open again");
@@ -4814,7 +5058,7 @@ impl App {
             Kind::Down(x, y, right) => {
                 self.tip_act = None;
                 // a press anywhere else closes an open menu (its own button toggles it)
-                if !self.menus.is_empty() && !matches!(self.bar.hit(x, y), Some(Act::Audio | Act::Device)) {
+                if !self.menus.is_empty() && !matches!(self.bar.hit(x, y), Some(Act::Audio | Act::Device | Act::Smooth)) {
                     self.close_menu();
                 }
                 if let Some(a) = self.bar.hit(x, y) {
@@ -5553,6 +5797,7 @@ impl ApplicationHandler<UserEv> for App {
             self.ov.push(Overlay::new_popup(hwnd, MENU0 + i));
         }
         self.ov.push(Overlay::new(hwnd, LINE));
+        self.ov.push(Overlay::new(hwnd, FPS));
         for (key, cmd) in MEDIA_KEYS {
             let _ = mpv.command(&["keybind", key, cmd]);
         }
@@ -5615,6 +5860,12 @@ impl ApplicationHandler<UserEv> for App {
             UserEv::Update(update::Outcome::UpToDate, true) => self.osd(format!("ArkVid {} is up to date", env!("CARGO_PKG_VERSION")), false),
             UserEv::Update(..) => {}
             UserEv::InstallAnswer(yes) => self.on_install_answer(yes),
+            UserEv::SmoothAnswer(mode) => {
+                log(&format!("smooth motion warning: {}", if mode > 0 { "go on" } else { "cancel" }));
+                if mode > 0 {
+                    self.set_smooth(mode);
+                }
+            }
             UserEv::FontList(r) => {
                 if let Ok(v) = r {
                     self.gfonts = v;
@@ -5743,6 +5994,10 @@ impl ApplicationHandler<UserEv> for App {
                 }
                 self.close_menu();
                 self.size = (s.width, s.height);
+                #[cfg(windows)]
+                if let Some(sm) = &self.smooth {
+                    sm.resize(s.width, s.height);
+                }
                 self.place_bar(true);
                 self.place_osd();
                 self.pdirty = true;
@@ -5965,6 +6220,7 @@ impl ApplicationHandler<UserEv> for App {
         self.overlay_events();
         self.poll_jobs();
         self.hold_tick();
+        self.smooth_tick();
         self.poll_view();
         let now = Instant::now();
         // the position is saved every 5 s while playing
@@ -6057,6 +6313,7 @@ impl ApplicationHandler<UserEv> for App {
         self.place_tip();
         self.place_osd();
         self.place_line();
+        self.place_fps();
         self.menu_scroll_tick();
         // no "playing, so go forward" check here: frame-step unpauses for one frame, and
         // such a check turned back steps into forward ones. Every way to play calls forward().
@@ -6157,6 +6414,16 @@ impl App {
             #[cfg(target_os = "macos")]
             Some("arkvid-smart-zoom") => mac::test_smart_zoom(self.hwnd),
             Some("arkvid-pip") => self.act(Act::Pip, false, 0.0),
+            // arkvid-smooth: the Smooth motion button; arkvid-smooth-stats logs its counts
+            // arkvid-smooth <0|1|2>: Disabled, Enabled, Enabled only for this folder
+            Some("arkvid-smooth") => self.pick_smooth(a.get(1).and_then(|m| m.parse().ok()).unwrap_or(1)),
+            Some("arkvid-smooth-stats") => {
+                #[cfg(windows)]
+                if let Some(sm) = &self.smooth {
+                    let (m, h, p) = sm.counts();
+                    log(&format!("smooth stats: made {m}, held {h}, shown {p}, latency {:.1} ms", sm.latency().as_secs_f64() * 1000.0));
+                }
+            }
             // arkvid-style: the Bar style panel, as its button opens it
             Some("arkvid-style") => self.act(Act::Style, false, 0.0),
             Some("arkvid-subsearch") => self.search_subs(false),
@@ -6483,6 +6750,14 @@ fn main() {
     }
     // --backup <crashes>: wait as the crash backup; on a crash, become the window
     let mut takeover = None;
+    // --fix-channels <pid>: the live channel repair, in a process of its own (chanvol.rs)
+    #[cfg(windows)]
+    if args.first().map(String::as_str) == Some("--fix-channels") {
+        for l in chanvol::repair_live(args.get(1).and_then(|p| p.parse().ok()).unwrap_or(0)) {
+            println!("{l}");
+        }
+        std::process::exit(0);
+    }
     if args.first().map(String::as_str) == Some("--backup") {
         let n = |i: usize| args.get(i).and_then(|n| n.parse().ok()).unwrap_or(0);
         match backup::run_backup(n(1), n(2)) {
@@ -6519,7 +6794,9 @@ fn main() {
         let range = (args[2] != "all").then(|| (args[2].parse().unwrap_or(0.0), args[3].parse().unwrap_or(0.0)));
         // absolute: the encode runs in a temp folder
         let src = std::path::absolute(&args[1]).unwrap_or_else(|_| PathBuf::from(&args[1]));
-        export::export(src, range, mode, args[5].parse().unwrap_or(100), None, None, tx);
+        // ARKVID_EXPORT_SMOOTH=1: the export with EZS Smooth Motion's frames (a test hook)
+        let fx = std::env::var_os("ARKVID_EXPORT_SMOOTH").map(|_| export::Effects { smooth: true, ..Default::default() });
+        export::export(src, range, mode, args[5].parse().unwrap_or(100), None, fx, tx);
         for m in rx.try_iter() {
             println!("{m:?}");
         }
@@ -6689,6 +6966,11 @@ fn main() {
         audio_lost: None,
         audio_doubt: None,
         audio_aid: 0,
+        #[cfg(windows)]
+        smooth: None,
+        smooth_delay: 0.0,
+        fps_at: None,
+        fps_shown: None,
         held: None,
         side_path: PathBuf::new(),
         side: Sidecar::default(),

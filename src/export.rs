@@ -288,6 +288,93 @@ pub struct Effects {
     pub opts: String,
     /// the HDR fixer: tone-map with peak detection, else clip
     pub hdr_fix: bool,
+    /// Smooth motion: the export gets EZS-Core's made frames, at twice the frame rate
+    pub smooth: bool,
+}
+
+/// Smooth motion for an export (the user's call: generated frames go in when the effects
+/// do). The finished file's picture runs through EZS-Core: every real frame stays, a made
+/// frame goes between each two (the frame before again across a shot change), at twice
+/// the rate. Sound, subtitles, chapters and tags are copied from the finished file.
+#[cfg(windows)]
+fn double_frames(out: &Path, tx: &Sender<Progress>) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let st = probe(out)?;
+    let (w, h) = (st.width, st.height);
+    let fps = if st.fps > 0.0 { st.fps } else { 30.0 };
+    let tmp = out.with_extension(format!("smooth.{}", out.extension().and_then(|e| e.to_str()).unwrap_or("mkv")));
+    let _ = tx.send(Progress::Step("EZS Smooth Motion: making frames".into()));
+    let mut dec = cmd("ffmpeg");
+    dec.args(["-v", "error", "-i"]).arg(out).args(["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "bgra", "-"]);
+    dec.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut dec = dec.spawn().map_err(|e| e.to_string())?;
+    let mut enc_args: Vec<String> = encoders(&st).into_iter().next().unwrap_or_else(|| ["-c:v", "libx264", "-crf", "16"].map(String::from).to_vec());
+    color_args(&st, &mut enc_args);
+    let mut enc = cmd("ffmpeg");
+    enc.args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{w}x{h}"), "-r", &format!("{}", fps * 2.0), "-i", "-", "-i"]).arg(out);
+    enc.args(["-map", "0:v:0", "-map", "1", "-map", "-1:v", "-map_metadata", "1", "-map_chapters", "1", "-c", "copy"]);
+    enc.args(&enc_args);
+    // the encoder's own pixel format when it names one (nvenc: nv12)
+    if !enc_args.iter().any(|a| a == "-pix_fmt") {
+        enc.args(["-pix_fmt", if st.pix_fmt.contains("10") { "yuv420p10le" } else { "yuv420p" }]);
+    }
+    enc.arg(&tmp).stdin(Stdio::piped()).stderr(Stdio::piped());
+    crate::log(&format!("smooth export: {w}x{h} at {} fps, {:?}", fps * 2.0, enc));
+    let mut enc = enc.spawn().map_err(|e| e.to_string())?;
+    let r = (|| -> Result<(u32, u32), String> {
+        let core = ezs_core::Core::new(None).map_err(|e| e.to_string())?;
+        let mut s = ezs_core::Stream::new(&core, w, h, ezs_core::Detail::Auto).map_err(|e| e.to_string())?;
+        let mut input = dec.stdout.take().ok_or("no frames")?;
+        let mut output = std::io::BufWriter::new(enc.stdin.take().ok_or("no encoder")?);
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        let mut before: Vec<u8> = Vec::new();
+        let (mut made, mut held, mut n) = (0u32, 0u32, 0u64);
+        let total = (file_duration(out) * fps).max(1.0);
+        while input.read_exact(&mut frame).is_ok() {
+            if CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(CANCELLED.into());
+            }
+            if let Some(p) = s.push_bgra(&frame).map_err(|e| e.to_string())? {
+                if p.show {
+                    made += 1;
+                    output.write_all(&s.read_made().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                } else {
+                    held += 1;
+                    output.write_all(&before).map_err(|e| e.to_string())?;
+                }
+            }
+            output.write_all(&frame).map_err(|e| e.to_string())?;
+            before.clone_from(&frame);
+            n += 1;
+            if n % 30 == 0 {
+                let _ = tx.send(Progress::Step(format!("EZS Smooth Motion {}%", ((n as f64 / total) * 100.0).min(99.0) as i64)));
+            }
+        }
+        output.flush().map_err(|e| e.to_string())?;
+        Ok((made, held))
+    })();
+    let _ = dec.kill();
+    let _ = dec.wait();
+    let ok = enc.wait().map(|s| s.success()).unwrap_or(false);
+    match r {
+        Ok((made, held)) if ok => {
+            crate::log(&format!("smooth export: {made} made, {held} held at shot changes"));
+            std::fs::rename(&tmp, out).map_err(|e| e.to_string())
+        }
+        Ok(_) => {
+            let mut e = String::new();
+            if let Some(mut s) = enc.stderr.take() {
+                let _ = s.read_to_string(&mut e);
+            }
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("smooth motion encode failed: {}", e.lines().last().unwrap_or("")))
+        }
+        Err(e) => {
+            let _ = enc.kill();
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 /// A copy of an mpv shader with each //!PARAM default set to its value in `opts`.
@@ -1040,6 +1127,13 @@ fn export_inner(src: &Path, range: Option<(f64, f64)>, mode: Mode, scale: u8, to
             let _ = std::fs::remove_file(&out);
         }
         r?;
+        #[cfg(windows)]
+        if fx.as_ref().is_some_and(|f| f.smooth) {
+            if let Err(e) = double_frames(&out, tx) {
+                let _ = std::fs::remove_file(&out);
+                return Err(e);
+            }
+        }
         return Ok(out);
     }
 

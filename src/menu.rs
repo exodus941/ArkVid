@@ -52,6 +52,9 @@ pub enum Item {
     // Audio track and Audio device: an index into State's lists
     AudioSub,
     DeviceSub,
+    Smooth,
+    SmoothMode(u8),
+    SmoothFps,
     Track(u8),
     Device(u8),
 }
@@ -67,6 +70,7 @@ impl Item {
             Item::ZoomSub => Some(Level::Zoom),
             Item::AudioSub => Some(Level::Audio),
             Item::DeviceSub => Some(Level::Device),
+            Item::Smooth => Some(Level::Smooth),
             _ => None,
         }
     }
@@ -80,6 +84,7 @@ impl Item {
             Item::Marker(i) => 400 + i as u16,
             Item::Track(i) => 700 + i as u16,
             Item::Device(i) => 1000 + i as u16,
+            Item::SmoothMode(i) => 1300 + i as u16,
             other => ALL.iter().position(|x| *x == other).unwrap_or(0) as u16,
         }
     }
@@ -92,18 +97,19 @@ impl Item {
             400..=655 => Some(Item::Marker((c - 400) as u8)),
             700..=955 => Some(Item::Track((c - 700) as u8)),
             1000..=1255 => Some(Item::Device((c - 1000) as u8)),
+            1300..=1302 => Some(Item::SmoothMode((c - 1300) as u8)),
             _ => ALL.get(c as usize).copied(),
         }
     }
 }
 
-const ALL: [Item; 35] = [
+const ALL: [Item; 37] = [
     Item::Open, Item::Play, Item::Stop, Item::Prev, Item::Next, Item::LoopSub, Item::SpeedSub,
     Item::Subtitles, Item::Mute, Item::VideoSub, Item::Snapshot, Item::Playlist, Item::Fullscreen,
     Item::StyleSub, Item::Updates, Item::Install, Item::LoopToggle, Item::AbLoop, Item::Cutter,
     Item::ZoomSub, Item::Bars, Item::Hdr, Item::Color, Item::Filters, Item::FitWindow,
     Item::MarkersSub, Item::AddMarker, Item::OnTop, Item::Pip, Item::Delete, Item::DeleteForGood, Item::AbOut, Item::Convert,
-    Item::AudioSub, Item::DeviceSub,
+    Item::AudioSub, Item::DeviceSub, Item::Smooth, Item::SmoothFps,
 ];
 
 /// Which menu a window shows.
@@ -118,6 +124,7 @@ pub enum Level {
     Markers,
     Audio,
     Device,
+    Smooth,
 }
 
 /// A row as drawn: what it does, its label, the text at its right, ticked or not.
@@ -132,6 +139,9 @@ pub struct State {
     pub muted: bool,
     pub zoom: usize,
     pub hdr: bool,
+    /// EZS Smooth Motion: 0 off, 1 this video, 2 this folder
+    pub smooth: u8,
+    pub smooth_fps: bool,
     pub style: u8,
     /// an installed copy exists (or this is it): the first row reinstalls
     pub installed: bool,
@@ -222,6 +232,7 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
             row(Item::Hdr, "HDR Fixer", "H", s.hdr),
             row(Item::Color, "Colour Correction\u{2026}", "G", false),
             row(Item::Filters, "Filters\u{2026}", "V", false),
+            row(Item::Smooth, "EZS Smooth Motion", &format!("{} {SUB}", ["Off", "On", "Folder"][s.smooth.min(2) as usize]), false),
         ],
         Level::Zoom => {
             let mut v: Vec<Row> = Vec::new();
@@ -248,6 +259,13 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
         }
         Level::Audio => s.tracks.iter().enumerate().take(200).map(|(i, (l, on))| row(Item::Track(i as u8), l, "", *on)).collect(),
         Level::Device => s.devices.iter().enumerate().take(200).map(|(i, (l, on))| row(Item::Device(i as u8), l, "", *on)).collect(),
+        Level::Smooth => vec![
+            row(Item::SmoothMode(0), "Disabled", "", s.smooth == 0),
+            row(Item::SmoothMode(1), "Enabled", "", s.smooth == 1),
+            row(Item::SmoothMode(2), "Enabled only for this folder", "", s.smooth == 2),
+            None,
+            row(Item::SmoothFps, "Show FPS counter", "", s.smooth_fps),
+        ],
         Level::Style => vec![
             row(Item::Style(0), "Panel", concat!(ctrl!(), "+B"), s.style == 0),
             row(Item::Style(1), "Glass", "", s.style == 1),

@@ -49,7 +49,7 @@ impl Style {
 pub enum Act {
     Stop, Prev, Play, Next, FPrev, FNext, Loop, PointA, PointB, Cut, Convert,
     Speed, Sub, Zoom, Bars, Hdr, Color, Filter, Snap,
-    Mute, Vol, Seek, Time, Open, Style, List, Full, MarkAdd, Markers, Top, Pip, Back5, Fwd5, Audio, Device,
+    Mute, Vol, Seek, Time, Open, Style, List, Full, MarkAdd, Markers, Top, Pip, Back5, Fwd5, Audio, Device, Smooth,
     Marker(usize),
 }
 
@@ -64,7 +64,7 @@ impl Act {
             Act::Bars => "Smart Black Bar Removal (B)", Act::Hdr => "HDR Fixer (H)",
             Act::Color => "Colour Correction (G)", Act::Filter => "Filters (V)", Act::Snap => "Snapshot (W)",
             Act::Mute => "Mute (M)", Act::Vol => "Volume (Up / Down, wheel)", Act::Seek => "Seek (Left / Right)", Act::MarkAdd => "Add a marker here (K)", Act::Markers => "Markers (Shift+K)",
-            Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time (D)", Act::Style => concat!("Settings and bar style (", ctrl!(), "+B)"), Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Top => "Always on top (T)", Act::Pip => "Picture-in-picture (U)", Act::Back5 => "Back 5 s (Left)", Act::Fwd5 => "Forward 5 s (Right)", Act::Audio => "Audio track (A)", Act::Device => "Audio device", Act::Marker(_) => "Marker",
+            Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time (D)", Act::Style => concat!("Settings and bar style (", ctrl!(), "+B)"), Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Top => "Always on top (T)", Act::Pip => "Picture-in-picture (U)", Act::Back5 => "Back 5 s (Left)", Act::Fwd5 => "Forward 5 s (Right)", Act::Audio => "Audio track (A)", Act::Smooth => "EZS Smooth Motion: 2x frames for this video", Act::Device => "Audio device", Act::Marker(_) => "Marker",
         }
     }
     /// The tooltip: the name, then its shortcut in brackets after a `\u{1F}` mark, which
@@ -121,6 +121,8 @@ pub struct View {
     pub audio_tracks: bool,
     /// the system has more than one audio output: the Audio device button shows
     pub audio_devs: bool,
+    /// Smooth motion is on for this video
+    pub smooth: bool,
 }
 
 impl View {
@@ -158,9 +160,10 @@ const LEFT: &[Item] = &[
     Item::Btn(Act::Loop), Item::Btn(Act::PointA), Item::Btn(Act::PointB), Item::Btn(Act::MarkAdd), Item::Btn(Act::Markers), Item::Btn(Act::Cut), Item::Btn(Act::Convert),
 ];
 const RIGHT: &[Item] = &[
-    Item::Speed, Item::Btn(Act::Audio), Item::Btn(Act::Sub), Item::Btn(Act::Zoom), Item::Btn(Act::Bars), Item::Sep,
-    Item::Btn(Act::Hdr), Item::Btn(Act::Color), Item::Btn(Act::Filter), Item::Btn(Act::Snap), Item::Sep,
-    Item::Btn(Act::Device), Item::Vol, Item::Sep, Item::Btn(Act::Style), Item::Btn(Act::Top), Item::Btn(Act::Pip), Item::Btn(Act::List), Item::Btn(Act::Full),
+    Item::Speed, Item::Btn(Act::Zoom), Item::Btn(Act::Bars), Item::Sep,
+    Item::Btn(Act::Hdr), Item::Btn(Act::Color), Item::Btn(Act::Filter), Item::Btn(Act::Smooth), Item::Btn(Act::Snap), Item::Sep,
+    // the language buttons left of the volume, the output right of it (the user's order)
+    Item::Btn(Act::Sub), Item::Btn(Act::Audio), Item::Vol, Item::Btn(Act::Device), Item::Sep, Item::Btn(Act::Style), Item::Btn(Act::Top), Item::Btn(Act::Pip), Item::Btn(Act::List), Item::Btn(Act::Full),
 ];
 
 pub fn icon_svg(a: Act, alt: bool) -> &'static str {
@@ -173,6 +176,8 @@ pub fn icon_svg(a: Act, alt: bool) -> &'static str {
         // "wave-sine" (audio track) and "device-speaker" (audio device)
         Act::Audio => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12h-2c-.894 0 -1.662 -.857 -1.761 -2c-.296 -3.45 -.749 -6 -2.749 -6s-2.5 3.582 -2.5 8s-.5 8 -2.5 8s-2.452 -2.547 -2.749 -6c-.1 -1.147 -.867 -2 -1.763 -2h-2"/></g>"#,
         Act::Device => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2l0 -14"/><path d="M9 14a3 3 0 1 0 6 0a3 3 0 1 0 -6 0"/><path d="M12 7l0 .01"/></g>"#,
+        // "ease-in-out-control-points" (the user's pick)
+        Act::Smooth => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 20a2 2 0 1 0 4 0a2 2 0 0 0 -4 0z"/><path d="M17 20h-2"/><path d="M7 4a2 2 0 1 1 -4 0a2 2 0 0 1 4 0z"/><path d="M7 4h2"/><path d="M14 4h-2"/><path d="M12 20h-2"/><path d="M3 20c8 0 10 -16 18 -16"/></g>"#,
         Act::Back5 => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 7l-5 5l5 5"/><path d="M17 7l-5 5l5 5"/></g>"#,
         Act::Fwd5 => r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7l5 5l-5 5"/><path d="M13 7l5 5l-5 5"/></g>"#,
         Act::Top if alt => r#"<path d="M16 3a1 1 0 0 1 .117 1.993l-.117 .007v4.764l1.894 3.789a1 1 0 0 1 .1 .331l.006 .116v2a1 1 0 0 1 -.883 .993l-.117 .007h-4v4a1 1 0 0 1 -1.993 .117l-.007 -.117v-4h-4a1 1 0 0 1 -.993 -.883l-.007 -.117v-2a1 1 0 0 1 .06 -.34l.046 -.107l1.894 -3.791v-4.762a1 1 0 0 1 -.117 -1.993l.117 -.007h8z" fill="C"/>"#,
@@ -379,6 +384,8 @@ impl Bar {
         let right: Vec<&Item> = right.iter().filter(|it| match it {
             Item::Btn(Act::Audio) => v.audio_tracks,
             Item::Btn(Act::Device) => v.audio_devs,
+            // Smooth motion runs on Windows' Direct3D 11 (EZS-Core); the Mac port is open
+            Item::Btn(Act::Smooth) => cfg!(windows),
             _ => true,
         }).collect();
         let t = self.time_text(v);
@@ -394,7 +401,7 @@ impl Bar {
         // a narrow window: the audio buttons give way (device first), so nothing overlaps;
         // the right-click menu still has both
         let mut right = right;
-        for drop in [Act::Device, Act::Audio] {
+        for drop in [Act::Device, Act::Audio, Act::Smooth] {
             if left_end + gap + 8.0 * s + width_of(&right, self) + pad <= w {
                 break;
             }
@@ -594,6 +601,7 @@ impl Bar {
             Act::Bars => v.crop,
             Act::Color => v.color,
             Act::Filter => v.filter,
+            Act::Smooth => v.smooth,
             Act::Sub => v.subs,
             Act::List => v.list,
             Act::Top => v.top,
@@ -712,7 +720,7 @@ mod icon_tests {
     #[test]
     fn every_icon_draws() {
         let mut icons = Icons::new();
-        let acts = [Act::Stop, Act::Prev, Act::Play, Act::Next, Act::FPrev, Act::FNext, Act::Loop, Act::PointA, Act::PointB, Act::Cut, Act::Convert, Act::Sub, Act::Zoom, Act::Bars, Act::Hdr, Act::Color, Act::Filter, Act::Snap, Act::Mute, Act::Open, Act::Style, Act::List, Act::Full, Act::MarkAdd, Act::Markers, Act::Top, Act::Pip, Act::Back5, Act::Fwd5, Act::Audio, Act::Device];
+        let acts = [Act::Stop, Act::Prev, Act::Play, Act::Next, Act::FPrev, Act::FNext, Act::Loop, Act::PointA, Act::PointB, Act::Cut, Act::Convert, Act::Sub, Act::Zoom, Act::Bars, Act::Hdr, Act::Color, Act::Filter, Act::Snap, Act::Mute, Act::Open, Act::Style, Act::List, Act::Full, Act::MarkAdd, Act::Markers, Act::Top, Act::Pip, Act::Back5, Act::Fwd5, Act::Audio, Act::Device, Act::Smooth];
         for a in acts {
             for alt in [false, true] {
                 let mut pm = Pixmap::new(32, 32).unwrap();

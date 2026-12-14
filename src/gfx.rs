@@ -85,12 +85,15 @@ pub enum Face {
     Ui,
     Medium,
     Mono,
+    /// Rajdhani SemiBold: the FPS counter (the user's pick)
+    Counter,
 }
 
 pub struct Fonts {
     ui: fontdue::Font,
     medium: fontdue::Font,
     mono: fontdue::Font,
+    counter: fontdue::Font,
     cache: HashMap<(char, u32, Face), (fontdue::Metrics, Vec<u8>)>,
 }
 
@@ -101,6 +104,7 @@ impl Fonts {
             ui: load(include_bytes!("../assets/fonts/Geist-Regular.ttf")),
             medium: load(include_bytes!("../assets/fonts/Geist-Medium.ttf")),
             mono: load(include_bytes!("../assets/fonts/GeistMono-Regular.ttf")),
+            counter: load(include_bytes!("../assets/fonts/Rajdhani-SemiBold.ttf")),
             cache: HashMap::new(),
         }
     }
@@ -110,6 +114,7 @@ impl Fonts {
             Face::Ui => &self.ui,
             Face::Medium => &self.medium,
             Face::Mono => &self.mono,
+            Face::Counter => &self.counter,
         }
     }
 
