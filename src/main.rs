@@ -337,6 +337,8 @@ const LINE_ALPHA: f32 = 0.66;
 /// The OSD shows a message at full strength for OSD_HOLD, fading in and out over
 /// OSD_FADE: gone OSD_HOLD + OSD_FADE after it appears. Hold 1.25 s (the user's choice,
 /// 2026-12-06; it was 1.5 s).
+/// Scrub seeks a second at most, while the seek handle is dragged.
+const SCRUB_RATE: f64 = 24.0;
 const OSD_HOLD: f32 = 1.25;
 const OSD_FADE: f32 = 0.25;
 /// The seek line's fade in and out, in seconds (smoothstep).
@@ -500,6 +502,10 @@ struct App {
     drop_at: Option<Instant>,
     /// a seek-bar drag silenced the sound: the release brings it back
     scrub_play: bool,
+    /// scrubbing: when the last seek went out, and a newer spot waiting for its turn
+    /// (SCRUB_RATE a second at most; the tick sends the waiting one)
+    scrub_sent: Option<Instant>,
+    scrub_wait: Option<f64>,
     /// The user's presets when the Filters panel opened: a changed value box offers
     /// undo to them.
     filter_snap: Vec<filters::Preset>,
@@ -905,7 +911,29 @@ impl App {
 
     // ---------------------------------------------------------------- state
 
+    /// A scrub seek, at most SCRUB_RATE a second (the user's 24, to spare the CPU); a spot
+    /// that comes too soon waits, and the tick sends the newest one. Exact: a keyframe seek
+    /// between two keyframes landed on the one before or the one after, by where playback
+    /// was, and a slow drag flickered between them (8 backward jumps in 39 one-pixel steps).
+    fn scrub_seek(&mut self, t: f64) {
+        if self.scrub_sent.is_some_and(|s| s.elapsed() < Duration::from_secs_f64(1.0 / SCRUB_RATE)) {
+            self.scrub_wait = Some(t);
+            return;
+        }
+        self.scrub_wait = None;
+        self.scrub_sent = Some(Instant::now());
+        log(&format!("scrub seek {t:.3}"));
+        self.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
+    }
+
     fn poll_view(&mut self) {
+        if let Some(t) = self.scrub_wait {
+            if self.view.drag_seek.is_some() {
+                self.scrub_seek(t);
+            } else {
+                self.scrub_wait = None;
+            }
+        }
         self.hold_video();
         if self.audio_doubt.is_some_and(|t| t.elapsed() >= AUDIO_DOUBT) {
             self.check_sound();
@@ -1837,7 +1865,7 @@ impl App {
                     return;
                 }
                 self.view.drag_seek = Some(t);
-                self.cmd(&["seek", &format!("{t:.3}"), "absolute+keyframes"]);
+                self.scrub_seek(t);
             }
             Act::Marker(i) => {
                 if right {
@@ -6580,6 +6608,8 @@ fn main() {
         filter_saved_at: None,
         drop_at: None,
         scrub_play: false,
+        scrub_sent: None,
+        scrub_wait: None,
         filter_snap: Vec::new(),
         applied: std::collections::HashMap::new(),
         render_q: None,

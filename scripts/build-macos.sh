@@ -49,6 +49,8 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/ArkVid.icns"
 # export is unavailable while the app runs
 MINOS=$(for f in "$APP"/Contents/Frameworks/*.dylib "$APP"/Contents/MacOS/*; do [ "${f##*/}" = libMoltenVK.dylib ] && continue; vtool -show-build "$f" 2>/dev/null | awk '/minos/{print $2}'; done | sort -V | tail -1)
 echo "needs macOS $MINOS or later, $(uname -m)"
+# CLAUDE.md macOS: the app runs on macOS 11; a bundled binary built for a newer one breaks that
+[ "$(printf '%s\n' 11.0 "$MINOS" | sort -V | tail -1)" = 11.0 ] || { echo "refused: a bundled binary needs macOS $MINOS; build it for 11.0" >&2; exit 1; }
 
 exts() { tr -d '\r' < src/playlist.rs | grep "pub const $1" | grep -o '"[a-z0-9]*"' | tr -d '"'; }
 doc_type() { # name exts...
