@@ -502,6 +502,8 @@ struct App {
     drop_at: Option<Instant>,
     /// a seek-bar drag silenced the sound: the release brings it back
     scrub_play: bool,
+    /// a seek-bar drag paused a playing video: the release plays it again
+    scrub_resume: bool,
     /// scrubbing: when the last seek went out, and a newer spot waiting for its turn
     /// (SCRUB_RATE a second at most; the tick sends the waiting one)
     scrub_sent: Option<Instant>,
@@ -1857,6 +1859,12 @@ impl App {
                 if self.view.drag_seek.is_none() && !self.scrub_play {
                     self.scrub_play = true;
                     self.cmd(&["af", "add", "@arkscrub:lavfi=[volume=0]"]);
+                    // playback holds still while the handle is held, so the release plays
+                    // from the spot it was dragged to (the user's call)
+                    if !self.view.paused {
+                        self.scrub_resume = true;
+                        self.set("pause", "yes");
+                    }
                 }
                 // a resting cursor sends the same spot again; a keyframe seek lands on the
                 // keyframe in the jump's direction, which flips with where playback is: the
@@ -4822,11 +4830,15 @@ impl App {
             Kind::Up(x, _) => {
                 if self.drag == Some(Act::Seek) && self.view.drag_seek.is_some() {
                     let t = self.bar.seek_snap(x, self.view.dur, &self.snap_marks());
+                    self.scrub_wait = None;
                     self.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
                     self.view.drag_seek = None;
                 }
                 if std::mem::take(&mut self.scrub_play) {
                     self.cmd(&["af", "remove", "@arkscrub"]);
+                }
+                if std::mem::take(&mut self.scrub_resume) {
+                    self.set("pause", "no");
                 }
                 self.drag = None;
             }
@@ -6608,6 +6620,7 @@ fn main() {
         filter_saved_at: None,
         drop_at: None,
         scrub_play: false,
+        scrub_resume: false,
         scrub_sent: None,
         scrub_wait: None,
         filter_snap: Vec::new(),
