@@ -1,6 +1,9 @@
 #!/bin/bash
-# Adds the Mac files to the release Windows published (tools/publish.ps1 makes it).
-# Run after scripts/build-macos.sh, from the same commit Windows published from.
+# Adds the Mac files to the release Windows published (tools/publish.ps1 makes it), from
+# that commit or any later one. When the Mac build holds new features or fixes that Windows
+# will also get, Cargo.toml carries the next version and this script creates that release
+# itself, one ahead of Windows; the Windows release stays until publish.ps1 catches up to the
+# same version (CLAUDE.md Releases).
 #   1. a patch from every archived published app to this one, each checked by applying it
 #   2. pushes the patches to the `patches` branch; uploads the zip, the DMG and the patch list to v<version>
 #   3. downloads them back and compares SHA-256
@@ -17,7 +20,12 @@ BIN=$APP/Contents/MacOS/ArkVid
 got=$(plutil -extract CFBundleVersion raw "$APP/Contents/Info.plist")
 [ "$got" = "$VER" ] || { echo "refused: the built app is $got, Cargo.toml says $VER" >&2; exit 1; }
 [ ! -e "$ARCH/$VER" ] || { echo "refused: $VER is archived already (published)" >&2; exit 1; }
-gh release view "v$VER" -R $REPO >/dev/null || { echo "refused: no v$VER release yet; Windows publishes first" >&2; exit 1; }
+if gh release view "v$VER" -R $REPO >/dev/null 2>&1; then AHEAD=0; else
+  # one ahead of Windows: only the next version after the newest release
+  newest=$(gh release list -R $REPO --limit 1 --json tagName --jq '.[0].tagName' | sed 's/^v//')
+  [ "$(printf '%s\n' "$newest" "$VER" | sort -V | tail -1)" = "$VER" ] && [ "$newest" != "$VER" ] || { echo "refused: $VER is not newer than the newest release $newest" >&2; exit 1; }
+  AHEAD=1
+fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/arkvid-macrel.XXXXXX")
 assets=("$DIST/ArkVid-macOS.zip" "$DIST/ArkVid-$VER-macOS.dmg")
@@ -31,9 +39,6 @@ for old in "$ARCH"/*/ArkVid.app; do
   diff -r "$WORK/check-$from.app" "$APP" >/dev/null || { echo "refused: the patch from $from does not remake the app" >&2; exit 1; }
   echo "patch from $from: $(stat -f%z "$p") bytes"
   patches+=("$p")
-  # 0.9.9 and older read the patch only from the release itself (a 0.9.8 app took
-  # the full download of 1.0.0 when only the 0.9.9 patch was there)
-  [ "$(printf '%s\n' "$from" 0.9.9 | sort -V | tail -1)" = "0.9.9" ] && assets+=("$p")
 done
 
 # the patches go in the public repo's `patches` branch (publish.ps1 makes it); the
@@ -52,7 +57,12 @@ if [ ${#patches[@]} -gt 0 ]; then
   (cd "$WORK/pb" && git add -A && git -c user.name=exodus941 -c user.email=100357602+exodus941@users.noreply.github.com commit -q -m "Mac patches to $VER" && git push -q origin patches)
 fi
 
-gh release upload "v$VER" "${assets[@]}" -R $REPO --clobber
+if [ $AHEAD = 1 ]; then
+  # the Windows release stays: Windows copies read their exe from it until Windows catches up
+  gh release create "v$VER" "${assets[@]}" -R $REPO --title "ArkVid $VER" --notes-file "$HERE/tools/release-notes.md"
+else
+  gh release upload "v$VER" "${assets[@]}" -R $REPO --clobber
+fi
 mkdir -p "$WORK/dl"
 for a in "${assets[@]}"; do
   n=$(basename "$a")

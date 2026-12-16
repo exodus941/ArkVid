@@ -23,6 +23,9 @@ pub enum Pw {
     SubOff,
     SubTrack(i64),
     SubSearch,
+    /// the user's own search words, and the button beside them
+    SubQuery,
+    SubQueryGo,
     /// subtitle sync: 50 ms earlier / later
     SubSyncMinus,
     SubSyncPlus,
@@ -940,6 +943,28 @@ impl<'a> Ui<'a> {
         self.y += self.d(CONTROL_H + GAP);
         self.tail = self.d(GAP);
         r
+    }
+
+    /// A search field with a square search button at its right. `hint` shows while the
+    /// field is empty.
+    pub fn search_row(&mut self, field: Pw, go: Pw, value: &str, hint: &str, editing: Option<&str>) {
+        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
+        let h = self.d(CONTROL_H);
+        let r = rect(x0, y, x1 - x0 - h - self.d(GAP), h);
+        self.value_box(field, r, value, "", editing, false);
+        if editing.unwrap_or(value).is_empty() {
+            let x = r.left() + self.d(INSET) + if editing.is_some() { self.d(4.0) } else { 0.0 };
+            self.text(hint, 13.0, Face::Ui, x, y + self.d(21.0), S500);
+        }
+        let b = rect(x1 - h, y, h, h);
+        self.hits.push(PHit { w: go, r: b, slide: None });
+        let hot = self.hot(go);
+        if let Some(pm) = self.pm.as_mut() {
+            rrect(pm, b, self.s * 6.0, &paint(mix(PANEL2, S600, hot), 1.0));
+            self.icons.draw(pm, SEARCH_ICON, S100, self.s * 14.0, b.left() + h / 2.0, y + h / 2.0);
+        }
+        self.y += h + self.d(GAP);
+        self.tail = self.d(GAP);
     }
 
     /// The colour swatch and its hex field.

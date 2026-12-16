@@ -290,14 +290,44 @@ pub struct Effects {
     pub hdr_fix: bool,
     /// Smooth motion: the export gets EZS-Core's made frames, at twice the frame rate
     pub smooth: bool,
+    /// the Mac: the made frames come from Apple's frame interpolation, not EZS-Core
+    pub smooth_apple: bool,
+}
+
+/// The frame maker an export uses: push a frame, get whether a made frame goes before it
+/// (Some(true) made, Some(false) held at a shot change, None the first frame).
+#[cfg(any(windows, target_os = "macos"))]
+enum Doubler {
+    Ezs(ezs_core::Stream),
+    #[cfg(target_os = "macos")]
+    Apple(crate::apple_fi::AppleFi),
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl Doubler {
+    fn push(&mut self, frame: &[u8]) -> Result<Option<bool>, String> {
+        match self {
+            Doubler::Ezs(s) => Ok(s.push_bgra(frame).map_err(|e| e.to_string())?.map(|p| p.show)),
+            #[cfg(target_os = "macos")]
+            Doubler::Apple(a) => a.push_bgra(frame),
+        }
+    }
+
+    fn read_made(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Doubler::Ezs(s) => s.read_made().map_err(|e| e.to_string()),
+            #[cfg(target_os = "macos")]
+            Doubler::Apple(a) => a.read_made(),
+        }
+    }
 }
 
 /// Smooth motion for an export (the user's call: generated frames go in when the effects
 /// do). The finished file's picture runs through EZS-Core: every real frame stays, a made
 /// frame goes between each two (the frame before again across a shot change), at twice
 /// the rate. Sound, subtitles, chapters and tags are copied from the finished file.
-#[cfg(windows)]
-fn double_frames(out: &Path, tx: &Sender<Progress>) -> Result<(), String> {
+#[cfg(any(windows, target_os = "macos"))]
+fn double_frames(out: &Path, tx: &Sender<Progress>, apple: bool) -> Result<(), String> {
     use std::io::{Read, Write};
     let st = probe(out)?;
     let (w, h) = (st.width, st.height);
@@ -322,8 +352,22 @@ fn double_frames(out: &Path, tx: &Sender<Progress>) -> Result<(), String> {
     crate::log(&format!("smooth export: {w}x{h} at {} fps, {:?}", fps * 2.0, enc));
     let mut enc = enc.spawn().map_err(|e| e.to_string())?;
     let r = (|| -> Result<(u32, u32), String> {
-        let core = ezs_core::Core::new(None).map_err(|e| e.to_string())?;
-        let mut s = ezs_core::Stream::new(&core, w, h, ezs_core::Detail::Auto).map_err(|e| e.to_string())?;
+        // EZS-Core's Core lives as long as its Stream, as before the Mac port
+        let _core: Option<ezs_core::Core>;
+        let mut s = if apple {
+            #[cfg(target_os = "macos")]
+            {
+                let dev = objc2_metal::MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+                Doubler::Apple(crate::apple_fi::AppleFi::new(&dev, w, h)?)
+            }
+            #[cfg(not(target_os = "macos"))]
+            unreachable!()
+        } else {
+            let core = ezs_core::Core::new(None).map_err(|e| e.to_string())?;
+            let st = ezs_core::Stream::new(&core, w, h, ezs_core::Detail::Auto).map_err(|e| e.to_string())?;
+            _core = Some(core);
+            Doubler::Ezs(st)
+        };
         let mut input = dec.stdout.take().ok_or("no frames")?;
         let mut output = std::io::BufWriter::new(enc.stdin.take().ok_or("no encoder")?);
         let mut frame = vec![0u8; (w * h * 4) as usize];
@@ -334,10 +378,10 @@ fn double_frames(out: &Path, tx: &Sender<Progress>) -> Result<(), String> {
             if CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(CANCELLED.into());
             }
-            if let Some(p) = s.push_bgra(&frame).map_err(|e| e.to_string())? {
-                if p.show {
+            if let Some(show) = s.push(&frame)? {
+                if show {
                     made += 1;
-                    output.write_all(&s.read_made().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                    output.write_all(&s.read_made()?).map_err(|e| e.to_string())?;
                 } else {
                     held += 1;
                     output.write_all(&before).map_err(|e| e.to_string())?;
@@ -1127,9 +1171,9 @@ fn export_inner(src: &Path, range: Option<(f64, f64)>, mode: Mode, scale: u8, to
             let _ = std::fs::remove_file(&out);
         }
         r?;
-        #[cfg(windows)]
-        if fx.as_ref().is_some_and(|f| f.smooth) {
-            if let Err(e) = double_frames(&out, tx) {
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(f) = fx.as_ref().filter(|f| f.smooth) {
+            if let Err(e) = double_frames(&out, tx, f.smooth_apple) {
                 let _ = std::fs::remove_file(&out);
                 return Err(e);
             }

@@ -384,8 +384,6 @@ impl Bar {
         let right: Vec<&Item> = right.iter().filter(|it| match it {
             Item::Btn(Act::Audio) => v.audio_tracks,
             Item::Btn(Act::Device) => v.audio_devs,
-            // Smooth motion runs on Windows' Direct3D 11 (EZS-Core); the Mac port is open
-            Item::Btn(Act::Smooth) => cfg!(windows),
             _ => true,
         }).collect();
         let t = self.time_text(v);

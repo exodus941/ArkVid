@@ -55,6 +55,8 @@ pub enum Item {
     Smooth,
     SmoothMode(u8),
     SmoothFps,
+    /// the Mac's smooth motion engine: 0 EZS-Core, 1 Apple frame interpolation
+    SmoothEngine(u8),
     Track(u8),
     Device(u8),
 }
@@ -85,6 +87,7 @@ impl Item {
             Item::Track(i) => 700 + i as u16,
             Item::Device(i) => 1000 + i as u16,
             Item::SmoothMode(i) => 1300 + i as u16,
+            Item::SmoothEngine(i) => 1303 + i as u16,
             other => ALL.iter().position(|x| *x == other).unwrap_or(0) as u16,
         }
     }
@@ -98,6 +101,7 @@ impl Item {
             700..=955 => Some(Item::Track((c - 700) as u8)),
             1000..=1255 => Some(Item::Device((c - 1000) as u8)),
             1300..=1302 => Some(Item::SmoothMode((c - 1300) as u8)),
+            1303..=1304 => Some(Item::SmoothEngine((c - 1303) as u8)),
             _ => ALL.get(c as usize).copied(),
         }
     }
@@ -142,6 +146,8 @@ pub struct State {
     /// EZS Smooth Motion: 0 off, 1 this video, 2 this folder
     pub smooth: u8,
     pub smooth_fps: bool,
+    /// the Mac's engine (0 EZS-Core, 1 Apple) and whether Apple's exists; None: no choice
+    pub smooth_engine: Option<(u8, bool)>,
     pub style: u8,
     /// an installed copy exists (or this is it): the first row reinstalls
     pub installed: bool,
@@ -259,13 +265,23 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
         }
         Level::Audio => s.tracks.iter().enumerate().take(200).map(|(i, (l, on))| row(Item::Track(i as u8), l, "", *on)).collect(),
         Level::Device => s.devices.iter().enumerate().take(200).map(|(i, (l, on))| row(Item::Device(i as u8), l, "", *on)).collect(),
-        Level::Smooth => vec![
-            row(Item::SmoothMode(0), "Disabled", "", s.smooth == 0),
-            row(Item::SmoothMode(1), "Enabled", "E", s.smooth == 1),
-            row(Item::SmoothMode(2), "Enabled only for this folder", "", s.smooth == 2),
-            None,
-            row(Item::SmoothFps, "Show FPS counter", "", s.smooth_fps),
-        ],
+        Level::Smooth => {
+            let mut v = vec![
+                row(Item::SmoothMode(0), "Disabled", "", s.smooth == 0),
+                row(Item::SmoothMode(1), "Enabled", "E", s.smooth == 1),
+                row(Item::SmoothMode(2), "Enabled only for this folder", "", s.smooth == 2),
+                None,
+                row(Item::SmoothFps, "Show FPS counter", "", s.smooth_fps),
+            ];
+            // the Mac: the engine (Apple's exists only on macOS); main.rs greys Apple's row
+            // where the system lacks it
+            if let Some((e, _)) = s.smooth_engine {
+                v.push(None);
+                v.push(row(Item::SmoothEngine(0), "EZS-Core", "", e == 0));
+                v.push(row(Item::SmoothEngine(1), "Apple frame interpolation", "", e == 1));
+            }
+            v
+        }
         Level::Style => vec![
             row(Item::Style(0), "Panel", concat!(ctrl!(), "+B"), s.style == 0),
             row(Item::Style(1), "Glass", "", s.style == 1),

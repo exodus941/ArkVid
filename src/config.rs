@@ -30,6 +30,8 @@ pub struct Config {
     pub smooth_folders: Vec<String>,
     /// the FPS counter in the upper right (EZS Smooth Motion menu)
     pub smooth_fps: bool,
+    /// the Mac's smooth motion engine: "ezs" (EZS-Core, the default) or "apple"
+    pub smooth_engine: String,
     /// the picture-in-picture window: x, y, width, height in screen pixels
     pub pip_rect: Option<(i32, i32, u32, u32)>,
     pub resume_playback: bool,
@@ -70,6 +72,7 @@ impl Default for Config {
             audio_device: String::new(),
             smooth_folders: Vec::new(),
             smooth_fps: false,
+            smooth_engine: "ezs".into(),
             pip_rect: None,
             resume_playback: true,
             show_remaining: false,
@@ -314,6 +317,7 @@ impl Config {
             "always_on_top" => self.always_on_top = b(v),
             "audio_device" => self.audio_device = v.trim().to_string(),
             "smooth_fps" => self.smooth_fps = b(v),
+            "smooth_engine" => self.smooth_engine = if v.trim() == "apple" { "apple" } else { "ezs" }.into(),
             "smooth_folders" => self.smooth_folders = v.split('|').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect(),
             "pip_rect" => {
                 let n: Vec<i64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -394,7 +398,7 @@ impl Config {
              smooth_folders = {}\n\
              ; the FPS counter in the upper right: 0 off, 1 on\n\
              smooth_fps = {}\n\
-             ; the picture-in-picture window: x, y, width, height (empty: a third of the screen)\n\
+             {}; the picture-in-picture window: x, y, width, height (empty: a third of the screen)\n\
              pip_rect = {}\n\
              ; reopen each video where it was left (playlist drawer: Resume)\n\
              resume_playback = {}\n\
@@ -423,6 +427,12 @@ impl Config {
             self.audio_device,
             self.smooth_folders.join("|"),
             self.smooth_fps as u8,
+            // the engine choice exists only on the Mac; Windows' file stays as it was
+            if cfg!(target_os = "macos") {
+                format!("; macOS: the smooth motion engine: ezs (EZS-Core) or apple (Apple frame interpolation)\nsmooth_engine = {}\n", self.smooth_engine)
+            } else {
+                String::new()
+            },
             self.pip_rect.map(|(x, y, w, h)| format!("{x},{y},{w},{h}")).unwrap_or_default(),
             self.resume_playback as u8,
             self.show_remaining as u8,

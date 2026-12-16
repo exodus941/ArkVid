@@ -6,7 +6,7 @@
 //! it each display refresh whether to draw, and it says yes after mpv's update callback.
 
 use std::ffi::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use objc2::{
     class, ffi, msg_send,
@@ -133,6 +133,92 @@ unsafe extern "C" fn proc_address(_: *mut c_void, name: *const c_char) -> *mut c
 
 unsafe extern "C" fn on_update(_: *mut c_void) {
     DIRTY.store(true, Ordering::Release);
+    if EXTERNAL.load(Ordering::Acquire) {
+        let w = WAKE.load(Ordering::Acquire);
+        if w != 0 {
+            let f: fn() = std::mem::transmute(w);
+            f();
+        }
+    }
+}
+
+/// Smooth motion draws the frames (smooth_mac.rs): the layer and the spare drawer stand
+/// down, and mpv's update callback calls `WAKE`.
+static EXTERNAL: AtomicBool = AtomicBool::new(false);
+static WAKE: AtomicUsize = AtomicUsize::new(0);
+/// the plain view that holds the layer, for views that go just above it
+static VIEW: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
+
+/// The video view (an NSView), 0 before `attach`.
+pub fn video_view() -> isize {
+    VIEW.load(Ordering::Acquire) as isize
+}
+
+/// Hand drawing to another renderer (on) or take it back (off: the layer draws the
+/// current frame at once). `wake` runs on mpv's thread on each update callback.
+pub fn set_external(on: bool, wake: Option<fn()>) {
+    WAKE.store(wake.map(|f| f as usize).unwrap_or(0), Ordering::Release);
+    EXTERNAL.store(on, Ordering::Release);
+    if !on {
+        DIRTY.store(true, Ordering::Release);
+        UNSHOWN.store(true, Ordering::Release);
+    }
+}
+
+/// Run `f` with the render context's CGL context locked and current; None before
+/// `attach` or after `free`. Inside, `update`, `render_fbo` and `report_swap` drive mpv.
+pub fn locked<R>(f: impl FnOnce(Cgl) -> R) -> Option<R> {
+    if RCTX.load(Ordering::Acquire).is_null() {
+        return None;
+    }
+    let ctx = CTX.load(Ordering::Acquire);
+    unsafe {
+        CGLLockContext(ctx);
+        CGLSetCurrentContext(ctx);
+        let r = f(ctx);
+        CGLSetCurrentContext(std::ptr::null_mut());
+        CGLUnlockContext(ctx);
+        Some(r)
+    }
+}
+
+/// mpv_render_context_update: bit 1 is a new frame. Call inside `locked`.
+pub unsafe fn update() -> u64 {
+    let r = RCTX.load(Ordering::Acquire);
+    #[allow(static_mut_refs)]
+    match (r.is_null(), API.as_ref()) {
+        (false, Some(api)) => {
+            DIRTY.store(false, Ordering::Release);
+            (api.update)(r)
+        }
+        _ => 0,
+    }
+}
+
+/// Render the current frame into `fbo` (`w` x `h`), flipped when `flip`, then glFlush.
+/// Call inside `locked`.
+pub unsafe fn render_fbo(fbo: u32, w: i32, h: i32, flip: bool) {
+    let r = RCTX.load(Ordering::Acquire);
+    #[allow(static_mut_refs)]
+    let (false, Some(api)) = (r.is_null(), API.as_ref()) else { return };
+    let mut f = Fbo { fbo: fbo as c_int, w, h, internal_format: 0 };
+    let mut fl: c_int = flip as c_int;
+    let mut ps = [
+        Param { kind: 3, data: &mut f as *mut Fbo as *mut c_void },
+        Param { kind: 4, data: &mut fl as *mut c_int as *mut c_void },
+        Param { kind: 0, data: std::ptr::null_mut() },
+    ];
+    (api.render)(r, ps.as_mut_ptr());
+    glFlush();
+}
+
+/// mpv_render_context_report_swap. Call inside `locked`.
+pub unsafe fn report_swap() {
+    let r = RCTX.load(Ordering::Acquire);
+    #[allow(static_mut_refs)]
+    if let (false, Some(api)) = (r.is_null(), API.as_ref()) {
+        (api.swap)(r);
+    }
 }
 
 unsafe extern "C-unwind" fn copy_pix(_this: *mut AnyObject, _: Sel, _mask: u32) -> Cgl {
@@ -145,6 +231,9 @@ unsafe extern "C-unwind" fn can_draw(this: *mut AnyObject, _: Sel, _ctx: Cgl, _p
     let b: NSRect = msg_send![this, bounds];
     let s: f64 = msg_send![this, contentsScale];
     let size = (((b.size.width * s) as u64) << 32) | (b.size.height * s) as u64;
+    if EXTERNAL.load(Ordering::Acquire) {
+        return Bool::NO;
+    }
     Bool::new(DIRTY.load(Ordering::Acquire) || UNSHOWN.load(Ordering::Acquire) || size != DRAWN.load(Ordering::Relaxed))
 }
 unsafe extern "C-unwind" fn draw(_this: *mut AnyObject, _: Sel, ctx: Cgl, _pix: Cgl, _t: f64, _ts: *const c_void) {
@@ -194,6 +283,10 @@ fn spare_drawer() {
                 continue;
             }
             let dump = DUMP.lock().unwrap().take();
+            // smooth motion renders every frame itself; only a dump comes here then
+            if dump.is_none() && EXTERNAL.load(Ordering::Acquire) {
+                continue;
+            }
             if dump.is_none() && (!DIRTY.load(Ordering::Acquire) || now_ms().saturating_sub(LAST_DRAW.load(Ordering::Relaxed)) < 50) {
                 continue;
             }
@@ -352,6 +445,7 @@ pub fn attach(mpv: &crate::mpv::Mpv, parent: isize) -> Result<(), String> {
         let nil: *mut AnyObject = std::ptr::null_mut();
         let _: () = msg_send![parent, addSubview: view, positioned: -1isize, relativeTo: nil]; // below all
         LAYER.store(layer, Ordering::Release);
+        VIEW.store(view, Ordering::Release);
         let win: *mut AnyObject = msg_send![parent, window];
         if !win.is_null() {
             let s: f64 = msg_send![win, backingScaleFactor];

@@ -84,6 +84,12 @@ struct Shared {
     /// pictures shown, made and real
     presents: AtomicU32,
     stop: Mutex<bool>,
+    /// frames mpv announced (the update callback)
+    rings: AtomicU32,
+    /// why the thread ended or cannot show pictures (`failure`)
+    error: Mutex<Option<String>>,
+    /// test hook (pipe arkvid-smooth-break): 1 an error, 2 a hang
+    test_break: AtomicU32,
 }
 
 pub struct Smooth {
@@ -94,6 +100,7 @@ pub struct Smooth {
 
 unsafe extern "C" fn on_update(p: *mut c_void) {
     let s = &*(p as *const Shared);
+    s.rings.fetch_add(1, Ordering::Relaxed);
     *s.rang.lock().unwrap() = true;
     s.cv.notify_one();
 }
@@ -193,15 +200,21 @@ impl Smooth {
             held: AtomicU32::new(0),
             presents: AtomicU32::new(0),
             stop: Mutex::new(false),
+            rings: AtomicU32::new(0),
+            error: Mutex::new(None),
+            test_break: AtomicU32::new(0),
         });
         let (tx, rx) = mpsc::channel::<Result<(), String>>();
         let sh = shared.clone();
+        let sh_err = shared.clone();
         let out_i = out as isize;
         let thread = std::thread::Builder::new()
             .name("smooth".into())
             .spawn(move || {
+                let err = &sh_err.error;
                 if let Err(e) = run(mpv, out_i, sh, &tx) {
-                    let _ = tx.send(Err(e));
+                    let _ = tx.send(Err(e.clone()));
+                    *err.lock().unwrap() = Some(e);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -236,6 +249,23 @@ impl Smooth {
         Duration::from_micros(self.shared.latency_us.load(Ordering::Relaxed))
     }
 
+    /// Why smoothing stopped working, if it did: the thread ended, or the screen output
+    /// failed. The caller restarts it.
+    pub fn failure(&self) -> Option<String> {
+        self.shared.error.lock().unwrap().clone()
+    }
+
+    /// Frames mpv announced so far, and pictures shown: the first moving while the second
+    /// stands still is a hang.
+    pub fn progress(&self) -> (u32, u32) {
+        (self.shared.rings.load(Ordering::Relaxed), self.shared.presents.load(Ordering::Relaxed))
+    }
+
+    /// Test hook: 1 ends the thread with an error, 2 hangs it.
+    pub fn test_break(&self, how: u32) {
+        self.shared.test_break.store(how, Ordering::Relaxed);
+    }
+
     /// Made and held pairs so far.
     pub fn counts(&self) -> (u32, u32, u32) {
         (self.shared.made.load(Ordering::Relaxed), self.shared.held.load(Ordering::Relaxed), self.shared.presents.load(Ordering::Relaxed))
@@ -247,13 +277,24 @@ impl Smooth {
     }
 
     /// End the thread (after the caller gave mpv its own output back) and the window.
-    pub fn stop(mut self) {
+    /// False: the thread hangs (a graphics driver fault). It is left behind, and no new
+    /// one can start: mpv allows one render context.
+    pub fn stop(mut self) -> bool {
         *self.shared.stop.lock().unwrap() = true;
         self.ring();
+        let mut ended = true;
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            let t0 = Instant::now();
+            while !t.is_finished() && t0.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ended = t.is_finished();
+            if ended {
+                let _ = t.join();
+            }
         }
         unsafe { DestroyWindow(self.out) };
+        ended
     }
 }
 
@@ -323,13 +364,20 @@ fn present_loop(chain: SendCom<IDXGISwapChain1>, ctx: SendCom<ID3D11DeviceContex
         match job {
             Job::Stop => break,
             Job::Resize(w, h) => unsafe {
-                let _ = chain.ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0));
+                if let Err(e) = chain.ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0)) {
+                    // the pictures no longer fit the output: nothing would show
+                    *sh.error.lock().unwrap() = Some(format!("the output would not resize to {w}x{h}: {e}"));
+                }
             },
             Job::Show(tex, due) => unsafe {
                 let Ok(back) = chain.GetBuffer::<ID3D11Texture2D>(0) else { continue };
                 ctx.CopyResource(&back, &tex.0);
                 wait_until(due);
-                let _ = chain.Present(0, DXGI_PRESENT(0));
+                let hr = chain.Present(0, DXGI_PRESENT(0));
+                // a failure, not a status such as "the window is covered"
+                if hr.0 < 0 {
+                    *sh.error.lock().unwrap() = Some(format!("the graphics card stopped showing pictures ({:#x})", hr.0));
+                }
                 sh.presents.fetch_add(1, Ordering::Relaxed);
                 if probe {
                     let now = Instant::now();
@@ -453,7 +501,17 @@ fn run(mpv: Arc<crate::mpv::Mpv>, out: isize, sh: Arc<Shared>, ready: &mpsc::Sen
         // pictures in flight to the presenter: a ring of copies, one slot each
         let mut ring: Vec<ID3D11Texture2D> = Vec::new();
         let mut next = 0usize;
-        loop {
+        // every way out of the loop goes through the clean-up below: an error that left at
+        // once kept mpv's render context, and the picture stayed frozen while the sound
+        // played on
+        let mut frames = || -> Result<(), String> { loop {
+            match sh.test_break.swap(0, Ordering::Relaxed) {
+                1 => return Err("test: broken on purpose".into()),
+                2 => loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                },
+                _ => {}
+            }
             {
                 let mut g = sh.rang.lock().unwrap();
                 while !*g {
@@ -465,7 +523,7 @@ fn run(mpv: Arc<crate::mpv::Mpv>, out: isize, sh: Arc<Shared>, ready: &mpsc::Sen
                 *g = false;
             }
             if *sh.stop.lock().unwrap() {
-                break;
+                return Ok(());
             }
             let size = sh.size.load(Ordering::Relaxed);
             let (w, h) = (((size >> 32) as u32).max(16), ((size & 0xffff_ffff) as u32).max(16));
@@ -521,7 +579,9 @@ fn run(mpv: Arc<crate::mpv::Mpv>, out: isize, sh: Arc<Shared>, ready: &mpsc::Sen
             }
             // mpv draws the frame, with every effect, into the shared texture
             let mut hs = [t.handle];
-            dx_lock(dx, 1, hs.as_mut_ptr());
+            if dx_lock(dx, 1, hs.as_mut_ptr()) == 0 {
+                return Err("the graphics driver would not lend the picture to OpenGL".into());
+            }
             let mut f = Fbo { fbo: t.fbo as c_int, w: w as c_int, h: h as c_int, internal_format: 0 };
             // mpv draws top row first into a GL texture shared with Direct3D: no flip (with
             // flip 1 the picture showed flipped vertically)
@@ -618,6 +678,17 @@ fn run(mpv: Arc<crate::mpv::Mpv>, out: isize, sh: Arc<Shared>, ready: &mpsc::Sen
                 crate::log(&format!("smooth arrivals: {}", spread(&arrived)));
                 arrived.clear();
             }
+        } };
+        let ended = frames();
+        if let Err(e) = &ended {
+            // The main thread moves mpv to its own output first, then says stop. Freeing the
+            // render context under a running output makes mpv turn the video track off: no
+            // picture for the rest of the file, with the sound playing.
+            *sh.error.lock().unwrap() = Some(e.clone());
+            let t0 = Instant::now();
+            while !*sh.stop.lock().unwrap() && t0.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         let _ = jobs.send(Job::Stop);
         let _ = presenter.join();
@@ -632,6 +703,6 @@ fn run(mpv: Arc<crate::mpv::Mpv>, out: isize, sh: Arc<Shared>, ready: &mpsc::Sen
         DestroyWindow(gl_win);
         ezs_core::windows::Win32::Media::timeEndPeriod(1);
         crate::log("smooth motion: stopped");
-        Ok(())
+        ended
     }
 }

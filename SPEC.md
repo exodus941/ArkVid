@@ -171,7 +171,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 ## Subtitles
 
 - The subtitle panel has two columns, 600 px wide, 16 px padding, 24 px between columns. Small labels name each control; the first label's capitals sit 16 px from the top.
-  - Left: Load file and Find online in one row; the sync line and its buttons; then one list of Off, the tracks (tagged "embedded" or "file") and the online results. The list scrolls (wheel) and ends where the right column ends. A cut-off name ends in "…" and shows in full in a tooltip.
+  - Left: Load file and Find online in one row; under them a search field and its button: the user's own words, not the file's name (Enter or the button searches; an empty field searches by the file; up to 40 results); the sync line and its buttons; then one list of Off, the tracks (tagged "embedded" or "file") and the online results. The list scrolls (wheel) and ends where the right column ends. A cut-off name ends in "…" and shows in full in a tooltip.
   - The selected row has a 4 px accent strip at its right edge with a tail fading to the left (screen blend). Other rows get a faint fill on hover. Rows stop 8 px before the scrollbar.
   - Right: Font; Size (pt) and Weight (the weights the font has); Leading and Tracking (percent); Colour (swatch, hex, H S B); Stroke, Shadow opacity, Shadow spread (the blur radius), Shadow distance and Elevation (screen px, -512 to 512, up positive), each a slider with a number field; an "Override SRT formatting" switch.
   - Tab and Shift+Tab move through the fields and menus in reading order: Font, Size, Weight, Leading, Tracking, hex, H, S, B, Stroke, the three shadow values, Elevation. Tab applies the field it leaves. Esc closes the weight menu.
@@ -195,9 +195,23 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - Panels: 16 px side and bottom padding, 8 px between stacked controls. Every button and field in the app is 32 px tall (`gfx::CONTROL_H`), so controls side by side line up; tests in `panel.rs` and `playlist.rs` check it.
 - Releases carry ArkVid's own OpenSubtitles key, scrambled (XOR with a pad made at build time), so the finder works without setup. A key in ArkVid.ini takes its place. The public source has no key.
 
+- An online subtitle is saved beside the video under the video's own name: "Movie.srt" for "Movie.mkv". A file that has the name already moves to "Movie.2.srt", then 3 and up; none is overwritten. Picking a numbered one in the list swaps the two names. A folder that takes no files: the app folder's `subs`.
 - Automatic finder: match the file by hash on OpenSubtitles, then by file name. This is the same method as Stremio's.
 - The user supplies the OpenSubtitles API key.
 - Stremio code may be reused if its license allows. Some of Stremio's matching runs on its server. Check which parts are public before relying on them.
+
+### Series tracks
+
+- An audio or subtitle track picked in one episode is picked in the other episodes of its series: the same show in the same folder, as Previous / Next finds it. Other videos keep their own defaults.
+- The match is by language, then title, then place in the list, never by track number alone. Without a match the file's own defaults play.
+- "Off" carries over too. A subtitle file from Load File is matched by season and episode number in the folder it came from. After an online subtitle, the next episode is searched for online and loads only an exact match.
+- Choices are kept in `series.json` in the local app folder: 300 shows, the one used longest ago goes first.
+
+## Recovery
+
+- Smoothing that fails or hangs restarts by itself; after three restarts in five minutes, or a hang, the video goes on without it and the OSD says so.
+- A video track that mpv turned off is turned on again. Sound that stops while the video plays is started again. A sound track shorter than the video is left alone after one try.
+- Each recovery is a line in `freeze.log` in the local app folder.
 
 ## Keys
 

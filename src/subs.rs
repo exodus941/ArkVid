@@ -161,19 +161,40 @@ pub fn search(path: &Path, key: &str, langs: &str) -> Result<Vec<Found>, String>
         let v = get(&format!("{API}/subtitles?query={}&languages={langs}", enc(&q)), key)?;
         all = parse(&v);
     }
-    // exact file first, then releases sharing the most words of the file name
-    let words: Vec<String> = query_from_name(path).to_lowercase().split_whitespace().map(String::from).collect();
+    Ok(ranked(all, &query_from_name(path), 12))
+}
+
+/// Search by the user's own words.
+pub fn search_text(query: &str, key: &str, langs: &str) -> Result<Vec<Found>, String> {
+    if key.is_empty() {
+        return Err("Add opensubtitles_api_key to ArkVid.ini".into());
+    }
+    let v = get(&text_url(query, langs), key)?;
+    Ok(ranked(parse(&v), query, 40))
+}
+
+/// The request for a text search. The service wants lower case and single spaces (it
+/// answers anything else with a redirect).
+fn text_url(query: &str, langs: &str) -> String {
+    let q = query.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{API}/subtitles?languages={}&query={}", enc(&langs.replace(' ', "").to_lowercase()), enc(&q))
+}
+
+/// Exact file first, then releases sharing the most words of `query`, then the most
+/// downloaded; at most `max`.
+fn ranked(mut all: Vec<Found>, query: &str, max: usize) -> Vec<Found> {
+    let words: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
     let score = |f: &Found| {
         let n = f.name.to_lowercase();
         words.iter().filter(|w| n.contains(w.as_str())).count()
     };
     all.sort_by(|a, b| b.hash_match.cmp(&a.hash_match).then(score(b).cmp(&score(a))).then(b.downloads.cmp(&a.downloads)));
-    all.truncate(12);
-    Ok(all)
+    all.truncate(max);
+    all
 }
 
-/// Download one result next to the video (or the app folder) and return its path.
-pub fn download(video: &Path, f: &Found, key: &str) -> Result<PathBuf, String> {
+/// Download one result and save it beside the video, under the video's name.
+pub fn download(video: &Path, f: &Found, key: &str) -> Result<Saved, String> {
     if let Some(e) = test_error() {
         return Err(e);
     }
@@ -201,17 +222,91 @@ pub fn download(video: &Path, f: &Found, key: &str) -> Result<PathBuf, String> {
         .into_body()
         .read_to_vec()
         .map_err(|e| e.to_string())?;
-    let stem = video.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "subtitle".into());
-    let name = format!("{stem}.{}.srt", if f.lang.is_empty() { "und" } else { &f.lang });
-    let beside = video.with_file_name(&name);
-    if std::fs::write(&beside, &body).is_ok() {
-        return Ok(beside);
+    let (path, aside) = match place(video, &body) {
+        Ok(p) => p,
+        // a folder that takes no files: the app folder
+        Err(e) => {
+            crate::log(&format!("subtitle beside the video: {e}; app folder"));
+            let d = crate::config::local_dir().join("subs");
+            std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+            let p = d.join(exact(video).file_name().unwrap_or_default());
+            std::fs::write(&p, &body).map_err(|e| e.to_string())?;
+            (p, None)
+        }
+    };
+    Ok(Saved { path, aside, lang: f.lang.clone() })
+}
+
+/// A downloaded subtitle on disk.
+#[derive(Debug)]
+pub struct Saved {
+    pub path: PathBuf,
+    /// where the file went that had the video's name before
+    pub aside: Option<PathBuf>,
+    pub lang: String,
+}
+
+/// The selected subtitle's file: the video's own name (the user's call, 2026-12-16).
+pub fn exact(video: &Path) -> PathBuf {
+    video.with_extension("srt")
+}
+
+/// "Movie.2.srt", "Movie.3.srt": the other subtitles of "Movie.mkv".
+fn numbered(video: &Path, n: u32) -> PathBuf {
+    video.with_extension(format!("{n}.srt"))
+}
+
+/// Is `sub` one of the video's other subtitles, beside it?
+pub fn is_aside(video: &Path, sub: &Path) -> bool {
+    let low = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    sub.parent() == video.parent() && (2..100).any(|n| low(&numbered(video, n)) == low(sub))
+}
+
+/// Save `body` beside the video under the video's name. A file that has the name moves to
+/// the next free number; nothing is overwritten. Text already there is not saved twice.
+fn place(video: &Path, body: &[u8]) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
+    let to = exact(video);
+    let same = |p: &Path| std::fs::read(p).is_ok_and(|b| b == body);
+    if same(&to) {
+        return Ok((to, None));
     }
-    let d = crate::config::local_dir().join("subs");
-    let _ = std::fs::create_dir_all(&d);
-    let p = d.join(name);
-    std::fs::write(&p, &body).map_err(|e| e.to_string())?;
-    Ok(p)
+    if let Some(p) = (2..100).map(|n| numbered(video, n)).find(|p| same(p)) {
+        let had = to.exists();
+        promote(video, &p)?;
+        return Ok((to, had.then_some(p)));
+    }
+    // the new text goes to disk first: a full disk leaves the old names as they were
+    let tmp = video.with_extension("arkvid-new.srt");
+    if let Err(e) = std::fs::write(&tmp, body) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let aside = if to.exists() { (2..100).map(|n| numbered(video, n)).find(|p| !p.exists()) } else { None };
+    let moved = match &aside {
+        Some(a) => std::fs::rename(&to, a),
+        None if to.exists() => Err(std::io::Error::other("99 subtitles beside the video")),
+        None => Ok(()),
+    };
+    if let Err(e) = moved.and_then(|()| std::fs::rename(&tmp, &to)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok((to, aside))
+}
+
+/// Give `sub` the video's name; the file that had it takes `sub`'s.
+pub fn promote(video: &Path, sub: &Path) -> std::io::Result<()> {
+    let to = exact(video);
+    if !to.exists() {
+        return std::fs::rename(sub, &to);
+    }
+    let tmp = video.with_extension("arkvid-new.srt");
+    std::fs::rename(sub, &tmp)?;
+    if let Err(e) = std::fs::rename(&to, sub) {
+        std::fs::rename(&tmp, sub)?;
+        return Err(e);
+    }
+    std::fs::rename(&tmp, &to)
 }
 
 #[cfg(test)]
@@ -238,6 +333,36 @@ mod tests {
         std::fs::write(&p, vec![0u8; 131072]).unwrap();
         assert_eq!(os_hash(&p).unwrap(), format!("{:016x}", 131072u64));
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn the_selected_subtitle_has_the_videos_name_and_none_is_lost() {
+        let d = std::env::temp_dir().join(format!("arkvid-place-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let v = d.join("My.Movie.2019.mkv");
+        let text = |n: &str| std::fs::read_to_string(d.join(n)).unwrap_or_default();
+        std::fs::write(d.join("My.Movie.2019.srt"), "the user's").unwrap();
+        let (p, aside) = place(&v, b"first").unwrap();
+        assert_eq!(p, d.join("My.Movie.2019.srt"));
+        assert_eq!(aside, Some(d.join("My.Movie.2019.2.srt")));
+        place(&v, b"second").unwrap();
+        assert_eq!((text("My.Movie.2019.srt"), text("My.Movie.2019.2.srt"), text("My.Movie.2019.3.srt")), ("second".into(), "the user's".into(), "first".into()));
+        // the same text again: a swap, no fourth file
+        place(&v, b"first").unwrap();
+        assert_eq!((text("My.Movie.2019.srt"), text("My.Movie.2019.3.srt")), ("first".into(), "second".into()));
+        let files = std::fs::read_dir(&d).unwrap().count();
+        assert!(is_aside(&v, &d.join("My.Movie.2019.3.srt")));
+        assert!(!is_aside(&v, &d.join("My.Movie.2019.srt")) && !is_aside(&v, &d.join("My.Movie.2019.en.srt")));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(files, 3);
+    }
+
+    #[test]
+    fn own_words_are_sent_as_typed_and_rank_first() {
+        assert_eq!(text_url("  Gundam 00  S01E02 & more", "en, fr"), format!("{API}/subtitles?languages=en%2Cfr&query=gundam+00+s01e02+%26+more"));
+        let f = |name: &str, downloads| Found { file_id: 1, lang: "en".into(), name: name.into(), downloads, hash_match: false };
+        let r = ranked(vec![f("Other Show", 900), f("Gundam.00.S01E02", 5)], "gundam s01e02", 40);
+        assert_eq!(r[0].name, "Gundam.00.S01E02");
     }
 
     #[test]

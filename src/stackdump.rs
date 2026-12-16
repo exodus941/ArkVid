@@ -238,7 +238,7 @@ fn dump() {
 }
 
 /// A line in `freeze.log`. Past 1 MB the log starts over, so it never grows without end.
-fn note(line: &str) {
+pub fn note(line: &str) {
     use std::io::Write;
     let d = crate::config::local_dir();
     let _ = std::fs::create_dir_all(&d);

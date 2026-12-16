@@ -35,6 +35,18 @@ macro_rules! alt {
 mod chanvol;
 #[cfg(windows)]
 mod smooth_win;
+// EZS Smooth Motion on the Mac: EZS-Core's Metal port, Apple's frame interpolation as the
+// fallback engine (the user's call, 2026-12-14)
+#[cfg(target_os = "macos")]
+mod smooth_mac;
+#[cfg(target_os = "macos")]
+mod apple_fi;
+/// The platform's smooth motion module: the same Smooth, lowest_refresh, adapter and
+/// ask_integrated on both
+#[cfg(windows)]
+use smooth_win as smooth_sys;
+#[cfg(target_os = "macos")]
+use smooth_mac as smooth_sys;
 mod config;
 #[cfg(target_os = "macos")]
 mod filelock;
@@ -69,6 +81,7 @@ mod mac_video;
 mod mac_media;
 mod panel;
 mod playlist;
+mod series;
 mod sidecar;
 mod subs;
 mod substyle;
@@ -419,10 +432,12 @@ struct Cutter {
 #[derive(Default)]
 struct SubState {
     rx: Option<Receiver<Result<Vec<subs::Found>, String>>>,
-    dl: Option<Receiver<Result<PathBuf, String>>>,
+    dl: Option<Receiver<Result<subs::Saved, String>>>,
     results: Vec<subs::Found>,
     status: String,
     auto: bool,
+    /// the user's own search words (the panel's field)
+    query: String,
 }
 
 #[cfg(windows)]
@@ -628,12 +643,34 @@ struct App {
     audio_doubt: Option<Instant>,
     /// the audio track last heard: the one the recovery turns back on
     audio_aid: i64,
-    /// Smooth motion running on this file (smooth_win.rs), and the sound delay it set
-    #[cfg(windows)]
-    smooth: Option<smooth_win::Smooth>,
+    /// Smooth motion running on this file (smooth_win.rs, smooth_mac.rs), and the sound delay it set
+    #[cfg(any(windows, target_os = "macos"))]
+    smooth: Option<smooth_sys::Smooth>,
     smooth_delay: f64,
     /// when the monitors' refresh was last read for smoothing
     smooth_hz_at: Option<Instant>,
+    /// frames announced and shown when the picture last moved (smooth_watch), the recent
+    /// failures, and whether smoothing gave up: 1 until it is turned on again, 2 for good (a hang)
+    #[cfg(windows)]
+    smooth_seen: Option<(u32, u32, Instant)>,
+    #[cfg(windows)]
+    smooth_fails: Vec<Instant>,
+    #[cfg(windows)]
+    smooth_broken: u8,
+    /// the sound's and the video's position at the last look (stream_watch), how many looks
+    /// the sound stood still, the reopens since it last moved, and the times the video
+    /// track was turned on again in this file
+    sound_at: (f64, f64, Instant),
+    sound_still: u32,
+    sound_tries: u32,
+    video_tries: u32,
+    /// where this file's sound track proved to have ended before the video
+    sound_end: Option<f64>,
+    /// the tracks now set came from a series' choice
+    series_on: bool,
+    /// the Mac: the engine the running smoothing started with (0 EZS-Core, 1 Apple)
+    #[cfg(target_os = "macos")]
+    smooth_on_engine: Option<u8>,
     /// the FPS counter: the last count and when, and the text and window size shown
     fps_at: Option<(Instant, u32)>,
     fps_shown: Option<(String, (u32, u32))>,
@@ -695,10 +732,46 @@ fn installed_ram_gb() -> f64 {
     16.0
 }
 
+/// Apple's frame interpolation exists on this Mac (macOS 15.4+ and supported), asked once.
+#[cfg(target_os = "macos")]
+fn apple_ok() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| match apple_fi::available() {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!("apple frame interpolation: {e}"));
+            false
+        }
+    })
+}
+
 fn log(msg: &str) {
     if std::env::var_os("ARKVID_DUMP_BAR").is_some() || std::env::var_os("ARKVID_LOG").is_some() {
         eprintln!("[{:>6}] {msg}", START.get().map(|t| t.elapsed().as_millis()).unwrap_or(0));
     }
+}
+
+/// How long after a file dialog closes Enter does nothing in the player (the user's call:
+/// "a few seconds"). Text fields still take it.
+const DIALOG_ENTER: Duration = Duration::from_secs(3);
+
+/// When a file dialog last closed, and whether the window has gone idle since: work after
+/// the dialog (a snapshot written, a file opened) holds the keys back, so the time counts
+/// from the first idle moment after it.
+static DIALOG: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+
+fn dialog_closed() {
+    *DIALOG.lock().unwrap() = Some((Instant::now(), false));
+}
+
+fn dialog_idle() {
+    if let Some(d) = DIALOG.lock().unwrap().as_mut().filter(|d| !d.1) {
+        *d = (Instant::now(), true);
+    }
+}
+
+fn dialog_recent() -> bool {
+    DIALOG.lock().unwrap().is_some_and(|d| d.0.elapsed() < DIALOG_ENTER)
 }
 
 impl App {
@@ -763,9 +836,9 @@ impl App {
         if !due && self.fps_shown.as_ref().is_some_and(|f| f.1 == self.size) {
             return;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let shown = self.smooth.as_ref().map(|s| s.counts().2);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let shown: Option<u32> = None;
         let fps = match (shown, self.fps_at) {
             (Some(n), Some((t, n0))) if n >= n0 => (n - n0) as f64 / (now - t).as_secs_f64().max(0.001),
@@ -1562,7 +1635,13 @@ impl App {
         }
         self.subs.results.clear();
         self.subs.status.clear();
-        self.auto_subs();
+        self.subs.query.clear();
+        self.sound_tries = 0;
+        self.video_tries = 0;
+        self.sound_end = None;
+        if !self.series_apply() {
+            self.auto_subs();
+        }
         self.raise_all();
     }
 
@@ -1672,7 +1751,8 @@ impl App {
     fn apply_smooth(&mut self) {
         #[cfg(windows)]
         {
-            let want = self.smooth_mode() > 0 && self.video.is_some();
+            // a hang that could not be ended: no second start in this window
+            let want = self.smooth_mode() > 0 && self.video.is_some() && self.smooth_broken == 0;
             if want && self.smooth.is_none() {
                 let (w, h) = self.size;
                 match smooth_win::Smooth::start(self.mpv.clone().unwrap(), self.hwnd, w, h) {
@@ -1698,23 +1778,242 @@ impl App {
                 }
             }
         }
+        // the Mac: mpv always draws through the render API (vo=libmpv), so no vo switch;
+        // an engine change while running stops and starts again
+        #[cfg(target_os = "macos")]
+        {
+            let want = self.smooth_mode() > 0 && self.video.is_some();
+            let engine = self.smooth_engine();
+            if want && self.smooth_on_engine.is_some_and(|e| e != engine) {
+                if let Some(sm) = self.smooth.take() {
+                    sm.stop();
+                    log("smooth motion: engine change, restarting");
+                }
+            }
+            if want && self.smooth.is_none() {
+                let (w, h) = self.size;
+                let e = if engine == 1 { smooth_mac::Engine::Apple } else { smooth_mac::Engine::Ezs };
+                let dim = |p: &str| self.mpv().get(p).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+                smooth_mac::start_video(dim("video-params/dw"), dim("video-params/dh"));
+                match smooth_mac::Smooth::start(e, self.hwnd, w, h) {
+                    Ok(sm) => {
+                        self.smooth = Some(sm);
+                        self.smooth_on_engine = Some(engine);
+                        self.smooth_hz_at = None;
+                        log(&format!("smooth motion on ({})", if engine == 1 { "apple" } else { "ezs" }));
+                    }
+                    Err(e) => {
+                        log(&format!("smooth motion failed: {e}"));
+                        self.side.smooth = false;
+                        self.smooth_on_engine = None;
+                        if self.smooth_delay != 0.0 {
+                            self.set("audio-delay", "0");
+                            self.smooth_delay = 0.0;
+                        }
+                        self.osd(format!("EZS Smooth Motion failed: {e}"), false);
+                    }
+                }
+            } else if !want {
+                if let Some(sm) = self.smooth.take() {
+                    sm.stop();
+                    self.set("audio-delay", "0");
+                    self.smooth_delay = 0.0;
+                    self.smooth_on_engine = None;
+                    log("smooth motion off");
+                }
+            }
+        }
+    }
+
+    /// The Mac's smooth motion engine: 0 EZS-Core (the default), 1 Apple's frame
+    /// interpolation. Apple's falls back to EZS-Core where the system lacks it.
+    #[cfg(target_os = "macos")]
+    fn smooth_engine(&self) -> u8 {
+        (self.cfg.smooth_engine == "apple" && apple_ok()) as u8
+    }
+
+    /// Set the Mac's engine (the EZS Smooth Motion menu, pipe arkvid-smooth-engine).
+    #[cfg(target_os = "macos")]
+    fn pick_engine(&mut self, engine: u8) {
+        if engine == 1 && !apple_ok() {
+            log("smooth engine apple: not on this system");
+            return;
+        }
+        let name = if engine == 1 { "apple" } else { "ezs" };
+        if self.cfg.smooth_engine != name {
+            self.cfg.smooth_engine = name.to_string();
+            self.cfg.save();
+        }
+        log(&format!("smooth engine {name}"));
+        self.apply_smooth();
+        self.pdirty = true;
     }
 
     /// Each tick while smoothing: the output follows the window, and the sound waits as
     /// long as the picture does. Once a second, the lowest refresh rate of the monitors the
     /// window touches (it moves, or spans two).
     fn smooth_tick(&mut self) {
+        // a failure after the start (no picture within 3 s, an engine error): the GL
+        // layer draws again, and the OSD says why, as a failed start does
+        #[cfg(target_os = "macos")]
+        if self.smooth.is_some() {
+            let playing = self.mpv().get("core-idle").as_deref() == Some("no");
+            if let Some(e) = self.smooth.as_ref().and_then(|s| s.failure(playing)) {
+                if let Some(sm) = self.smooth.take() {
+                    sm.stop();
+                }
+                log(&format!("smooth motion failed: {e}"));
+                self.side.smooth = false;
+                self.smooth_on_engine = None;
+                self.set("audio-delay", "0");
+                self.smooth_delay = 0.0;
+                self.osd(format!("EZS Smooth Motion failed: {e}"), false);
+                self.pdirty = true;
+            }
+        }
         #[cfg(windows)]
+        self.smooth_watch();
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(sm) = &self.smooth {
             if self.smooth_hz_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 self.smooth_hz_at = Some(Instant::now());
-                sm.set_max_hz(smooth_win::lowest_refresh(self.hwnd));
+                sm.set_max_hz(smooth_sys::lowest_refresh(self.hwnd));
+                // the engine needs no more pixels than the video has
+                #[cfg(target_os = "macos")]
+                if let (Some(w), Some(h)) = (self.mpv().get("video-params/dw").and_then(|v| v.parse::<u32>().ok()), self.mpv().get("video-params/dh").and_then(|v| v.parse::<u32>().ok())) {
+                    sm.set_video(w, h);
+                }
+                // the video's own rate at the playback speed: the 2x rate must fit by it too
+                #[cfg(target_os = "macos")]
+                {
+                    let num = |p: &str| self.mpv().get(p).and_then(|v| v.parse::<f64>().ok());
+                    sm.set_fps(num("container-fps").unwrap_or(0.0) * num("speed").unwrap_or(1.0));
+                }
             }
             let d = sm.latency().as_secs_f64();
             if (d - self.smooth_delay).abs() > 0.004 {
                 self.smooth_delay = d;
                 self.set("audio-delay", &format!("{d:.3}"));
             }
+        }
+    }
+
+    /// Windows: smoothing that fails or hangs while the video plays. The picture stood still
+    /// and the sound played on, with nothing to notice it. It restarts; after three
+    /// restarts in five minutes, or a hang that cannot be ended, the video goes on without
+    /// smoothing and the OSD says so. Each one is a line in freeze.log.
+    #[cfg(windows)]
+    fn smooth_watch(&mut self) {
+        let Some(sm) = &self.smooth else {
+            self.smooth_seen = None;
+            return;
+        };
+        let mut why = sm.failure();
+        if why.is_none() {
+            // frames announced and none shown for 1.5 s
+            let (rings, shown) = sm.progress();
+            match self.smooth_seen {
+                Some((r, p, at)) if p == shown && rings > r + 3 && !self.view.paused => {
+                    if at.elapsed() > Duration::from_millis(1500) {
+                        why = Some(format!("no picture for 1.5 s, {} frames waiting", rings - r));
+                    }
+                }
+                Some((_, p, _)) if p == shown && !self.view.paused => {}
+                _ => self.smooth_seen = Some((rings, shown, Instant::now())),
+            }
+        }
+        let Some(why) = why else { return };
+        self.smooth_seen = None;
+        self.smooth_fails.retain(|t| t.elapsed() < Duration::from_secs(300));
+        self.smooth_fails.push(Instant::now());
+        let n = self.smooth_fails.len();
+        let Some(sm) = self.smooth.take() else { return };
+        self.set("vo", "gpu-next");
+        let ended = sm.stop();
+        self.set("audio-delay", "0");
+        self.smooth_delay = 0.0;
+        let again = ended && n <= 3;
+        let line = format!("smooth motion failed ({n} in 5 min): {why}; {}", if again { "restarting" } else { "off" });
+        log(&line);
+        stackdump::note(&line);
+        if again {
+            self.apply_smooth();
+        } else {
+            self.smooth_broken = if ended { 1 } else { 2 };
+            self.osd("EZS Smooth Motion stopped working: playing without it", false);
+        }
+        self.pdirty = true;
+    }
+
+    /// Twice a second while a video plays: a picture or sound that stopped on its own comes
+    /// back. A video track that mpv turned off (an output that failed to start) is turned on
+    /// again. Sound that stands still, or has no position, while the clock runs for 2 s gets
+    /// its output reopened, then a seek to the same spot. At most twice each until it is
+    /// back: a sound track shorter than the video has ended for good.
+    fn stream_watch(&mut self) {
+        if self.sound_at.2.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        let Some(m) = self.mpv.clone() else { return };
+        let get = |p: &str| m.get(p);
+        let num = |p: &str| get(p).and_then(|v| v.parse::<f64>().ok());
+        let clock = num("time-pos").unwrap_or(0.0);
+        let sound = num("audio-pts").unwrap_or(-1.0);
+        let has_sound = get("aid").is_some_and(|v| v != "no" && v != "auto") && get("current-ao").is_some_and(|v| !v.is_empty());
+        let no_video = self.video.is_some() && get("vid").as_deref() == Some("no");
+        let (s0, c0, _) = self.sound_at;
+        self.sound_at = (sound, clock, Instant::now());
+        let mut lines = Vec::new();
+        if no_video && self.video_tries < 2 {
+            let n = num("track-list/count").unwrap_or(0.0) as i64;
+            let id = (0..n)
+                .find(|i| get(&format!("track-list/{i}/type")).as_deref() == Some("video") && get(&format!("track-list/{i}/image")).as_deref() != Some("yes"))
+                .and_then(|i| get(&format!("track-list/{i}/id")));
+            // a file without a video track stays as it is
+            self.video_tries += 1;
+            if let Some(id) = id {
+                lines.push(format!("video track off at {clock:.2} s: turned on again (try {})", self.video_tries));
+                self.set("vid", &id);
+            }
+        }
+        // playing on: the clock moved as it does in half a second, not by a seek
+        let plays = has_sound && !self.view.paused && self.drag.is_none() && (0.1..3.0).contains(&(clock - c0)) && !self.reverse;
+        // past a point where the track proved to have ended: silence is right
+        let ended = self.sound_end.is_some_and(|e| clock > e - 1.0) && sound < 0.0;
+        if !plays || ended {
+            self.sound_still = 0;
+        } else if sound >= 0.0 && (sound - s0).abs() > 0.02 {
+            self.sound_still = 0;
+            self.sound_tries = 0;
+            if self.sound_end.is_some_and(|e| clock < e + 4.0 && clock > e) {
+                // the seek brought it back: it had not ended
+                self.sound_end = None;
+            }
+        } else {
+            self.sound_still += 1;
+            if self.sound_still >= 4 && self.sound_tries < 2 {
+                self.sound_still = 0;
+                self.sound_tries += 1;
+                // A position that stands still: first a new output. No position: mpv holds
+                // the track for ended, and only a seek (here: to the same spot) starts it
+                // again. That is one try: a track that did end stays silent.
+                let first = self.sound_tries == 1 && sound >= 0.0;
+                if sound < 0.0 {
+                    self.sound_tries = 2;
+                    self.sound_end = Some(clock - 2.0);
+                }
+                lines.push(format!("sound stood still at {clock:.2} s while the video played: {}", if first { "output reopened" } else { "sound started again by a seek" }));
+                if first {
+                    self.cmd(&["ao-reload"]);
+                } else {
+                    self.cmd(&["seek", "0", "relative+exact"]);
+                }
+            }
+        }
+        for l in lines {
+            log(&l);
+            #[cfg(windows)]
+            stackdump::note(&l);
         }
     }
 
@@ -1740,9 +2039,9 @@ impl App {
             return;
         }
         if mode > 0 && self.smooth_mode() == 0 {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
-                let (name, integrated) = smooth_win::adapter();
+                let (name, integrated) = smooth_sys::adapter();
                 let integrated = integrated || std::env::var_os("ARKVID_TEST_IGPU").is_some();
                 if integrated {
                     log(&format!("smooth motion: built-in graphics ({name}): asking"));
@@ -1751,7 +2050,7 @@ impl App {
                     std::thread::spawn(move || {
                         let yes = match test.as_deref() {
                             Some(a) => a == "yes",
-                            None => smooth_win::ask_integrated(&name),
+                            None => smooth_sys::ask_integrated(&name),
                         };
                         let _ = proxy.send_event(UserEv::SmoothAnswer(if yes { mode } else { 0 }));
                     });
@@ -1776,6 +2075,16 @@ impl App {
         }
         // the folder's setting lives in the settings file; the file's own is for "Enabled"
         self.side.smooth = mode == 1;
+        #[cfg(windows)]
+        if mode > 0 {
+            // turned on again by hand after it gave up
+            if self.smooth_broken == 2 {
+                self.osd("EZS Smooth Motion needs a restart of ArkVid", false);
+            } else {
+                self.smooth_broken = 0;
+                self.smooth_fails.clear();
+            }
+        }
         self.apply_smooth();
         self.save_side();
         let on = mode > 0;
@@ -1787,9 +2096,9 @@ impl App {
     }
 
     fn smooth_running(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         return self.smooth.is_some();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         false
     }
 
@@ -1916,6 +2225,11 @@ impl App {
     fn screen_fx(&mut self) -> export::Effects {
         let c = self.side.color.clone();
         let mut fx = export::Effects { hdr_fix: self.side.hdr, smooth: self.smooth_mode() > 0, ..Default::default() };
+        // the Mac: the export's frames come from the engine the menu picked
+        #[cfg(target_os = "macos")]
+        {
+            fx.smooth_apple = self.smooth_engine() == 1;
+        }
         let dir = self.shader_dir.to_string_lossy().replace('\\', "/");
         let (_, mut shaders) = filters::apply(&self.side.filter, &dir);
         if c.on {
@@ -1951,6 +2265,7 @@ impl App {
             // through the tracks and off
             Act::Sub if self.pip.is_some() => {
                 self.cmd(&["cycle", "sub"]);
+                self.series_keep(series::Kind::Sub, false);
                 let sid = self.mpv().get("sid").unwrap_or_default();
                 let name = if sid == "no" || sid.is_empty() { "Subtitles off".to_string() } else { format!("Subtitles: track {sid}") };
                 self.osd(name, false);
@@ -2211,6 +2526,15 @@ impl App {
         self.add_files(vec![s], first);
     }
 
+    /// The open dialog.
+    fn ask_open(&self, title: &str, filter: &[(&str, &str)], multi: bool) -> Vec<String> {
+        // a test copy never shows it: one came up from an Esc with no panel open
+        let f = if std::env::var_os("ARKVID_TEST_SAVE_AS").is_some() { Vec::new() } else { overlay_win::open_files(self.hwnd, title, filter, multi) };
+        log(&format!("open dialog \"{title}\": {} files", f.len()));
+        dialog_closed();
+        f
+    }
+
     /// The save dialog in `dir` with `name` filled in. ARKVID_TEST_SAVE_AS=<folder>|cancel
     /// answers for it, and it never shows: a test dialog came up in front of the user.
     fn ask_save(&self, title: &str, dir: &str, name: &str, ext: &str, kind: &str) -> Option<String> {
@@ -2220,6 +2544,7 @@ impl App {
             Ok(a) => Some(Path::new(&a).join(name).display().to_string()),
             Err(_) => overlay_win::save_file(self.hwnd, title, dir, name, ext, kind),
         };
+        dialog_closed();
         if r.is_none() {
             log("save dialog cancelled");
         }
@@ -2301,9 +2626,24 @@ impl App {
             pats.push_str(&format!("*.{e};"));
         }
         let title = if play { "Open in ArkVid" } else { "Add to ArkVid" };
-        let files = overlay_win::open_files(self.hwnd, title, &[("Media files", &pats), ("All files", "*.*")], true);
+        let files = self.ask_open(title, &[("Media files", &pats), ("All files", "*.*")], true);
         if !files.is_empty() {
             self.add_files(files, play);
+        }
+    }
+
+    /// A click on the title bar, or a drag by it, closes the open panel and menu (the
+    /// user, 2026-12-16). A question, the subtitle key form and the playlist stay.
+    #[cfg(windows)]
+    fn title_press(&mut self) {
+        if !overlay_win::take_title_press() {
+            return;
+        }
+        self.close_menu();
+        let question = matches!(self.open, Some(Open::ConfirmDelete(_) | Open::ConfirmRestore | Open::SubKey)) || self.preset_del.is_some();
+        if self.open.is_some() && !question {
+            log("title bar: panel closed");
+            self.open_panel(None);
         }
     }
 
@@ -2488,6 +2828,10 @@ impl App {
             hdr: self.side.hdr,
             smooth: self.smooth_mode(),
             smooth_fps: self.cfg.smooth_fps,
+            #[cfg(target_os = "macos")]
+            smooth_engine: Some((self.smooth_engine(), apple_ok())),
+            #[cfg(not(target_os = "macos"))]
+            smooth_engine: None,
             style: self.bar.style.to_u8(),
             #[cfg(windows)]
             installed: install::is_installed() || install::running_installed(),
@@ -2523,12 +2867,18 @@ impl App {
         // submenus of choices keep a tick column; the main menu has none
         let ticks = level != menu::Level::Main;
         let cut_off = self.ab.0.is_none() || self.ab.1.is_none();
+        // the Mac: Apple's frame interpolation is greyed where the system lacks it
+        #[cfg(target_os = "macos")]
+        let apple_off = !apple_ok();
+        #[cfg(not(target_os = "macos"))]
+        let apple_off = false;
         let (pm, hits) = panel::render(width, 0.0, self.bar.scale, hover, &mut self.bar.fonts, &mut self.bar.icons, |ui| {
             for r in &rows {
                 match r {
                     None => ui.sep(),
                     // Loop Cutter waits for both points
                     Some((menu::Item::Cutter, label, right, _)) if cut_off => ui.menu_row_off(label, right, ticks),
+                    Some((menu::Item::SmoothEngine(1), label, right, _)) if apple_off => ui.menu_row_off(label, right, ticks),
                     Some((item, label, right, on)) => ui.menu_row(Pw::Menu(item.code()), label, right, *on, ticks),
                 }
             }
@@ -2818,6 +3168,10 @@ impl App {
             I::AudioSub | I::DeviceSub => {}
             I::Smooth => {}
             I::SmoothMode(m) => self.pick_smooth(m),
+            #[cfg(target_os = "macos")]
+            I::SmoothEngine(e) => self.pick_engine(e),
+            #[cfg(not(target_os = "macos"))]
+            I::SmoothEngine(_) => {}
             I::SmoothFps => {
                 self.cfg.smooth_fps = !self.cfg.smooth_fps;
                 self.cfg.save();
@@ -2992,6 +3346,7 @@ impl App {
         log(&format!("audio track {id}"));
         self.osd(format!("Audio: {label}"), false);
         self.refresh_audio(true);
+        self.series_keep(series::Kind::Audio, false);
     }
 
     /// Row `i` of the Audio device menu: 0 is the system default. The choice is kept in
@@ -3085,6 +3440,7 @@ impl App {
         let scaled = self.scaled_size();
         let subs_results: Vec<(String, String)> = self.subs.results.iter().map(|f| (f.name.clone(), f.lang.clone())).collect();
         let subs_status = self.subs.status.clone();
+        let subs_query = self.subs.query.clone();
         let sub_delay = self.getf("sub-delay").unwrap_or(0.0);
         let st = self.cfg.sub.clone();
         let hsb = self.sub_hsb();
@@ -3256,6 +3612,8 @@ impl App {
                 ui.column(l.0, l.1);
                 ui.label("Subtitles");
                 ui.buttons2((Pw::SubLoadFile, "Load File\u{2026}", false), (Pw::SubSearch, "Find Online", true));
+                // the user's own words, not the file's name (the user, 2026-12-16)
+                ui.search_row(Pw::SubQuery, Pw::SubQueryGo, &subs_query, "Search online by name", ed(Pw::SubQuery));
                 ui.gap(8.0);
                 // sync: the subtitles' delay, 50 ms a step (also < and >); the user asked
                 // for the words: which way each button moves them
@@ -3863,10 +4221,10 @@ impl App {
     /// Tab and Shift+Tab: apply the field in edit and move to the next or previous
     /// field or menu of the subtitle panel, in reading order.
     fn sub_tab(&mut self, back: bool) {
-        const ORDER: [Pw; 15] = [
+        const ORDER: [Pw; 16] = [
             Pw::SubFont, Pw::SubNum(0), Pw::SubWeight, Pw::SubNum(1), Pw::SubNum(2), Pw::SubHex,
             Pw::SubNum(3), Pw::SubNum(4), Pw::SubNum(5), Pw::SubNum(7), Pw::SubNum(8),
-            Pw::SubNum(9), Pw::SubNum(10), Pw::SubNum(6), Pw::SubFont,
+            Pw::SubNum(9), Pw::SubNum(10), Pw::SubNum(6), Pw::SubQuery, Pw::SubFont,
         ];
         let n = ORDER.len() - 1;
         let cur = if self.sub_weights_open { Some(Pw::SubWeight) } else { self.sub_edit };
@@ -3949,6 +4307,11 @@ impl App {
                 if let Ok(v) = t.trim().parse::<f32>() {
                     self.set_sub_num(i, v);
                 }
+            }
+            Pw::SubQuery => {
+                self.subs.query = t.trim().to_string();
+                self.pdirty = true;
+                return;
             }
             Pw::SubHex => {
                 if let Some(c) = substyle::SubStyle::parse_hex(&t) {
@@ -4069,6 +4432,133 @@ impl App {
         });
     }
 
+    /// The audio or subtitle tracks of the file, as series.rs compares them.
+    fn series_tracks(&self, kind: series::Kind) -> Vec<series::Track> {
+        let get = |p: String| self.mpv().get(&p).unwrap_or_default();
+        let want = if kind == series::Kind::Audio { "audio" } else { "sub" };
+        let n = get("track-list/count".into()).parse::<i64>().unwrap_or(0);
+        (0..n)
+            .filter(|i| get(format!("track-list/{i}/type")) == want)
+            .map(|i| series::Track {
+                id: get(format!("track-list/{i}/id")).parse().unwrap_or(0),
+                lang: get(format!("track-list/{i}/lang")),
+                title: get(format!("track-list/{i}/title")),
+                file: if get(format!("track-list/{i}/external")) == "yes" { get(format!("track-list/{i}/external-filename")) } else { String::new() },
+            })
+            .collect()
+    }
+
+    /// The user picked an audio or subtitle track: the other episodes of the series take
+    /// the same one (the user, 2026-12-16).
+    fn series_keep(&mut self, kind: series::Kind, online: bool) {
+        let Some(key) = self.video.as_deref().and_then(series::key) else { return };
+        let id = self.mpv().get(if kind == series::Kind::Audio { "aid" } else { "sid" }).unwrap_or_default();
+        let c = match id.parse::<i64>() {
+            Ok(id) => series::Choice::of(&self.series_tracks(kind), id).map(|c| series::Choice { online, ..c }),
+            Err(_) => Some(series::Choice { off: true, ..Default::default() }),
+        };
+        if let Some(c) = c {
+            log(&format!("series: {kind:?} kept: {c:?}"));
+            series::save(&key, kind, &c);
+            self.series_on = true;
+        }
+    }
+
+    /// Show a downloaded subtitle. The files beside the video changed names, so mpv reads
+    /// the one that moved aside again under its new name.
+    fn show_saved(&mut self, s: &subs::Saved) {
+        self.drop_subs(&[Some(s.path.as_path()), s.aside.as_deref()]);
+        if let Some(a) = &s.aside {
+            self.cmd(&["sub-add", &a.to_string_lossy(), "auto"]);
+        }
+        self.cmd(&["sub-add", &s.path.to_string_lossy(), "select", "", &s.lang]);
+        log(&format!("subtitle saved: {}, aside {:?}", s.path.display(), s.aside));
+    }
+
+    /// Take subtitle files off mpv's list (the files stay).
+    fn drop_subs(&self, files: &[Option<&Path>]) {
+        for t in self.series_tracks(series::Kind::Sub) {
+            if !t.file.is_empty() && files.iter().flatten().any(|f| f.file_name() == Path::new(&t.file).file_name()) {
+                self.cmd(&["sub-remove", &t.id.to_string()]);
+            }
+        }
+    }
+
+    /// The user picked one of the video's numbered subtitles ("Movie.2.srt"): it gets the
+    /// video's name, and the one that had it takes the number. False: not such a file.
+    fn swap_sub(&mut self, id: i64) -> bool {
+        let Some(v) = self.video.clone() else { return false };
+        let Some(t) = self.series_tracks(series::Kind::Sub).into_iter().find(|t| t.id == id) else { return false };
+        let f = PathBuf::from(&t.file);
+        if t.file.is_empty() || !subs::is_aside(&v, &f) {
+            return false;
+        }
+        let had = subs::exact(&v).exists();
+        if let Err(e) = subs::promote(&v, &f) {
+            log(&format!("subtitle names not swapped: {e}"));
+            return false;
+        }
+        self.show_saved(&subs::Saved { path: subs::exact(&v), aside: had.then_some(f), lang: t.lang });
+        true
+    }
+
+    /// A subtitle file the user chose.
+    fn load_sub(&mut self, p: &str) {
+        self.cmd(&["sub-add", p, "select"]);
+        self.series_keep(series::Kind::Sub, false);
+    }
+
+    /// A file opened: its series' audio and subtitle choice, where this file has them; else
+    /// the file's own defaults. True: the subtitle question is settled, no online search.
+    fn series_apply(&mut self) -> bool {
+        use series::Kind;
+        let key = self.video.as_deref().and_then(series::key);
+        let of = |k: Kind| key.as_deref().and_then(|s| series::load(s, k));
+        let (audio, sub) = (of(Kind::Audio), of(Kind::Sub));
+        // mpv keeps a track's number for the next file, whatever that number is there
+        let left = std::mem::replace(&mut self.series_on, audio.is_some() || sub.is_some());
+        let mut settled = false;
+        for (kind, prop, c) in [(Kind::Audio, "aid", audio), (Kind::Sub, "sid", sub)] {
+            let Some(c) = c else {
+                if left || self.series_on {
+                    self.set(prop, "auto");
+                }
+                continue;
+            };
+            let mut id = if c.off { None } else { c.pick(&self.series_tracks(kind)) };
+            // a subtitle file: the one for this episode, from the folder the first came from
+            if kind == Kind::Sub && !c.off && !c.file.is_empty() && !c.online {
+                let f = self.video.as_deref().and_then(|v| series::file_for(v, Path::new(&c.file)));
+                if let Some(f) = f {
+                    let have = self.series_tracks(kind).into_iter().find(|t| Path::new(&t.file).file_name() == f.file_name()).map(|t| t.id);
+                    id = have.or_else(|| {
+                        self.cmd(&["sub-add", &f.to_string_lossy(), "select"]);
+                        self.mpv().get("sid").and_then(|v| v.parse().ok())
+                    });
+                }
+            }
+            let to = match id {
+                Some(i) => i.to_string(),
+                None if c.off => "no".into(),
+                None => "auto".into(),
+            };
+            log(&format!("series: {kind:?} {to}"));
+            if self.mpv().get(prop).as_deref() != Some(to.as_str()) {
+                self.set(prop, &to);
+            }
+            if kind == Kind::Sub {
+                settled = c.off || id.is_some();
+                if !settled && c.online && !self.cfg.subtitle_key().is_empty() {
+                    // found online last time: this episode is searched too; only an exact
+                    // match for the file loads by itself
+                    self.search_subs(true);
+                    settled = true;
+                }
+            }
+        }
+        settled
+    }
+
     fn sub_tracks(&self) -> Vec<(i64, String, bool)> {
         let m = self.mpv();
         let n = m.get("track-list/count").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
@@ -4149,15 +4639,31 @@ impl App {
                 self.side.zoom = ZOOMS[i as usize].0.into();
                 self.apply_zoom();
             }
-            Pw::SubOff => self.set("sid", "no"),
-            Pw::SubTrack(id) => self.set("sid", &id.to_string()),
+            Pw::SubOff => {
+                self.set("sid", "no");
+                self.series_keep(series::Kind::Sub, false);
+            }
+            Pw::SubTrack(id) => {
+                if !self.swap_sub(id) {
+                    self.set("sid", &id.to_string());
+                }
+                self.series_keep(series::Kind::Sub, false);
+            }
             Pw::SubLoadFile => {
-                let f = overlay_win::open_files(self.hwnd, "Load subtitles", &[("Subtitles", "*.srt;*.ass;*.ssa;*.vtt;*.sub;*.sup"), ("All files", "*.*")], false);
+                let f = self.ask_open("Load subtitles", &[("Subtitles", "*.srt;*.ass;*.ssa;*.vtt;*.sub;*.sup"), ("All files", "*.*")], false);
                 if let Some(p) = f.first() {
-                    self.cmd(&["sub-add", p, "select"]);
+                    self.load_sub(p);
                 }
             }
             Pw::SubSearch => self.search_subs(false),
+            Pw::SubQuery => {
+                if self.sub_edit != Some(w) {
+                    self.sub_edit = Some(w);
+                    self.edit = Some(self.subs.query.clone());
+                    self.edit_fresh = !self.subs.query.is_empty();
+                }
+            }
+            Pw::SubQueryGo => self.search_words(),
             Pw::SubHex | Pw::SubFont => {
                 self.sub_edit = Some(w);
                 // the font field starts empty: what is typed searches Google Fonts
@@ -4266,7 +4772,7 @@ impl App {
             }
             Pw::ColorSlider(_) | Pw::FilterSlider(_) => self.panel_slide(w, x),
             Pw::ColorLut => {
-                let f = overlay_win::open_files(self.hwnd, "Load LUT", &[("LUT files", "*.cube;*.3dl"), ("All files", "*.*")], false);
+                let f = self.ask_open("Load LUT", &[("LUT files", "*.cube;*.3dl"), ("All files", "*.*")], false);
                 if let Some(p) = f.first() {
                     self.side.color.lut = p.clone();
                     self.side.color.on = true;
@@ -4670,7 +5176,16 @@ impl App {
         self.search_subs(true);
     }
 
+    /// Search online by the field's words; an empty field searches by the file.
+    fn search_words(&mut self) {
+        self.run_search(false, self.subs.query.clone());
+    }
+
     fn search_subs(&mut self, auto: bool) {
+        self.run_search(auto, String::new());
+    }
+
+    fn run_search(&mut self, auto: bool, words: String) {
         let Some(v) = self.video.clone() else { return };
         let key = self.cfg.subtitle_key();
         let langs = self.cfg.sub_languages.clone();
@@ -4680,7 +5195,7 @@ impl App {
         self.subs.status = "Searching".into();
         let p = self.proxy.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(subs::search(&v, &key, &langs));
+            let _ = tx.send(if words.is_empty() { subs::search(&v, &key, &langs) } else { subs::search_text(&words, &key, &langs) });
             let _ = p.send_event(UserEv::Wake);
         });
         self.pdirty = true;
@@ -4783,7 +5298,11 @@ impl App {
                 self.subs.dl = None;
                 match r {
                     Ok(p) => {
-                        self.cmd(&["sub-add", &p.to_string_lossy(), "select"]);
+                        self.show_saved(&p);
+                        // the user's own pick, not one ArkVid loaded by itself
+                        if !self.subs.auto {
+                            self.series_keep(series::Kind::Sub, true);
+                        }
                         self.subs.status = "Loaded".into();
                         self.toast("Subtitles loaded");
                     }
@@ -5078,9 +5597,13 @@ impl App {
                     self.open_panel(None);
                 }
             }
-            Kind::Up(x, _) => {
-                if self.drag == Some(Act::Seek) && self.view.drag_seek.is_some() {
-                    let t = self.bar.seek_snap(x, self.view.dur, &self.snap_marks());
+            Kind::Up(..) | Kind::Lost => {
+                if let (Some(Act::Seek), Some(held)) = (self.drag, self.view.drag_seek) {
+                    // a lost press ends where the handle last was
+                    let t = if let Kind::Up(x, _) = k { self.bar.seek_snap(x, self.view.dur, &self.snap_marks()) } else { held };
+                    if k == Kind::Lost {
+                        log("seek drag lost the mouse: ended");
+                    }
                     self.scrub_wait = None;
                     self.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
                     self.view.drag_seek = None;
@@ -5201,7 +5724,7 @@ impl App {
                     }
                 }
             }
-            Kind::Up(..) => {
+            Kind::Up(..) | Kind::Lost => {
                 self.ab_press(None);
                 if let Some(from) = self.slide_from.take() {
                     self.ab_note(from);
@@ -5365,8 +5888,8 @@ impl App {
                 }
                 self.ddirty = true;
             }
-            Kind::Up(_, _) => {
-                if let Some((row, _, dragging)) = self.dpress.take() {
+            Kind::Up(..) | Kind::Lost => {
+                if let Some((row, _, dragging)) = self.dpress.take().filter(|_| k != Kind::Lost) {
                     if dragging {
                         if self.dstate.drop_queue {
                             self.pl.queue_selected();
@@ -5412,6 +5935,11 @@ impl App {
     fn key(&mut self, key: &Key) {
         self.hold_cancel();
         let ctrl = self.mods.control_key() || self.mods.super_key();
+        // the Enter that confirmed a file dialog: never fullscreen, a list row or a question
+        if matches!(key, Key::Named(NamedKey::Enter)) && self.edit.is_none() && dialog_recent() {
+            log("enter ignored: a file dialog just closed");
+            return;
+        }
         // a question that is open takes Enter (confirm) and Esc (cancel) before anything else
         let (enter, esc) = (matches!(key, Key::Named(NamedKey::Enter)), matches!(key, Key::Named(NamedKey::Escape)));
         if enter || esc {
@@ -5454,6 +5982,9 @@ impl App {
                 Key::Named(NamedKey::Enter) => {
                     if self.sub_edit == Some(Pw::SubFont) {
                         self.pick_font(usize::MAX);
+                    } else if self.sub_edit == Some(Pw::SubQuery) {
+                        self.sub_commit();
+                        self.search_words();
                     } else {
                         self.sub_commit();
                     }
@@ -5472,8 +6003,11 @@ impl App {
                     }
                     self.edit_fresh = false;
                 }
-                Key::Named(NamedKey::Space) if matches!(self.sub_edit, Some(Pw::SubFont | Pw::FilterRename)) => {
+                Key::Named(NamedKey::Space) if matches!(self.sub_edit, Some(Pw::SubFont | Pw::FilterRename | Pw::SubQuery)) => {
                     if let Some(e) = &mut self.edit {
+                        if std::mem::take(&mut self.edit_fresh) {
+                            e.clear();
+                        }
                         e.push(' ');
                     }
                 }
@@ -5495,12 +6029,13 @@ impl App {
                     }
                     // numbers take digits, a dot and a minus; the hex field hex digits
                     let ok = match self.sub_edit {
-                        Some(Pw::SubFont | Pw::FilterRename) => true,
+                        Some(Pw::SubFont | Pw::FilterRename | Pw::SubQuery) => true,
                         Some(Pw::SubHex) => c.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '#'),
                         _ => c.chars().all(|ch| ch.is_ascii_digit() || ch == '.' || ch == '-'),
                     };
                     if let Some(e) = &mut self.edit {
-                        if ok && e.chars().count() < 48 {
+                        let max = if self.sub_edit == Some(Pw::SubQuery) { 120 } else { 48 };
+                        if ok && e.chars().count() < max {
                             e.push_str(c.as_str());
                         }
                     }
@@ -5987,6 +6522,7 @@ impl ApplicationHandler<UserEv> for App {
             WindowEvent::Moved(_) => {
                 // the menu belongs to where the window was: it closes when the window moves
                 self.close_menu();
+                self.title_press();
                 self.place_osd();
                 if self.pip.is_some() {
                     self.pip_moved = true;
@@ -6006,7 +6542,7 @@ impl ApplicationHandler<UserEv> for App {
                 }
                 self.close_menu();
                 self.size = (s.width, s.height);
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if let Some(sm) = &self.smooth {
                     sm.resize(s.width, s.height);
                 }
@@ -6182,7 +6718,9 @@ impl ApplicationHandler<UserEv> for App {
                     event.logical_key,
                     Key::Named(NamedKey::Control | NamedKey::Shift | NamedKey::Alt | NamedKey::Super | NamedKey::Meta | NamedKey::AltGraph)
                 );
-                if !modifier {
+                // a held Enter repeats: one press is one fullscreen
+                let held_enter = event.repeat && matches!(event.logical_key, Key::Named(NamedKey::Enter));
+                if !modifier && !held_enter {
                     self.key(&event.logical_key);
                 }
             }
@@ -6229,11 +6767,15 @@ impl ApplicationHandler<UserEv> for App {
         if self.mpv.is_none() {
             return;
         }
+        dialog_idle();
         self.overlay_events();
+        #[cfg(windows)]
+        self.title_press();
         self.poll_jobs();
         self.hold_tick();
         self.smooth_tick();
         self.poll_view();
+        self.stream_watch();
         let now = Instant::now();
         // the position is saved every 5 s while playing
         if self.video.is_some() && now - self.last_save > Duration::from_secs(5) {
@@ -6429,14 +6971,32 @@ impl App {
             // arkvid-smooth: the Smooth motion button; arkvid-smooth-stats logs its counts
             // arkvid-smooth <0|1|2>: Disabled, Enabled, Enabled only for this folder
             Some("arkvid-smooth") => self.pick_smooth(a.get(1).and_then(|m| m.parse().ok()).unwrap_or(1)),
+            // arkvid-smooth-engine ezs|apple: the Mac's engine, as the menu sets it
+            #[cfg(target_os = "macos")]
+            Some("arkvid-smooth-engine") => self.pick_engine((a.get(1).map(String::as_str) == Some("apple")) as u8),
+            // arkvid-smooth-break error|hang: the smoothing thread fails that way
+            #[cfg(windows)]
+            Some("arkvid-smooth-break") => {
+                if let Some(sm) = &self.smooth {
+                    sm.test_break(if a.get(1).map(String::as_str) == Some("hang") { 2 } else { 1 });
+                }
+            }
             Some("arkvid-smooth-stats") => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if let Some(sm) = &self.smooth {
                     let (m, h, p) = sm.counts();
                     log(&format!("smooth stats: made {m}, held {h}, shown {p}, latency {:.1} ms", sm.latency().as_secs_f64() * 1000.0));
                 }
             }
             // arkvid-style: the Bar style panel, as its button opens it
+            // arkvid-audio-track <row>: a row of the Audio track menu; arkvid-sub-file <path>:
+            // what Load File does with the chosen file
+            Some("arkvid-audio-track") => self.pick_track(a.get(1).and_then(|v| v.parse().ok()).unwrap_or(0)),
+            Some("arkvid-sub-file") => {
+                if let Some(p) = a.get(1) {
+                    self.load_sub(p);
+                }
+            }
             Some("arkvid-style") => self.act(Act::Style, false, 0.0),
             Some("arkvid-subsearch") => self.search_subs(false),
             // arkvid-restart: act as if an update was swapped in
@@ -6491,6 +7051,7 @@ impl App {
                 match a.get(3).map(String::as_str) {
                     Some("down") => self.bar_event(Kind::Down(n(1), n(2) - top, false)),
                     Some("up") => self.bar_event(Kind::Up(n(1), n(2) - top)),
+                    Some("lost") => self.bar_event(Kind::Lost),
                     _ => self.bar_event(Kind::Move(n(1), n(2) - top)),
                 }
             }
@@ -6563,8 +7124,8 @@ const MEDIA_KEYS: &[(&str, &str)] = &[
     ("STOP", "script-message arkvid-media stop"),
     ("NEXT", "script-message arkvid-media next"),
     ("PREV", "script-message arkvid-media prev"),
-    ("FORWARD", "seek 10"),
-    ("REWIND", "seek -10"),
+    ("FORWARD", "seek 10 relative+exact"),
+    ("REWIND", "seek -10 relative+exact"),
 ];
 
 /// mpv events on their own thread; every event wakes the UI.
@@ -6807,7 +7368,8 @@ fn main() {
         // absolute: the encode runs in a temp folder
         let src = std::path::absolute(&args[1]).unwrap_or_else(|_| PathBuf::from(&args[1]));
         // ARKVID_EXPORT_SMOOTH=1: the export with EZS Smooth Motion's frames (a test hook)
-        let fx = std::env::var_os("ARKVID_EXPORT_SMOOTH").map(|_| export::Effects { smooth: true, ..Default::default() });
+        // ARKVID_EXPORT_SMOOTH=apple: the Mac's Apple engine instead of EZS-Core
+        let fx = std::env::var_os("ARKVID_EXPORT_SMOOTH").map(|v| export::Effects { smooth: true, smooth_apple: cfg!(target_os = "macos") && v == "apple", ..Default::default() });
         export::export(src, range, mode, args[5].parse().unwrap_or(100), None, fx, tx);
         for m in rx.try_iter() {
             println!("{m:?}");
@@ -6978,10 +7540,24 @@ fn main() {
         audio_lost: None,
         audio_doubt: None,
         audio_aid: 0,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         smooth: None,
         smooth_delay: 0.0,
         smooth_hz_at: None,
+        #[cfg(windows)]
+        smooth_seen: None,
+        #[cfg(windows)]
+        smooth_fails: Vec::new(),
+        #[cfg(windows)]
+        smooth_broken: 0,
+        sound_at: (0.0, 0.0, Instant::now()),
+        sound_still: 0,
+        sound_tries: 0,
+        video_tries: 0,
+        sound_end: None,
+        series_on: false,
+        #[cfg(target_os = "macos")]
+        smooth_on_engine: None,
         fps_at: None,
         fps_shown: None,
         held: None,

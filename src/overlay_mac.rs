@@ -21,6 +21,9 @@ pub enum Kind {
     Up(f32, f32),
     Wheel(f32),
     Leave,
+    /// the press ended without a release (Windows: another window took the mouse)
+    #[allow(dead_code)]
+    Lost,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -28,6 +28,16 @@ pub fn sizing() -> bool {
         || SIZED_AT.lock().ok().and_then(|t| *t).is_some_and(|t| t.elapsed().as_millis() < 600)
 }
 
+/// The interface window a mouse button went down on, until its release.
+static PRESSED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// A press on the title bar since the last `take_title_press`.
+static TITLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn take_title_press() -> bool {
+    TITLE.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn set_bar_edge(px: i32) {
     BAR_EDGE.store(px, std::sync::atomic::Ordering::Relaxed);
 }
@@ -58,6 +68,8 @@ pub enum Kind {
     Up(f32, f32),
     Wheel(f32),
     Leave,
+    /// the press ended without a release: another window took the mouse
+    Lost,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -139,10 +151,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
             SetCapture(h);
+            PRESSED.store(h as isize, std::sync::atomic::Ordering::Relaxed);
             let (x, y) = xy(lp);
             push(h, Kind::Down(x, y, msg == WM_RBUTTONDOWN));
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
+            PRESSED.store(0, std::sync::atomic::Ordering::Relaxed);
             ReleaseCapture();
             let (x, y) = xy(lp);
             push(h, Kind::Up(x, y));
@@ -153,6 +167,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         WM_MOUSELEAVE => push(h, Kind::Leave),
+        // Alt+Tab or a window in front mid-drag: no release comes. A seek drag kept the
+        // sound silent and the video paused from then on.
+        WM_CAPTURECHANGED if lp != h as isize && PRESSED.swap(0, std::sync::atomic::Ordering::Relaxed) == h as isize => push(h, Kind::Lost),
         _ => {}
     }
     DefWindowProcW(h, msg, wp, lp)
@@ -488,6 +505,13 @@ pub fn hook_main(hwnd: isize) {
 
 unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     use std::sync::atomic::Ordering::Relaxed;
+    // a press on the title bar (its caption, icon or buttons) closes an open panel
+    if matches!(msg, WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN) && matches!(wp as u32, HTCAPTION | HTSYSMENU | HTMINBUTTON | HTMAXBUTTON) {
+        TITLE.store(true, Relaxed);
+        if let Some(w) = WAKE.get() {
+            w();
+        }
+    }
     let bits = ASPECT.load(Relaxed);
     if msg == WM_SIZING && bits != 0 {
         let a = f32::from_bits(bits) as f64;
