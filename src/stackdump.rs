@@ -7,6 +7,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::errors::note;
+
 static BEAT: AtomicU64 = AtomicU64::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
 static QUIET: AtomicU32 = AtomicU32::new(0);
@@ -234,19 +236,5 @@ fn dump() {
         note(&format!("{} ms: main thread silent; stack:
 {}", now_ms(), lines.join("
 ")));
-    }
-}
-
-/// A line in `freeze.log`. Past 1 MB the log starts over, so it never grows without end.
-pub fn note(line: &str) {
-    use std::io::Write;
-    let d = crate::config::local_dir();
-    let _ = std::fs::create_dir_all(&d);
-    let p = d.join("freeze.log");
-    if std::fs::metadata(&p).map(|m| m.len() > 1 << 20).unwrap_or(false) {
-        let _ = std::fs::remove_file(&p);
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-        let _ = writeln!(f, "ArkVid {}: {line}", env!("CARGO_PKG_VERSION"));
     }
 }

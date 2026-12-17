@@ -10,7 +10,7 @@ use objc2::{
 };
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 
-fn window_of(view: isize) -> *mut AnyObject {
+pub fn window_of(view: isize) -> *mut AnyObject {
     let view = view as *mut AnyObject;
     if view.is_null() {
         return std::ptr::null_mut();
@@ -250,6 +250,20 @@ pub fn hook_reopen(on_reopen: Box<dyn Fn() + Send + Sync>) {
         let imp: Imp = std::mem::transmute(reopen as unsafe extern "C-unwind" fn(_, _, _, _) -> _);
         ffi::class_replaceMethod(cls, sel!(applicationShouldHandleReopen:hasVisibleWindows:), imp, c"B@:@B".as_ptr());
     }
+}
+
+/// Any part of the window can be seen: not covered, minimised or on another space
+/// (NSWindowOcclusionStateVisible, 1 << 1). Test hook: ARKVID_TEST_VISIBLE=1|0.
+pub fn visible(view: isize) -> bool {
+    if let Ok(v) = std::env::var("ARKVID_TEST_VISIBLE") {
+        return v == "1";
+    }
+    let win = window_of(view);
+    if win.is_null() {
+        return false;
+    }
+    let s: usize = unsafe { msg_send![win, occlusionState] };
+    s & 2 != 0
 }
 
 /// The window is in native full screen (NSWindowStyleMaskFullScreen, 1 << 14).

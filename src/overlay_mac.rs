@@ -7,9 +7,9 @@
 use std::sync::{Mutex, OnceLock};
 
 use objc2::{
-    class, msg_send,
+    class, ffi, msg_send,
     rc::Retained,
-    runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
+    runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Imp, Sel},
     sel,
 };
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
@@ -21,8 +21,7 @@ pub enum Kind {
     Up(f32, f32),
     Wheel(f32),
     Leave,
-    /// the press ended without a release (Windows: another window took the mouse)
-    #[allow(dead_code)]
+    /// the press ended and its release never came (check_lost)
     Lost,
 }
 
@@ -49,6 +48,73 @@ pub fn take_events() -> Vec<OvEvent> {
 /// Set once: how an interface view wakes the event loop.
 pub fn set_wake(wake: Box<dyn Fn() + Send + Sync>) {
     let _ = WAKE.set(wake);
+}
+
+/// The interface view a mouse button went down on, until its release, and since when no
+/// button is down.
+static PRESSED: Mutex<Option<(u8, Option<std::time::Instant>)>> = Mutex::new(None);
+
+fn buttons() -> usize {
+    unsafe { msg_send![class!(NSEvent), pressedMouseButtons] }
+}
+
+/// Note a press. A posted test press holds no real button, so nothing would tell it from a
+/// lost one; ARKVID_TEST_REAL_PRESS=1 counts it as real.
+fn pressed(this: &AnyObject) {
+    if buttons() != 0 || std::env::var_os("ARKVID_TEST_REAL_PRESS").is_some() {
+        *PRESSED.lock().unwrap() = Some((id_of(this), None));
+    }
+}
+
+/// Each tick: a press whose button is up, and whose release has not come for 200 ms, is
+/// lost (a system dialog or the lock screen took the mouse). A seek drag kept the sound
+/// silent and the video paused from then on.
+pub fn check_lost() {
+    let mut p = PRESSED.lock().unwrap();
+    let Some((id, up)) = *p else { return };
+    if buttons() != 0 {
+        *p = Some((id, None));
+        return;
+    }
+    match up {
+        None => *p = Some((id, Some(std::time::Instant::now()))),
+        Some(t) if t.elapsed().as_millis() >= 200 => {
+            *p = None;
+            EVENTS.lock().unwrap().push(OvEvent { id, kind: Kind::Lost });
+        }
+        _ => {}
+    }
+}
+
+/// A press on the title bar since the last `take_title_press`.
+static TITLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn take_title_press() -> bool {
+    TITLE.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The window class's own sendEvent:, which `send_event` calls on.
+static SEND: OnceLock<Imp> = OnceLock::new();
+
+/// Every event of the window passes here first: a press above the content is one on the
+/// title bar (its text or its buttons). AppKit drags the window itself and tells no one.
+unsafe extern "C-unwind" fn send_event(this: *mut AnyObject, cmd: Sel, ev: *mut AnyObject) {
+    let kind: usize = msg_send![ev, type];
+    // NSEventTypeLeftMouseDown 1, RightMouseDown 3
+    if kind == 1 || kind == 3 {
+        let p: NSPoint = msg_send![ev, locationInWindow];
+        let r: NSRect = msg_send![this, contentLayoutRect];
+        if p.y >= r.origin.y + r.size.height {
+            TITLE.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(w) = WAKE.get() {
+                w();
+            }
+        }
+    }
+    if let Some(f) = SEND.get() {
+        let f: unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) = std::mem::transmute(*f);
+        f(this, cmd, ev);
+    }
 }
 
 fn id_of(this: &AnyObject) -> u8 {
@@ -123,14 +189,17 @@ extern "C-unwind" fn on_move(this: &AnyObject, _: Sel, ev: *mut AnyObject) {
 }
 extern "C-unwind" fn on_down(this: &AnyObject, _: Sel, ev: *mut AnyObject) {
     let (x, y) = unsafe { at(this, ev) };
+    pressed(this);
     push(this, Kind::Down(x, y, false));
 }
 extern "C-unwind" fn on_rdown(this: &AnyObject, _: Sel, ev: *mut AnyObject) {
     let (x, y) = unsafe { at(this, ev) };
+    pressed(this);
     push(this, Kind::Down(x, y, true));
 }
 extern "C-unwind" fn on_up(this: &AnyObject, _: Sel, ev: *mut AnyObject) {
     let (x, y) = unsafe { at(this, ev) };
+    *PRESSED.lock().unwrap() = None;
     push(this, Kind::Up(x, y));
 }
 extern "C-unwind" fn on_exit(this: &AnyObject, _: Sel, _ev: *mut AnyObject) {
@@ -444,9 +513,18 @@ pub fn set_aspect(a: f32) {
     }
 }
 
-/// Remember the main window's content view for set_aspect.
+/// Remember the main window's content view for set_aspect, and watch its title bar.
 pub fn hook_main(hwnd: isize) {
     MAIN_VIEW.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+    let Some(win) = (unsafe { crate::mac::window_of(hwnd).as_ref() }) else { return };
+    unsafe {
+        let cls = win.class() as *const AnyClass as *mut AnyClass;
+        let Some(own) = win.class().instance_method(sel!(sendEvent:)).map(|m| m.implementation()) else { return };
+        if SEND.set(own).is_ok() {
+            let imp: Imp = std::mem::transmute(send_event as unsafe extern "C-unwind" fn(_, _, _));
+            ffi::class_replaceMethod(cls, sel!(sendEvent:), imp, c"v@:@".as_ptr());
+        }
+    }
 }
 
 /// Move `path` to the Trash (NSFileManager trashItemAtURL).

@@ -113,6 +113,10 @@ struct Shared {
     /// why the thread ended, for the OSD
     error: Mutex<Option<String>>,
     stop: Mutex<bool>,
+    /// frames mpv announced (the update callback)
+    rings: AtomicU32,
+    /// test hook (pipe arkvid-smooth-break): 1 an error, 2 a hang
+    test_break: AtomicU32,
 }
 
 impl Shared {
@@ -137,6 +141,7 @@ pub fn start_video(w: u32, h: u32) {
 
 fn wake() {
     if let Some(s) = CURRENT.lock().unwrap().as_ref() {
+        s.rings.fetch_add(1, Ordering::Relaxed);
         s.ring();
     }
 }
@@ -151,6 +156,8 @@ pub struct Smooth {
     view: *mut AnyObject,
     thread: Option<std::thread::JoinHandle<()>>,
     born: Instant,
+    /// since when mpv plays in a window that can be seen (`failure`)
+    playing_at: std::cell::Cell<Option<Instant>>,
 }
 
 /// Take the drawing over from the GL layer, unless this instance was stopped or
@@ -363,6 +370,8 @@ impl Smooth {
             taken: Mutex::new(None),
             error: Mutex::new(None),
             stop: Mutex::new(false),
+            rings: AtomicU32::new(0),
+            test_break: AtomicU32::new(0),
         });
         *CURRENT.lock().unwrap() = Some(shared.clone());
         // The engine's shaders take seconds to build (4.8 s measured): the thread takes the
@@ -370,6 +379,12 @@ impl Smooth {
         // waits. Until then, and after a failure, the GL layer keeps drawing.
         let (tx, rx) = mpsc::channel::<Result<(), String>>();
         let sh = shared.clone();
+        // the threads' own hold on the layer: a thread that hangs outlives the view
+        unsafe {
+            let _: *mut AnyObject = msg_send![layer, retain];
+            // `new` gave this function one too; the view and the threads keep theirs
+            let _: () = msg_send![layer, release];
+        }
         let job = SendObj((device, layer as usize));
         let spawned = std::thread::Builder::new().name("smooth".into()).spawn(move || {
             let SendObj((device, layer)) = job;
@@ -378,6 +393,9 @@ impl Smooth {
                 give_back(&sh);
                 *sh.error.lock().unwrap() = Some(e.clone());
                 let _ = tx.send(Err(e));
+            }
+            unsafe {
+                let _: () = msg_send![layer as *mut AnyObject, release];
             }
         });
         let undo = |shared: &Arc<Shared>| {
@@ -392,6 +410,9 @@ impl Smooth {
             Ok(t) => t,
             Err(e) => {
                 undo(&shared);
+                unsafe {
+                    let _: () = msg_send![layer, release];
+                }
                 return Err(e.to_string());
             }
         };
@@ -401,20 +422,23 @@ impl Smooth {
                 undo(&shared);
                 Err(e)
             }
-            _ => Ok(Smooth { shared, view: mview, thread: Some(thread), born: Instant::now() }),
+            _ => Ok(Smooth { shared, view: mview, thread: Some(thread), born: Instant::now(), playing_at: std::cell::Cell::new(None) }),
         }
     }
 
     /// Why smoothing failed, if it did: the thread ended with an error, no picture came
-    /// within 3 s of the take-over while mpv plays, or the engine took over 20 s to build.
-    /// `playing`: mpv is not paused or waiting.
+    /// within 3 s of the take-over while mpv plays and announced frames (a music file with
+    /// a cover announces none), or the engine took over 20 s to build.
+    /// `playing`: mpv is not paused or waiting, and the window can be seen.
     pub fn failure(&self, playing: bool) -> Option<String> {
+        let since = if playing { Some(self.playing_at.get().unwrap_or_else(Instant::now)) } else { None };
+        self.playing_at.set(since);
         if let Some(e) = self.shared.error.lock().unwrap().clone() {
             return Some(e);
         }
         let taken = *self.shared.taken.lock().unwrap();
         match taken {
-            Some(t) if playing && t.elapsed() > Duration::from_secs(3) && self.shared.presents.load(Ordering::Relaxed) == 0 => {
+            Some(t) if self.shared.rings.load(Ordering::Relaxed) >= 2 && t.elapsed() > Duration::from_secs(3) && since.is_some_and(|s| s.elapsed() > Duration::from_secs(3)) && self.shared.presents.load(Ordering::Relaxed) == 0 => {
                 Some(if self.shared.drawn.load(Ordering::Relaxed) == 0 { "no frame from mpv within 3 s".into() } else { "no picture shown within 3 s".into() })
             }
             None if self.born.elapsed() > Duration::from_secs(20) => Some("the engine did not start within 20 s".into()),
@@ -462,18 +486,38 @@ impl Smooth {
         (self.shared.made.load(Ordering::Relaxed), self.shared.held.load(Ordering::Relaxed), self.shared.presents.load(Ordering::Relaxed))
     }
 
+    /// Frames mpv announced so far, and pictures shown: the first moving while the second
+    /// stands still is a hang.
+    pub fn progress(&self) -> (u32, u32) {
+        (self.shared.rings.load(Ordering::Relaxed), self.shared.presents.load(Ordering::Relaxed))
+    }
+
+    /// Test hook: 1 ends the thread with an error, 2 hangs it.
+    pub fn test_break(&self, how: u32) {
+        self.shared.test_break.store(how, Ordering::Relaxed);
+        self.shared.ring();
+    }
+
     /// End the threads, remove the Metal view and give the layer the drawing back.
-    /// Main thread.
-    pub fn stop(mut self) {
+    /// False: the thread hangs; it is left behind. Main thread.
+    pub fn stop(mut self) -> bool {
         *self.shared.stop.lock().unwrap() = true;
         self.shared.ring();
         // A thread still building the engine (seconds) is left to end on its own: it
         // sees `stop` and never takes the drawing over (`take_over`). Joined, the window
         // waited for the build.
         let building = self.shared.taken.lock().unwrap().is_none();
+        let mut ended = true;
         if let Some(t) = self.thread.take() {
             if !building {
-                let _ = t.join();
+                let t0 = Instant::now();
+                while !t.is_finished() && t0.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                ended = t.is_finished();
+                if ended {
+                    let _ = t.join();
+                }
             }
         }
         give_back(&self.shared);
@@ -484,6 +528,7 @@ impl Smooth {
         unsafe {
             let _: () = msg_send![self.view, removeFromSuperview];
         }
+        ended
     }
 }
 
@@ -834,6 +879,13 @@ fn run(engine: Engine, device: Retained<ProtocolObject<dyn MTLDevice>>, layer: u
     // EZS-Core on the same device the layer shows on
     let core = match engine {
         Engine::Ezs => {
+            // one build at a time: turned on and off 8 times on a cold shader cache, 8 builds
+            // ran at once and the last took over 14 s. The next one finds the cache warm.
+            static BUILD: Mutex<()> = Mutex::new(());
+            let _one = BUILD.lock().unwrap_or_else(|e| e.into_inner());
+            if *sh.stop.lock().unwrap() {
+                return Ok(());
+            }
             let gpu = ezs_core::Gpu::with_device(device.clone()).map_err(|e| e.to_string())?;
             let shaders = ezs_core::rife::Shaders::new(&gpu).map_err(|e| e.to_string())?;
             let weights = ezs_core::rife::Weights::new(&gpu).map_err(|e| e.to_string())?;
@@ -938,6 +990,13 @@ fn run(engine: Engine, device: Retained<ProtocolObject<dyn MTLDevice>>, layer: u
     let result = (|| -> Result<(), String> {
         loop {
             let _pool = Pool::new();
+            match sh.test_break.swap(0, Ordering::Relaxed) {
+                1 => return Err("test: broken on purpose".into()),
+                2 => loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                },
+                _ => {}
+            }
             {
                 let mut g = sh.rang.lock().unwrap();
                 while !*g {

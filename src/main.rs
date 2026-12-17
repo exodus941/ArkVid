@@ -651,11 +651,8 @@ struct App {
     smooth_hz_at: Option<Instant>,
     /// frames announced and shown when the picture last moved (smooth_watch), the recent
     /// failures, and whether smoothing gave up: 1 until it is turned on again, 2 for good (a hang)
-    #[cfg(windows)]
     smooth_seen: Option<(u32, u32, Instant)>,
-    #[cfg(windows)]
     smooth_fails: Vec<Instant>,
-    #[cfg(windows)]
     smooth_broken: u8,
     /// the sound's and the video's position at the last look (stream_watch), how many looks
     /// the sound stood still, the reopens since it last moved, and the times the video
@@ -1782,7 +1779,7 @@ impl App {
         // an engine change while running stops and starts again
         #[cfg(target_os = "macos")]
         {
-            let want = self.smooth_mode() > 0 && self.video.is_some();
+            let want = self.smooth_mode() > 0 && self.video.is_some() && self.smooth_broken == 0;
             let engine = self.smooth_engine();
             if want && self.smooth_on_engine.is_some_and(|e| e != engine) {
                 if let Some(sm) = self.smooth.take() {
@@ -1845,6 +1842,11 @@ impl App {
             self.cfg.save();
         }
         log(&format!("smooth engine {name}"));
+        // another engine, picked by hand, gets its own tries
+        if self.smooth_broken == 1 {
+            self.smooth_broken = 0;
+        }
+        self.smooth_fails.clear();
         self.apply_smooth();
         self.pdirty = true;
     }
@@ -1853,25 +1855,7 @@ impl App {
     /// long as the picture does. Once a second, the lowest refresh rate of the monitors the
     /// window touches (it moves, or spans two).
     fn smooth_tick(&mut self) {
-        // a failure after the start (no picture within 3 s, an engine error): the GL
-        // layer draws again, and the OSD says why, as a failed start does
-        #[cfg(target_os = "macos")]
-        if self.smooth.is_some() {
-            let playing = self.mpv().get("core-idle").as_deref() == Some("no");
-            if let Some(e) = self.smooth.as_ref().and_then(|s| s.failure(playing)) {
-                if let Some(sm) = self.smooth.take() {
-                    sm.stop();
-                }
-                log(&format!("smooth motion failed: {e}"));
-                self.side.smooth = false;
-                self.smooth_on_engine = None;
-                self.set("audio-delay", "0");
-                self.smooth_delay = 0.0;
-                self.osd(format!("EZS Smooth Motion failed: {e}"), false);
-                self.pdirty = true;
-            }
-        }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.smooth_watch();
         #[cfg(any(windows, target_os = "macos"))]
         if let Some(sm) = &self.smooth {
@@ -1898,17 +1882,30 @@ impl App {
         }
     }
 
-    /// Windows: smoothing that fails or hangs while the video plays. The picture stood still
+    /// Smoothing that fails or hangs while the video plays. The picture stood still
     /// and the sound played on, with nothing to notice it. It restarts; after three
     /// restarts in five minutes, or a hang that cannot be ended, the video goes on without
     /// smoothing and the OSD says so. Each one is a line in freeze.log.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn smooth_watch(&mut self) {
         let Some(sm) = &self.smooth else {
             self.smooth_seen = None;
             return;
         };
+        #[cfg(windows)]
         let mut why = sm.failure();
+        // macOS hands out no drawable to a window nobody can see: no picture is no fault there
+        #[cfg(target_os = "macos")]
+        let seen = mac::visible(self.hwnd);
+        #[cfg(target_os = "macos")]
+        let mut why = sm.failure(seen && self.mpv().get("core-idle").as_deref() == Some("no"));
+        #[cfg(target_os = "macos")]
+        if !seen {
+            self.smooth_seen = None;
+            if why.is_none() {
+                return;
+            }
+        }
         if why.is_none() {
             // frames announced and none shown for 1.5 s
             let (rings, shown) = sm.progress();
@@ -1918,7 +1915,9 @@ impl App {
                         why = Some(format!("no picture for 1.5 s, {} frames waiting", rings - r));
                     }
                 }
-                Some((_, p, _)) if p == shown && !self.view.paused => {}
+                // nothing waits yet: the 1.5 s count from the frames that wait, not from the
+                // last picture (an engine build, a stall of the network)
+                Some((r, p, _)) if p == shown && !self.view.paused => self.smooth_seen = Some((r, p, Instant::now())),
                 _ => self.smooth_seen = Some((rings, shown, Instant::now())),
             }
         }
@@ -1928,14 +1927,20 @@ impl App {
         self.smooth_fails.push(Instant::now());
         let n = self.smooth_fails.len();
         let Some(sm) = self.smooth.take() else { return };
+        // the Mac's GL layer draws again by itself (vo=libmpv stays)
+        #[cfg(windows)]
         self.set("vo", "gpu-next");
         let ended = sm.stop();
+        #[cfg(target_os = "macos")]
+        {
+            self.smooth_on_engine = None;
+        }
         self.set("audio-delay", "0");
         self.smooth_delay = 0.0;
         let again = ended && n <= 3;
         let line = format!("smooth motion failed ({n} in 5 min): {why}; {}", if again { "restarting" } else { "off" });
         log(&line);
-        stackdump::note(&line);
+        errors::note(&line);
         if again {
             self.apply_smooth();
         } else {
@@ -2012,8 +2017,7 @@ impl App {
         }
         for l in lines {
             log(&l);
-            #[cfg(windows)]
-            stackdump::note(&l);
+            errors::note(&l);
         }
     }
 
@@ -2075,7 +2079,6 @@ impl App {
         }
         // the folder's setting lives in the settings file; the file's own is for "Enabled"
         self.side.smooth = mode == 1;
-        #[cfg(windows)]
         if mode > 0 {
             // turned on again by hand after it gave up
             if self.smooth_broken == 2 {
@@ -2634,7 +2637,6 @@ impl App {
 
     /// A click on the title bar, or a drag by it, closes the open panel and menu (the
     /// user, 2026-12-16). A question, the subtitle key form and the playlist stay.
-    #[cfg(windows)]
     fn title_press(&mut self) {
         if !overlay_win::take_title_press() {
             return;
@@ -6546,6 +6548,8 @@ impl ApplicationHandler<UserEv> for App {
                 if let Some(sm) = &self.smooth {
                     sm.resize(s.width, s.height);
                 }
+                // pictures of the old size are dropped while the size changes: no hang
+                self.smooth_seen = None;
                 self.place_bar(true);
                 self.place_osd();
                 self.pdirty = true;
@@ -6768,8 +6772,9 @@ impl ApplicationHandler<UserEv> for App {
             return;
         }
         dialog_idle();
+        #[cfg(target_os = "macos")]
+        overlay_win::check_lost();
         self.overlay_events();
-        #[cfg(windows)]
         self.title_press();
         self.poll_jobs();
         self.hold_tick();
@@ -6975,7 +6980,7 @@ impl App {
             #[cfg(target_os = "macos")]
             Some("arkvid-smooth-engine") => self.pick_engine((a.get(1).map(String::as_str) == Some("apple")) as u8),
             // arkvid-smooth-break error|hang: the smoothing thread fails that way
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Some("arkvid-smooth-break") => {
                 if let Some(sm) = &self.smooth {
                     sm.test_break(if a.get(1).map(String::as_str) == Some("hang") { 2 } else { 1 });
@@ -7544,11 +7549,8 @@ fn main() {
         smooth: None,
         smooth_delay: 0.0,
         smooth_hz_at: None,
-        #[cfg(windows)]
         smooth_seen: None,
-        #[cfg(windows)]
         smooth_fails: Vec::new(),
-        #[cfg(windows)]
         smooth_broken: 0,
         sound_at: (0.0, 0.0, Instant::now()),
         sound_still: 0,

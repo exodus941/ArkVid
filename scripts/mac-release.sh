@@ -45,6 +45,8 @@ done
 # release carries only ArkVid-macOS-patches.json, which lists each one
 if [ ${#patches[@]} -gt 0 ]; then
   git clone -q --depth 1 -b patches "https://github.com/$REPO.git" "$WORK/pb"
+  # older Mac patches go: no list on a release names them any more
+  rm -f "$WORK/pb"/ArkVid-macOS-*.zpatch
   cp "${patches[@]}" "$WORK/pb/"
   sep=""; printf '[' > "$WORK/ArkVid-macOS-patches.json"
   for p in "${patches[@]}"; do
@@ -59,7 +61,9 @@ fi
 
 if [ $AHEAD = 1 ]; then
   # the Windows release stays: Windows copies read their exe from it until Windows catches up
-  gh release create "v$VER" "${assets[@]}" -R $REPO --title "ArkVid $VER" --notes-file "$HERE/tools/release-notes.md"
+  # (README links Windows users to the latest release, which now has no exe: say where it is)
+  { printf 'Mac files. The newest Windows version is [%s](https://github.com/%s/releases/tag/v%s).\n\n' "$newest" "$REPO" "$newest"; tr -d '\r' < "$HERE/tools/release-notes.md"; } > "$WORK/notes.md"
+  gh release create "v$VER" "${assets[@]}" -R $REPO --title "ArkVid $VER" --notes-file "$WORK/notes.md"
 else
   gh release upload "v$VER" "${assets[@]}" -R $REPO --clobber
 fi
