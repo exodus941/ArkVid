@@ -241,7 +241,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 | S | Subtitles panel |
 | E | EZS Smooth Motion on for this video, or off (outside the playlist drawer) |
 | A | Next audio track (only with more than one) |
-| Up / Down, Enter (Snapshot, Zoom, Subtitles, Markers, Filters panel) | Move through the list (snapshot kinds, zoom levels, subtitle tracks, markers, filter presets) and pick the lit row. While one of these panels is open, the keys do not change the volume or go fullscreen. |
+| Up / Down, Enter (Snapshot, Zoom, Subtitles, Markers, Filters panel) | Move through the list (snapshot kinds, zoom levels, subtitle tracks, markers, filter presets) and pick the lit row. While one of these panels is open, the keys do not change the volume. |
 | Z | Zoom panel |
 | B | Smart Black Bar Removal |
 | H | HDR Fixer |
@@ -255,7 +255,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 | E, Delete, Enter (drawer) | Queue, remove, play the selected rows |
 | Ctrl + O | Add files |
 | Ctrl + B | Next bar style |
-| F, Enter, double-click | Fullscreen; in picture-in-picture, F goes back to the full window in fullscreen |
+| F, Alt+Enter (Ctrl+Cmd+F on the Mac), double-click | Fullscreen; Enter alone does nothing in the player (the user, 2026-12-19); in picture-in-picture, F goes back to the full window in fullscreen |
 | Esc | Close a panel, the drawer or fullscreen; with nothing open, open files |
 
 ## Like ArkImage

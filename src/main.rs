@@ -18,6 +18,19 @@ macro_rules! ctrl {
         "Cmd"
     };
 }
+/// The fullscreen shortcut on each system
+#[cfg(not(target_os = "macos"))]
+macro_rules! full_key {
+    () => {
+        "Alt+Enter"
+    };
+}
+#[cfg(target_os = "macos")]
+macro_rules! full_key {
+    () => {
+        "Ctrl+Cmd+F"
+    };
+}
 #[cfg(not(target_os = "macos"))]
 macro_rules! alt {
     () => {
@@ -746,29 +759,6 @@ fn log(msg: &str) {
     if std::env::var_os("ARKVID_DUMP_BAR").is_some() || std::env::var_os("ARKVID_LOG").is_some() {
         eprintln!("[{:>6}] {msg}", START.get().map(|t| t.elapsed().as_millis()).unwrap_or(0));
     }
-}
-
-/// How long after a file dialog closes Enter does nothing in the player (the user's call:
-/// "a few seconds"). Text fields still take it.
-const DIALOG_ENTER: Duration = Duration::from_secs(3);
-
-/// When a file dialog last closed, and whether the window has gone idle since: work after
-/// the dialog (a snapshot written, a file opened) holds the keys back, so the time counts
-/// from the first idle moment after it.
-static DIALOG: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
-
-fn dialog_closed() {
-    *DIALOG.lock().unwrap() = Some((Instant::now(), false));
-}
-
-fn dialog_idle() {
-    if let Some(d) = DIALOG.lock().unwrap().as_mut().filter(|d| !d.1) {
-        *d = (Instant::now(), true);
-    }
-}
-
-fn dialog_recent() -> bool {
-    DIALOG.lock().unwrap().is_some_and(|d| d.0.elapsed() < DIALOG_ENTER)
 }
 
 impl App {
@@ -2534,7 +2524,6 @@ impl App {
         // a test copy never shows it: one came up from an Esc with no panel open
         let f = if std::env::var_os("ARKVID_TEST_SAVE_AS").is_some() { Vec::new() } else { overlay_win::open_files(self.hwnd, title, filter, multi) };
         log(&format!("open dialog \"{title}\": {} files", f.len()));
-        dialog_closed();
         f
     }
 
@@ -2547,7 +2536,6 @@ impl App {
             Ok(a) => Some(Path::new(&a).join(name).display().to_string()),
             Err(_) => overlay_win::save_file(self.hwnd, title, dir, name, ext, kind),
         };
-        dialog_closed();
         if r.is_none() {
             log("save dialog cancelled");
         }
@@ -5937,9 +5925,15 @@ impl App {
     fn key(&mut self, key: &Key) {
         self.hold_cancel();
         let ctrl = self.mods.control_key() || self.mods.super_key();
-        // the Enter that confirmed a file dialog: never fullscreen, a list row or a question
-        if matches!(key, Key::Named(NamedKey::Enter)) && self.edit.is_none() && dialog_recent() {
-            log("enter ignored: a file dialog just closed");
+        // Fullscreen: Alt+Enter on Windows, Ctrl+Cmd+F on the Mac, as other apps there;
+        // Enter alone never (the user, 2026-12-19). The Enter that confirmed a file dialog
+        // kept reaching the player and toggled it.
+        #[cfg(not(target_os = "macos"))]
+        let full = matches!(key, Key::Named(NamedKey::Enter)) && self.mods.alt_key();
+        #[cfg(target_os = "macos")]
+        let full = matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("f")) && self.mods.control_key() && self.mods.super_key();
+        if full {
+            self.toggle_fullscreen();
             return;
         }
         // a question that is open takes Enter (confirm) and Esc (cancel) before anything else
@@ -6126,7 +6120,6 @@ impl App {
                     self.play_entry(e);
                 }
             }
-            Key::Named(NamedKey::Enter) => self.toggle_fullscreen(),
             Key::Named(NamedKey::Delete) if drawer_keys => {
                 self.pl.remove_selected();
                 self.sync_next();
@@ -6722,7 +6715,7 @@ impl ApplicationHandler<UserEv> for App {
                     event.logical_key,
                     Key::Named(NamedKey::Control | NamedKey::Shift | NamedKey::Alt | NamedKey::Super | NamedKey::Meta | NamedKey::AltGraph)
                 );
-                // a held Enter repeats: one press is one fullscreen
+                // a held Alt+Enter repeats: one press is one fullscreen
                 let held_enter = event.repeat && matches!(event.logical_key, Key::Named(NamedKey::Enter));
                 if !modifier && !held_enter {
                     self.key(&event.logical_key);
@@ -6771,7 +6764,6 @@ impl ApplicationHandler<UserEv> for App {
         if self.mpv.is_none() {
             return;
         }
-        dialog_idle();
         #[cfg(target_os = "macos")]
         overlay_win::check_lost();
         self.overlay_events();

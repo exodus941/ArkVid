@@ -64,7 +64,7 @@ impl Act {
             Act::Bars => "Smart Black Bar Removal (B)", Act::Hdr => "HDR Fixer (H)",
             Act::Color => "Colour Correction (G)", Act::Filter => "Filters (V)", Act::Snap => "Snapshot (W)",
             Act::Mute => "Mute (M)", Act::Vol => "Volume (Up / Down, wheel)", Act::Seek => "Seek (Left / Right)", Act::MarkAdd => "Add a marker here (K)", Act::Markers => "Markers (Shift+K)",
-            Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time (D)", Act::Style => concat!("Settings and bar style (", ctrl!(), "+B)"), Act::List => "Playlist (P)", Act::Full => "Fullscreen (F, double-click)", Act::Top => "Always on top (T)", Act::Pip => "Picture-in-picture (U)", Act::Back5 => "Back 5 s (Left)", Act::Fwd5 => "Forward 5 s (Right)", Act::Audio => "Audio track (A)", Act::Smooth => "EZS Smooth Motion (E)", Act::Device => "Audio device", Act::Marker(_) => "Marker",
+            Act::Open => concat!("Open files (", ctrl!(), "+O)"), Act::Time => "Total or remaining time (D)", Act::Style => concat!("Settings and bar style (", ctrl!(), "+B)"), Act::List => "Playlist (P)", Act::Full => concat!("Fullscreen (F, ", full_key!(), ", double-click)"), Act::Top => "Always on top (T)", Act::Pip => "Picture-in-picture (U)", Act::Back5 => "Back 5 s (Left)", Act::Fwd5 => "Forward 5 s (Right)", Act::Audio => "Audio track (A)", Act::Smooth => "EZS Smooth Motion (E)", Act::Device => "Audio device", Act::Marker(_) => "Marker",
         }
     }
     /// The tooltip: the name, then its shortcut in brackets after a `\u{1F}` mark, which

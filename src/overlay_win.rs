@@ -512,6 +512,10 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             w();
         }
     }
+    // Alt+Enter (fullscreen) has no menu to open: Windows would sound its error chime
+    if msg == WM_SYSCHAR && wp == 13 {
+        return 0;
+    }
     let bits = ASPECT.load(Relaxed);
     if msg == WM_SIZING && bits != 0 {
         let a = f32::from_bits(bits) as f64;
