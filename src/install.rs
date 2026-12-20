@@ -286,6 +286,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn sandbox_install_and_uninstall() {
+        let _sandbox = crate::config::sandbox_lock();
         let d = std::env::temp_dir().join(format!("arkvid-inst-{}", std::process::id()));
         std::env::set_var("ARKVID_INSTALL_SANDBOX", &d);
         std::env::set_var("ARKVID_APPDATA", d.join("appdata"));

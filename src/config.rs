@@ -184,6 +184,15 @@ pub fn roaming_dir() -> PathBuf {
 }
 
 /// Per-user local data (unpacked DLL, shaders, fallback sidecars).
+/// Tests that point ARKVID_APPDATA at a sandbox hold this while they run. Unheld, one test
+/// moved the folder under another (a flaky sidecar test, 2 of 4 runs), and a test that set
+/// no sandbox wrote into the user's own app folder.
+#[cfg(test)]
+pub fn sandbox_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn local_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("ARKVID_APPDATA") {
         return PathBuf::from(d).join("local");

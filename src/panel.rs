@@ -99,6 +99,9 @@ pub enum Pw {
     /// "Delete this file?": Delete and Cancel
     DeleteYes,
     DeleteNo,
+    RenameField,
+    RenameYes,
+    RenameNo,
     PresetDeleteYes,
     PresetDeleteNo,
     SubOverride,
@@ -516,6 +519,45 @@ impl<'a> Ui<'a> {
     }
 
     /// A one-line text field with a caret when focused.
+    /// A field whose text is all selected while `selected` (typing replaces it), and that
+    /// shows the end of a text wider than it.
+    pub fn field_sel(&mut self, id: Pw, text: &str, placeholder: &str, focused: bool, selected: bool) {
+        let h = self.d(CONTROL_H);
+        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
+        let r = rect(x0, y, x1 - x0, h);
+        self.hits.push(PHit { w: id, r, slide: None });
+        if let Some(pm) = self.pm.as_mut() {
+            rstroke(pm, r, self.s * 6.0, self.s.max(1.0), if focused { ACCENT } else { S600 }, 0x0F131C);
+        }
+        let tx = x0 + self.d(8.0);
+        let room = x1 - x0 - self.d(16.0);
+        let base = y + self.d(21.0);
+        // the end stays in view, as a caret at the end needs
+        let mut shown = text.to_string();
+        while !shown.is_empty() && self.tw(&shown, 13.0, Face::Ui) > room {
+            let rest: String = shown.chars().skip(2).collect();
+            shown = format!("\u{2026}{rest}");
+        }
+        if selected && !shown.is_empty() {
+            let w = self.tw(&shown, 13.0, Face::Ui);
+            let r = rect(tx - self.s, y + self.d(7.0), w + 2.0 * self.s, self.d(18.0));
+            if let Some(pm) = self.pm.as_mut() {
+                fill(pm, r, &paint(ACCENT, 0.35));
+            }
+        }
+        let (t, c) = if shown.is_empty() { (placeholder, S500) } else { (shown.as_str(), S100) };
+        let w = self.text(t, 13.0, Face::Ui, tx, base, c);
+        if focused && !selected {
+            let cx = if shown.is_empty() { tx } else { tx + w + self.s };
+            let r = rect(cx, y + self.d(8.0), self.s.max(1.0), self.d(16.0));
+            if let Some(pm) = self.pm.as_mut() {
+                fill(pm, r, &paint(ACCENT, 1.0));
+            }
+        }
+        self.y += h + self.d(GAP);
+        self.tail = self.d(GAP);
+    }
+
     pub fn field(&mut self, id: Pw, text: &str, placeholder: &str, focused: bool) {
         let h = self.d(CONTROL_H);
         let (x0, x1, y) = (self.x0(), self.x1(), self.y);
@@ -1210,6 +1252,7 @@ fn button_icon(label: &str) -> Option<(&'static str, bool)> {
         "Later 50 ms" => (CHEV_R_ICON, true),
         "Export Clip" | "Export" | "Exporting\u{2026}" => (DOWNLOAD_ICON, false),
         "Show In Folder" => (FOLDER_ICON, false),
+        "Rename" => (PENCIL_ICON, false),
         "Clear LUT" => (ERASER_ICON, false),
         "Unfiltered" => (EYE_OFF_ICON, false),
         "Last Kernel" => (HISTORY_ICON, false),
@@ -1239,10 +1282,25 @@ const RESET_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-li
 const RED: u32 = 0xF87171;
 const CHEVRON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6l6 -6"/></g>"#;
 
+// Tabler "pencil"
+pub const PENCIL_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4"/><path d="M13.5 6.5l4 4"/></g>"#;
 pub const X_ICON: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></g>"#;
 const CHECK: &str = r#"<g fill="none" stroke="C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5l10 -10"/></g>"#;
 
 /// Run `build` to measure, then again to paint on a panel of the measured height.
+/// The width (dp) a menu needs to show every row whole: its label, at least 16 between
+/// them, and the text at its right ("Audio device" was cut to "Audio …" at 232).
+pub fn menu_width(rows: &[(&str, &str)], ticks: bool, fonts: &mut Fonts) -> f32 {
+    rows.iter()
+        .map(|(l, r)| {
+            let lx = if ticks { PAD + INSET + 20.0 } else { PAD + INSET };
+            let rw = if r.is_empty() { 0.0 } else { fonts.width(r, 12.0, Face::Mono) + 8.0 + INSET };
+            lx + fonts.width(l, 13.0, Face::Ui) + 16.0 + rw + INSET + PAD
+        })
+        .fold(0.0, f32::max)
+        .ceil()
+}
+
 pub fn render(
     width_dp: f32,
     air: f32,

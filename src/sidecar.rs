@@ -317,7 +317,11 @@ mod tests {
 
     #[test]
     fn hidden_file_rewrites() {
+        // ArkVid's own folder in a sandbox: never the user's
+        let _sandbox = crate::config::sandbox_lock();
         let d = std::env::temp_dir().join(format!("arkvid-side-{}", std::process::id()));
+        std::env::set_var("ARKVID_APPDATA", d.join("appdata"));
+        let d = d.join("videos");
         let _ = fs::create_dir_all(&d);
         let v = d.join("clip.mp4");
         fs::write(&v, b"x").unwrap();
@@ -334,7 +338,6 @@ mod tests {
         assert_eq!(save(&v, &p, &s), fallback(&v));
         assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "files beside the video");
         assert_eq!(load(&v).0.position, 7.0);
-        let _ = fs::remove_file(fallback(&v));
-        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(d.parent().unwrap());
     }
 }

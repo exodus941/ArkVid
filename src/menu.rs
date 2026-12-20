@@ -23,6 +23,10 @@ pub enum Item {
     Pip,
     Delete,
     DeleteForGood,
+    /// rename the playing file
+    Rename,
+    /// the playing file selected in Finder (Explorer on Windows)
+    Reveal,
     StyleSub,
     MarkersSub,
     Updates,
@@ -107,13 +111,13 @@ impl Item {
     }
 }
 
-const ALL: [Item; 37] = [
+const ALL: [Item; 39] = [
     Item::Open, Item::Play, Item::Stop, Item::Prev, Item::Next, Item::LoopSub, Item::SpeedSub,
     Item::Subtitles, Item::Mute, Item::VideoSub, Item::Snapshot, Item::Playlist, Item::Fullscreen,
     Item::StyleSub, Item::Updates, Item::Install, Item::LoopToggle, Item::AbLoop, Item::Cutter,
     Item::ZoomSub, Item::Bars, Item::Hdr, Item::Color, Item::Filters, Item::FitWindow,
     Item::MarkersSub, Item::AddMarker, Item::OnTop, Item::Pip, Item::Delete, Item::DeleteForGood, Item::AbOut, Item::Convert,
-    Item::AudioSub, Item::DeviceSub, Item::Smooth, Item::SmoothFps,
+    Item::AudioSub, Item::DeviceSub, Item::Smooth, Item::SmoothFps, Item::Rename, Item::Reveal,
 ];
 
 /// Which menu a window shows.
@@ -182,6 +186,7 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
             }
             v.extend([
                 row(Item::Open, "Open files\u{2026}", concat!(ctrl!(), "+O"), false),
+                row(Item::Reveal, if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Explorer" }, concat!(ctrl!(), "+Enter"), false),
                 None,
                 row(Item::Play, "Play / Pause", "Space", false),
                 row(Item::Stop, "Stop", "X", false),
@@ -201,6 +206,7 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
                 row(Item::OnTop, if s.on_top { "Always on top: on" } else { "Always on top" }, "T", false),
                 row(Item::Pip, "Picture-in-picture", "U", false),
                 None,
+                row(Item::Rename, "Rename\u{2026}", "F2", false),
                 row(Item::Delete, if cfg!(target_os = "macos") { "Move to Trash" } else { "Delete" }, if cfg!(target_os = "macos") { "Delete" } else { "Del" }, false),
                 row(Item::DeleteForGood, "Delete directly", if cfg!(target_os = "macos") { "Shift+Delete" } else { "Shift+Del" }, false),
                 row(Item::MarkersSub, "Markers", &if s.markers.is_empty() { SUB.to_string() } else { format!("{} {SUB}", s.markers.len()) }, false),

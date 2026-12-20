@@ -94,6 +94,7 @@ mod mac_video;
 mod mac_media;
 mod panel;
 mod playlist;
+mod rename;
 mod series;
 mod sidecar;
 mod subs;
@@ -425,6 +426,8 @@ enum Open {
     ConfirmDelete(bool),
     /// "Restore default settings?" with Restore and Cancel
     ConfirmRestore,
+    /// the playing file's new name
+    Rename,
 }
 
 struct Hold {
@@ -1365,6 +1368,7 @@ impl App {
     }
 
     fn toggle_fullscreen(&self) {
+        log("fullscreen toggled");
         if let Some(w) = &self.window {
             w.set_fullscreen(if w.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) });
         }
@@ -1476,7 +1480,8 @@ impl App {
         let size = w.map(|w| w.inner_size()).unwrap_or_default();
         backup::State {
             list: self.pl.items.iter().map(|e| e.path.clone()).collect(),
-            current: self.mpv().get("path").unwrap_or_default(),
+            // the file as it is named now (mpv keeps the name it opened, before a rename)
+            current: self.video.as_ref().map(|v| v.to_string_lossy().into_owned()).unwrap_or_else(|| self.mpv().get("path").unwrap_or_default()),
             pos: self.getf("time-pos").unwrap_or(0.0),
             paused: self.view.paused,
             x: pos.x,
@@ -2450,7 +2455,7 @@ impl App {
     /// user, 2026-12-01), "<...> onscreen.png". Runs on a thread; the outcome comes back
     /// as a toast.
     fn snapshot(&mut self, onscreen: bool) {
-        let Some(src) = self.mpv().get("path").filter(|p| !p.is_empty()) else { return };
+        let Some(src) = self.video.as_ref().map(|v| v.to_string_lossy().into_owned()).or_else(|| self.mpv().get("path")).filter(|p| !p.is_empty()) else { return };
         let t = self.getf("time-pos").unwrap_or(0.0);
         let stem = Path::new(&src).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let ms = (t * 1000.0).round() as u64;
@@ -2630,7 +2635,7 @@ impl App {
             return;
         }
         self.close_menu();
-        let question = matches!(self.open, Some(Open::ConfirmDelete(_) | Open::ConfirmRestore | Open::SubKey)) || self.preset_del.is_some();
+        let question = matches!(self.open, Some(Open::ConfirmDelete(_) | Open::ConfirmRestore | Open::SubKey | Open::Rename)) || self.preset_del.is_some();
         if self.open.is_some() && !question {
             log("title bar: panel closed");
             self.open_panel(None);
@@ -2853,9 +2858,14 @@ impl App {
     fn draw_menu(&mut self, level: menu::Level, hover: Option<Pw>) -> (Vec<u8>, i32, i32, Vec<PHit>) {
         let rows = menu::rows(level, &self.menu_state());
         // output names run long ("Speakers (M-Audio M-Track Solo and Duo)")
-        let width = match level { menu::Level::Speed => 160.0, menu::Level::Device => 360.0, menu::Level::Smooth => 280.0, _ => 232.0 };
+        let base = match level { menu::Level::Speed => 160.0, menu::Level::Device => 360.0, menu::Level::Smooth => 280.0, _ => 232.0 };
         // submenus of choices keep a tick column; the main menu has none
         let ticks = level != menu::Level::Main;
+        // as wide as its longest row needs: "Audio device" with its output was cut short
+        let texts: Vec<(&str, &str)> = rows.iter().flatten().map(|(_, l, r, _)| (l.as_str(), r.as_str())).collect();
+        let width = panel::menu_width(&texts, ticks, &mut self.bar.fonts).max(base);
+        // Rename and Show in Finder need a file
+        let no_file = self.video.is_none();
         let cut_off = self.ab.0.is_none() || self.ab.1.is_none();
         // the Mac: Apple's frame interpolation is greyed where the system lacks it
         #[cfg(target_os = "macos")]
@@ -2868,6 +2878,7 @@ impl App {
                     None => ui.sep(),
                     // Loop Cutter waits for both points
                     Some((menu::Item::Cutter, label, right, _)) if cut_off => ui.menu_row_off(label, right, ticks),
+                    Some((menu::Item::Rename | menu::Item::Reveal, label, right, _)) if no_file => ui.menu_row_off(label, right, ticks),
                     Some((menu::Item::SmoothEngine(1), label, right, _)) if apple_off => ui.menu_row_off(label, right, ticks),
                     Some((item, label, right, on)) => ui.menu_row(Pw::Menu(item.code()), label, right, *on, ticks),
                 }
@@ -3170,6 +3181,8 @@ impl App {
             I::Mute => self.act(Act::Mute, false, 0.0),
             I::Snapshot => self.act(Act::Snap, false, 0.0),
             I::OnTop => self.act(Act::Top, false, 0.0),
+            I::Rename => self.ask_rename(),
+            I::Reveal => self.reveal_playing(),
             I::Delete => self.ask_delete(false),
             I::DeleteForGood => self.ask_delete(true),
             I::Pip => self.act(Act::Pip, false, 0.0),
@@ -3500,6 +3513,11 @@ impl App {
                     ui.buttons2((Pw::DeleteNo, "Cancel", false), (Pw::DeleteYes, "Delete", true));
                 }))
             }
+            Open::Rename => (360.0, Box::new(move |ui: &mut Ui| {
+                ui.header("Rename", None);
+                ui.field_sel(Pw::RenameField, edit.as_deref().unwrap_or(""), "Name", true, edit_fresh);
+                ui.buttons2((Pw::RenameNo, "Cancel", false), (Pw::RenameYes, "Rename", true));
+            })),
             Open::ConfirmRestore => (320.0, Box::new(move |ui: &mut Ui| {
                 ui.header("Restore default settings?", None);
                 ui.note("Every ArkVid setting goes back to its default.", gfx::S300);
@@ -3806,7 +3824,7 @@ impl App {
             Open::Marker(i) => self.bar.rect_of(Act::Marker(i)),
             Open::SubKey => self.bar.rect_of(Act::Sub),
             Open::ConfirmRestore => self.bar.rect_of(Act::Style),
-            Open::ConfirmDelete(_) => None,
+            Open::ConfirmDelete(_) | Open::Rename => None,
         };
         // above the bar's content, not above Glass's fade
         let bar_top = self.size.1 as f32 - self.bar.height_px() as f32 + self.bar.content_top_px();
@@ -3861,6 +3879,115 @@ impl App {
                 self.held = Some((p, l));
             }
             Err(e) => log(&format!("cannot hold {}: {e}", p.display())),
+        }
+    }
+
+    /// The Rename panel for the playing file, its name without the extension selected
+    /// (ArkImage's Rename).
+    fn ask_rename(&mut self) {
+        let Some(p) = self.video.clone() else { return };
+        if self.pip.is_some() {
+            return;
+        }
+        self.close_menu();
+        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.edit = Some(rename::split_ext(&name).0.to_string());
+        self.edit_fresh = true;
+        self.open_panel(Some(Open::Rename));
+        self.edit = Some(rename::split_ext(&name).0.to_string());
+        self.edit_fresh = true;
+        self.poke();
+    }
+
+    /// Text typed into the generic field: Rename takes only what a file name can hold, and
+    /// replaces its selected text; a name holds 255 units with its extension.
+    fn edit_type(&mut self, s: &str) {
+        let renaming = self.open == Some(Open::Rename);
+        let fresh = std::mem::take(&mut self.edit_fresh) && renaming;
+        let max = if renaming {
+            let ext = self.video.as_ref().and_then(|v| v.file_name()).map(|n| rename::split_ext(&n.to_string_lossy()).1.encode_utf16().count()).unwrap_or(0);
+            255usize.saturating_sub(ext)
+        } else if self.open == Some(Open::SubKey) {
+            128
+        } else {
+            48
+        };
+        let Some(e) = &mut self.edit else { return };
+        if fresh {
+            e.clear();
+        }
+        for c in s.chars().filter(|c| !renaming || rename::allowed(*c)) {
+            let used = if renaming { e.encode_utf16().count() + c.len_utf16() } else { e.chars().count() + 1 };
+            if used > max {
+                break;
+            }
+            e.push(c);
+        }
+    }
+
+    /// Rename the playing file. It plays on: the player lets go of its lock, the file and
+    /// its own subtitles take the new name, and the settings, the playlist and the title
+    /// follow. With no name typed, Rename does nothing.
+    fn rename_save(&mut self) {
+        let Some(old) = self.video.clone() else { return };
+        let typed = self.edit.clone().unwrap_or_default();
+        // what a name can't hold goes here too, whatever way the text came in
+        let stem_new = typed.chars().filter(|c| rename::allowed(*c)).collect::<String>().trim().to_string();
+        if stem_new.is_empty() {
+            return;
+        }
+        self.edit = None;
+        self.open_panel(None);
+        let name = old.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        // as it was: nothing to do
+        if stem_new == rename::split_ext(&name).0 {
+            return;
+        }
+        self.save_side();
+        // the settings file's name comes from the full path as the system spells it, and on
+        // Windows a path that is gone is spelled another way: read it while the file exists
+        let from = sidecar::fallback(&old);
+        // the lock stops every rename, ArkVid's own too
+        self.held = None;
+        match rename::rename(&old, &stem_new) {
+            Ok(new) => {
+                let subs = rename::subtitles_follow(&old, &new);
+                log(&format!("rename {} to {} ({} subtitles)", old.display(), new.display(), subs.len()));
+                let (o, n) = (old.to_string_lossy().into_owned(), new.to_string_lossy().into_owned());
+                for e in self.pl.items.iter_mut().filter(|e| e.path == o) {
+                    *e = playlist::Entry { dur: e.dur, ..playlist::Entry::new(&n) };
+                }
+                // this video's settings move to the new name's file
+                let to = sidecar::fallback(&new);
+                if from != to && from.exists() {
+                    let _ = std::fs::rename(&from, &to);
+                }
+                self.side_path = to;
+                self.video = Some(new.clone());
+                self.ddirty = true;
+                let title = new.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if let Some(w) = &self.window {
+                    w.set_title(&format!("{title} - {}", *APP_TITLE));
+                }
+                self.osd(format!("Renamed to {title}"), false);
+            }
+            Err(e) => {
+                log(&format!("rename {} failed: {e}", old.display()));
+                self.osd(errors::plain("Rename failed", &e.to_string()), false);
+            }
+        }
+        // the lock comes back on the file as it is named now
+        self.hold_video();
+    }
+
+    /// The playing file, selected in Finder (Explorer on Windows).
+    fn reveal_playing(&mut self) {
+        let Some(p) = self.video.clone() else { return };
+        self.close_menu();
+        log(&format!("show in folder: {}", p.display()));
+        // test hook: a test never puts Finder or Explorer in front of the user
+        if std::env::var_os("ARKVID_TEST_NO_REVEAL").is_none() {
+            overlay_win::reveal(&p.to_string_lossy());
         }
     }
 
@@ -4683,6 +4810,12 @@ impl App {
             Pw::SubNum(_) => {}
             Pw::RestoreAsk => self.open_panel(Some(Open::ConfirmRestore)),
             Pw::DeleteNo => self.open_panel(None),
+            Pw::RenameNo => {
+                self.edit = None;
+                self.open_panel(None);
+            }
+            Pw::RenameYes => self.rename_save(),
+            Pw::RenameField => {}
             Pw::DeleteYes => {
                 let forever = matches!(self.open, Some(Open::ConfirmDelete(true)));
                 self.open_panel(None);
@@ -6045,7 +6178,9 @@ impl App {
         if self.edit.is_some() {
             match key {
                 Key::Named(NamedKey::Enter) => {
-                    if self.open == Some(Open::SubKey) {
+                    if self.open == Some(Open::Rename) {
+                        self.rename_save();
+                    } else if self.open == Some(Open::SubKey) {
                         self.subkey_save();
                     } else {
                         self.marker_save();
@@ -6056,29 +6191,24 @@ impl App {
                     self.open_panel(None);
                 }
                 Key::Named(NamedKey::Backspace) => {
+                    // the Rename field opens with its whole text selected
+                    let fresh = std::mem::take(&mut self.edit_fresh) && self.open == Some(Open::Rename);
                     if let Some(e) = &mut self.edit {
-                        e.pop();
-                    }
-                }
-                Key::Named(NamedKey::Space) => {
-                    if let Some(e) = &mut self.edit {
-                        e.push(' ');
-                    }
-                }
-                // Ctrl+V pastes (an API key is pasted, not typed)
-                Key::Character(c) if ctrl && c.to_lowercase() == "v" => {
-                    if let (Some(e), Some(t)) = (&mut self.edit, overlay_win::clipboard_text()) {
-                        e.push_str(t.trim());
-                    }
-                }
-                Key::Character(c) if !ctrl => {
-                    let max = if self.open == Some(Open::SubKey) { 128 } else { 48 };
-                    if let Some(e) = &mut self.edit {
-                        if e.chars().count() < max {
-                            e.push_str(c.as_str());
+                        if fresh {
+                            e.clear();
+                        } else {
+                            e.pop();
                         }
                     }
                 }
+                Key::Named(NamedKey::Space) => self.edit_type(" "),
+                // Ctrl+V pastes (an API key is pasted, not typed)
+                Key::Character(c) if ctrl && c.to_lowercase() == "v" => {
+                    if let Some(t) = overlay_win::clipboard_text() {
+                        self.edit_type(t.trim());
+                    }
+                }
+                Key::Character(c) if !ctrl => self.edit_type(&c.clone()),
                 _ => {}
             }
             self.pdirty = true;
@@ -6125,6 +6255,9 @@ impl App {
                 self.sync_next();
                 self.ddirty = true;
             }
+            Key::Named(NamedKey::F2) => self.ask_rename(),
+            // Ctrl+Enter (Cmd+Enter): the playing file in Finder or Explorer (ArkImage's key)
+            Key::Named(NamedKey::Enter) if ctrl => self.reveal_playing(),
             // Del: the playing file to the bin; Shift+Del: for good. Both ask first.
             Key::Named(NamedKey::Delete) => self.ask_delete(self.mods.shift_key()),
             // Mac keyboards: the Delete key (Backspace) does what Del does on Windows
@@ -6959,6 +7092,7 @@ impl App {
                 Some("left") => self.key(&Key::Named(NamedKey::ArrowLeft)),
                 Some("right") => self.key(&Key::Named(NamedKey::ArrowRight)),
                 Some("space") => self.key(&Key::Named(NamedKey::Space)),
+                Some("f2") => self.key(&Key::Named(NamedKey::F2)),
                 Some(c) => self.key(&Key::Character(c.into())),
                 None => {}
             },
