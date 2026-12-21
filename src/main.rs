@@ -1739,6 +1739,73 @@ impl App {
         self.apply_shaders();
     }
 
+    /// The PC's graphics cards for the EZS Smooth Motion menu, fastest first: name, chosen.
+    #[cfg(windows)]
+    fn card_rows(&self) -> Vec<(String, bool)> {
+        let chosen = self.smooth_cards();
+        ezs_core::gpu::cards().into_iter().map(|c| {
+            let on = chosen.contains(&c.name);
+            (c.name, on)
+        }).collect()
+    }
+
+    /// The cards EZS Smooth Motion uses: the user's choice of those the PC has, else the
+    /// discrete card (the fastest with 1.5 GB of its own memory or more), else the fastest.
+    #[cfg(windows)]
+    fn smooth_cards(&self) -> Vec<String> {
+        let all = ezs_core::gpu::cards();
+        let mine: Vec<String> = self.cfg.smooth_cards.iter().filter(|n| all.iter().any(|c| &c.name == *n)).cloned().collect();
+        if !mine.is_empty() {
+            return mine.into_iter().take(if self.cfg.smooth_multi { 2 } else { 1 }).collect();
+        }
+        all.iter().find(|c| c.memory_mb >= 1536).or(all.first()).map(|c| vec![c.name.clone()]).unwrap_or_default()
+    }
+
+    /// A card row clicked: it adds or removes its card. One card stays chosen at least; two
+    /// may be; a third takes the place of the one chosen first. Running smoothing starts
+    /// again on the new cards.
+    #[cfg(windows)]
+    fn pick_card(&mut self, i: u8) {
+        let names: Vec<String> = self.card_rows().into_iter().map(|c| c.0).collect();
+        self.cfg.smooth_cards = self.smooth_cards();
+        let list = &mut self.cfg.smooth_cards;
+        if let Some(name) = names.get(i as usize) {
+            if let Some(p) = list.iter().position(|n| n == name) {
+                if list.len() > 1 {
+                    list.remove(p);
+                }
+            } else {
+                list.push(name.clone());
+                if list.len() > if self.cfg.smooth_multi { 2 } else { 1 } {
+                    list.remove(0);
+                }
+            }
+        }
+        self.cfg.save();
+        log(&format!("smooth cards: {:?}", self.cfg.smooth_cards));
+        self.restart_smooth();
+    }
+
+    /// Multi-GPU on or off. Off keeps the card chosen first.
+    #[cfg(windows)]
+    fn toggle_multi(&mut self) {
+        self.cfg.smooth_multi = !self.cfg.smooth_multi;
+        self.cfg.smooth_cards = self.smooth_cards();
+        self.cfg.save();
+        log(&format!("smooth multi {} cards {:?}", self.cfg.smooth_multi, self.cfg.smooth_cards));
+        self.restart_smooth();
+    }
+
+    /// Running smoothing starts again, on the cards chosen now.
+    #[cfg(windows)]
+    fn restart_smooth(&mut self) {
+        if let Some(sm) = self.smooth.take() {
+            self.set("vo", "gpu-next");
+            sm.stop();
+            self.apply_smooth();
+        }
+    }
+
     /// Smooth motion on or off as this file's setting says.
     fn apply_smooth(&mut self) {
         #[cfg(windows)]
@@ -1747,7 +1814,7 @@ impl App {
             let want = self.smooth_mode() > 0 && self.video.is_some() && self.smooth_broken == 0;
             if want && self.smooth.is_none() {
                 let (w, h) = self.size;
-                match smooth_win::Smooth::start(self.mpv.clone().unwrap(), self.hwnd, w, h) {
+                match smooth_win::Smooth::start(self.mpv.clone().unwrap(), self.hwnd, w, h, self.smooth_cards()) {
                     Ok(sm) => {
                         self.smooth = Some(sm);
                         self.set("vo", "libmpv");
@@ -2802,12 +2869,13 @@ impl App {
 
     fn set_bar_style(&mut self, v: u8) {
         self.bar.style = Style::from_u8(v);
+        let v = self.bar.style.to_u8();
         self.cfg.bar_style = v;
         self.cfg.save();
         self.place_bar(true);
         // the bar's height changes: the open panel moves with it
         self.pdirty = true;
-        let name = ["Panel", "Glass", "Compact", "Compact Glass"][v.min(3) as usize];
+        let name = ["Panel", "Glass"][v.min(1) as usize];
         self.osd(format!("Bar style: {name}"), false);
     }
 
@@ -2827,6 +2895,11 @@ impl App {
             smooth_engine: Some((self.smooth_engine(), apple_ok())),
             #[cfg(not(target_os = "macos"))]
             smooth_engine: None,
+            #[cfg(windows)]
+            cards: self.card_rows(),
+            #[cfg(not(windows))]
+            cards: Vec::new(),
+            multi: self.cfg.smooth_multi,
             style: self.bar.style.to_u8(),
             #[cfg(windows)]
             installed: install::is_installed() || install::running_installed(),
@@ -3173,6 +3246,14 @@ impl App {
             I::SmoothEngine(e) => self.pick_engine(e),
             #[cfg(not(target_os = "macos"))]
             I::SmoothEngine(_) => {}
+            #[cfg(windows)]
+            I::SmoothCard(i) => self.pick_card(i),
+            #[cfg(not(windows))]
+            I::SmoothCard(_) => {}
+            #[cfg(windows)]
+            I::SmoothMulti => self.toggle_multi(),
+            #[cfg(not(windows))]
+            I::SmoothMulti => {}
             I::SmoothFps => {
                 self.cfg.smooth_fps = !self.cfg.smooth_fps;
                 self.cfg.save();
@@ -7105,6 +7186,10 @@ impl App {
             // arkvid-smooth-engine ezs|apple: the Mac's engine, as the menu sets it
             #[cfg(target_os = "macos")]
             Some("arkvid-smooth-engine") => self.pick_engine((a.get(1).map(String::as_str) == Some("apple")) as u8),
+            // arkvid-smooth-multi: the Multi-GPU row
+            Some("arkvid-smooth-multi") => self.menu_act(menu::Item::SmoothMulti),
+            // arkvid-smooth-card <row>: the menu's card row (0 the fastest card)
+            Some("arkvid-smooth-card") => self.menu_act(menu::Item::SmoothCard(a.get(1).and_then(|m| m.parse().ok()).unwrap_or(0))),
             // arkvid-smooth-break error|hang: the smoothing thread fails that way
             #[cfg(any(windows, target_os = "macos"))]
             Some("arkvid-smooth-break") => {

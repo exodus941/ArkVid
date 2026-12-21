@@ -71,7 +71,7 @@ checksum = "fc7eb209b1518d6bb87b283c20095f5228ecda460da70b44f0802523dea6da04"
 
 [[package]]
 name = "arkvid"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "block2 0.6.2",
  "dirs",
@@ -531,8 +531,8 @@ dependencies = [
 
 [[package]]
 name = "ezs-core"
-version = "0.1.0"
-source = "git+https://github.com/mhassan999/EZS-Core?branch=main#f772ae78dd582eae701c3118dcdbfcde27423d70"
+version = "0.5.0"
+source = "git+https://github.com/mhassan999/EZS-Core?branch=main#4b85de02c2581c10162f0af0d9285b14c1da4f9e"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",

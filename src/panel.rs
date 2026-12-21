@@ -171,8 +171,9 @@ const FIELD_VALUE_W: f32 = 88.0;
 const PAD: f32 = 16.0;
 /// The Bar style panel's width and its rows (label, hint): every row fits uncut.
 pub const STYLE_PANEL_W: f32 = 384.0;
-pub const STYLE_ROWS: [(&str, &str); 4] =
-    [("Panel", "dark panel"), ("Glass", "fade over the video"), ("Compact", "one row"), ("Compact Glass", "one row, fade over the video")];
+/// (Compact and Compact Glass left the choice in 1.2.6: the bar has too many buttons for
+/// one row; picture-in-picture still draws Compact Glass.)
+pub const STYLE_ROWS: [(&str, &str); 2] = [("Panel", "dark panel"), ("Glass", "fade over the video")];
 /// From a row's highlight edge to its text.
 const INSET: f32 = 10.0;
 /// Panels (not menus) space their rows this much further apart: the user found the

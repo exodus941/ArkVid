@@ -61,6 +61,10 @@ pub enum Item {
     SmoothFps,
     /// the Mac's smooth motion engine: 0 EZS-Core, 1 Apple frame interpolation
     SmoothEngine(u8),
+    /// a graphics card for EZS Smooth Motion: an index into State::cards
+    SmoothCard(u8),
+    /// two graphics cards may be chosen
+    SmoothMulti,
     Track(u8),
     Device(u8),
 }
@@ -92,6 +96,7 @@ impl Item {
             Item::Device(i) => 1000 + i as u16,
             Item::SmoothMode(i) => 1300 + i as u16,
             Item::SmoothEngine(i) => 1303 + i as u16,
+            Item::SmoothCard(i) => 1310 + i as u16,
             other => ALL.iter().position(|x| *x == other).unwrap_or(0) as u16,
         }
     }
@@ -106,18 +111,20 @@ impl Item {
             1000..=1255 => Some(Item::Device((c - 1000) as u8)),
             1300..=1302 => Some(Item::SmoothMode((c - 1300) as u8)),
             1303..=1304 => Some(Item::SmoothEngine((c - 1303) as u8)),
+            1310..=1326 => Some(Item::SmoothCard((c - 1310) as u8)),
             _ => ALL.get(c as usize).copied(),
         }
     }
 }
 
-const ALL: [Item; 39] = [
+const ALL: [Item; 40] = [
     Item::Open, Item::Play, Item::Stop, Item::Prev, Item::Next, Item::LoopSub, Item::SpeedSub,
     Item::Subtitles, Item::Mute, Item::VideoSub, Item::Snapshot, Item::Playlist, Item::Fullscreen,
     Item::StyleSub, Item::Updates, Item::Install, Item::LoopToggle, Item::AbLoop, Item::Cutter,
     Item::ZoomSub, Item::Bars, Item::Hdr, Item::Color, Item::Filters, Item::FitWindow,
     Item::MarkersSub, Item::AddMarker, Item::OnTop, Item::Pip, Item::Delete, Item::DeleteForGood, Item::AbOut, Item::Convert,
     Item::AudioSub, Item::DeviceSub, Item::Smooth, Item::SmoothFps, Item::Rename, Item::Reveal,
+    Item::SmoothMulti,
 ];
 
 /// Which menu a window shows.
@@ -152,6 +159,10 @@ pub struct State {
     pub smooth_fps: bool,
     /// the Mac's engine (0 EZS-Core, 1 Apple) and whether Apple's exists; None: no choice
     pub smooth_engine: Option<(u8, bool)>,
+    /// the PC's graphics cards for EZS Smooth Motion: name, chosen
+    pub cards: Vec<(String, bool)>,
+    /// two cards may be chosen
+    pub multi: bool,
     pub style: u8,
     /// an installed copy exists (or this is it): the first row reinstalls
     pub installed: bool,
@@ -279,6 +290,9 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
                 None,
                 row(Item::SmoothFps, "Show FPS counter", "", s.smooth_fps),
             ];
+            if s.cards.len() > 1 {
+                v.push(row(Item::SmoothMulti, "Multi-GPU", "", s.multi));
+            }
             // the Mac: the engine (Apple's exists only on macOS); main.rs greys Apple's row
             // where the system lacks it
             if let Some((e, _)) = s.smooth_engine {
@@ -286,14 +300,19 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
                 v.push(row(Item::SmoothEngine(0), "EZS-Core", "", e == 0));
                 v.push(row(Item::SmoothEngine(1), "Apple frame interpolation", "", e == 1));
             }
+            // the graphics cards, with a choice only when the PC has more than one; one is
+            // ticked, or two with Multi-GPU on (EZS-Core shares the work between two at most)
+            if s.cards.len() > 1 {
+                v.push(None);
+                for (i, (name, on)) in s.cards.iter().enumerate().take(16) {
+                    v.push(row(Item::SmoothCard(i as u8), name, "", *on));
+                }
+            }
             v
         }
         Level::Style => vec![
             row(Item::Style(0), "Panel", concat!(ctrl!(), "+B"), s.style == 0),
-            row(Item::Style(1), "Glass", "", s.style == 1),
-            row(Item::Style(2), "Compact", "", s.style == 2),
-            row(Item::Style(3), "Compact Glass", "", s.style == 3),
-        ],
+            row(Item::Style(1), "Glass", "", s.style == 1),        ],
     }
 }
 

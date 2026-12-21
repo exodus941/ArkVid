@@ -17,16 +17,13 @@ impl Style {
     pub fn next(self) -> Self {
         match self {
             Style::Panel => Style::Glass,
-            Style::Glass => Style::Compact,
-            Style::Compact => Style::CompactGlass,
-            Style::CompactGlass => Style::Panel,
+            Style::Glass | Style::Compact | Style::CompactGlass => Style::Panel,
         }
     }
+    /// The user picks Panel or Glass; a stored Compact becomes Panel, Compact Glass Glass.
     pub fn from_u8(v: u8) -> Self {
         match v {
-            1 => Style::Glass,
-            2 => Style::Compact,
-            3 => Style::CompactGlass,
+            1 | 3 => Style::Glass,
             _ => Style::Panel,
         }
     }

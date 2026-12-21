@@ -30,6 +30,11 @@ pub struct Config {
     pub smooth_folders: Vec<String>,
     /// the FPS counter in the upper right (EZS Smooth Motion menu)
     pub smooth_fps: bool,
+    /// the graphics cards EZS Smooth Motion uses, by name (empty: automatic; two: the
+    /// screen's card draws, the other works out the motion)
+    pub smooth_cards: Vec<String>,
+    /// Multi-GPU: two cards may be chosen (off: one)
+    pub smooth_multi: bool,
     /// the Mac's smooth motion engine: "ezs" (EZS-Core, the default) or "apple"
     pub smooth_engine: String,
     /// the picture-in-picture window: x, y, width, height in screen pixels
@@ -72,6 +77,8 @@ impl Default for Config {
             audio_device: String::new(),
             smooth_folders: Vec::new(),
             smooth_fps: false,
+            smooth_cards: Vec::new(),
+            smooth_multi: false,
             smooth_engine: "ezs".into(),
             pip_rect: None,
             resume_playback: true,
@@ -308,7 +315,8 @@ impl Config {
     fn set(&mut self, k: &str, v: &str) {
         let b = |v: &str| v == "1" || v == "true";
         match k {
-            "bar_style" => self.bar_style = v.parse().unwrap_or(0).min(3),
+            // 2 and 3 were Compact and Compact Glass (gone in 1.2.6): Panel and Glass take over
+            "bar_style" => self.bar_style = crate::ui::Style::from_u8(v.parse().unwrap_or(0)).to_u8(),
             "volume" => self.volume = v.parse().unwrap_or(100.0f64).clamp(0.0, 200.0),
             // a key pasted in plain text is taken, and saved protected from now on
             "opensubtitles_api_key" if !v.is_empty() => self.opensubtitles_api_key = v.to_string(),
@@ -326,6 +334,8 @@ impl Config {
             "always_on_top" => self.always_on_top = b(v),
             "audio_device" => self.audio_device = v.trim().to_string(),
             "smooth_fps" => self.smooth_fps = b(v),
+            "smooth_cards" => self.smooth_cards = v.split('|').map(str::trim).filter(|f| !f.is_empty()).take(2).map(String::from).collect(),
+            "smooth_multi" => self.smooth_multi = b(v),
             "smooth_engine" => self.smooth_engine = if v.trim() == "apple" { "apple" } else { "ezs" }.into(),
             "smooth_folders" => self.smooth_folders = v.split('|').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect(),
             "pip_rect" => {
@@ -385,7 +395,7 @@ impl Config {
     fn text(&self, key: String) -> String {
         format!(
             "; ArkVid settings\n\
-             ; 0 panel, 1 glass, 2 compact, 3 compact glass (Ctrl+B)\n\
+             ; 0 panel, 1 glass (Ctrl+B)\n\
              bar_style = {}\n\
              volume = {}\n\
              ; your own key from opensubtitles.com (Consumers): paste it here, and ArkVid\n\
@@ -407,6 +417,10 @@ impl Config {
              smooth_folders = {}\n\
              ; the FPS counter in the upper right: 0 off, 1 on\n\
              smooth_fps = {}\n\
+             ; the graphics cards EZS Smooth Motion uses, at most two, separated by | (empty: the discrete card)\n\
+             smooth_cards = {}\n\
+             ; Multi-GPU: 1 lets two graphics cards share the work, 0 uses one\n\
+             smooth_multi = {}\n\
              {}; the picture-in-picture window: x, y, width, height (empty: a third of the screen)\n\
              pip_rect = {}\n\
              ; reopen each video where it was left (playlist drawer: Resume)\n\
@@ -436,6 +450,8 @@ impl Config {
             self.audio_device,
             self.smooth_folders.join("|"),
             self.smooth_fps as u8,
+            self.smooth_cards.join("|"),
+            self.smooth_multi as u8,
             // the engine choice exists only on the Mac; Windows' file stays as it was
             if cfg!(target_os = "macos") {
                 format!("; macOS: the smooth motion engine: ezs (EZS-Core) or apple (Apple frame interpolation)\nsmooth_engine = {}\n", self.smooth_engine)
@@ -553,11 +569,11 @@ mod merge_tests {
         let mut a = a;
         a.volume = 55.0;
         a.save();
-        b.bar_style = 2;
+        b.bar_style = 1;
         b.sub.stroke = 4.0;
         b.save();
         let d = Config::read(&dir);
-        assert_eq!((d.volume, d.bar_style, d.sub.stroke), (55.0, 2, 4.0));
+        assert_eq!((d.volume, d.bar_style, d.sub.stroke), (55.0, 1, 4.0));
         // b still holds volume 100 but never changed it: a later save keeps 55
         b.export_scale = 50;
         b.save();
@@ -566,6 +582,13 @@ mod merge_tests {
         // a sets bar style again: the newest change wins
         a.bar_style = 1;
         a.save();
+        a.bar_style = 0;
+        a.save();
+        assert_eq!(Config::read(&dir).bar_style, 0);
+        // a stored Compact (2) reads as Panel, Compact Glass (3) as Glass
+        fs::write(dir.join(INI), "bar_style = 2\n").unwrap();
+        assert_eq!(Config::read(&dir).bar_style, 0);
+        fs::write(dir.join(INI), "bar_style = 3\n").unwrap();
         assert_eq!(Config::read(&dir).bar_style, 1);
         let _ = fs::remove_dir_all(&dir);
     }

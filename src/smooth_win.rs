@@ -158,8 +158,16 @@ pub fn lowest_refresh(hwnd: isize) -> u32 {
     let mut r: RECT = unsafe { std::mem::zeroed() };
     let mut low = 0u32;
     unsafe {
-        if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd as HWND, &mut r) != 0 {
-            // only the monitors the window's rectangle touches
+        // the client area, never the window rectangle: a maximized window's rectangle
+        // reaches 8 px past its screen (the invisible border), and the screen beside it
+        // (100 Hz) capped smoothing on the user's 180 Hz screen
+        if windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd as HWND, &mut r) != 0 {
+            let mut tl = windows_sys::Win32::Foundation::POINT { x: r.left, y: r.top };
+            let mut br = windows_sys::Win32::Foundation::POINT { x: r.right, y: r.bottom };
+            windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd as HWND, &mut tl);
+            windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd as HWND, &mut br);
+            let r = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+            // only the monitors the picture touches
             EnumDisplayMonitors(std::ptr::null_mut(), &r, Some(each), &mut low as *mut u32 as LP);
         }
     }
@@ -169,7 +177,8 @@ pub fn lowest_refresh(hwnd: isize) -> u32 {
 impl Smooth {
     /// Start smoothing on `mpv`, drawing into a new window over `parent`'s client area
     /// (`w` x `h`). The caller then sets mpv's vo to libmpv.
-    pub fn start(mpv: Arc<crate::mpv::Mpv>, parent: isize, w: u32, h: u32) -> Result<Smooth, String> {
+    /// `cards`: the graphics cards chosen in the menu (empty: EZS-Core picks the fastest).
+    pub fn start(mpv: Arc<crate::mpv::Mpv>, parent: isize, w: u32, h: u32, cards: Vec<String>) -> Result<Smooth, String> {
         let out = unsafe {
             let inst = GetModuleHandleW(std::ptr::null());
             let class = wide("ArkVidSmooth");
@@ -212,7 +221,7 @@ impl Smooth {
             .name("smooth".into())
             .spawn(move || {
                 let err = &sh_err.error;
-                if let Err(e) = run(mpv, out_i, sh, &tx) {
+                if let Err(e) = run(mpv, out_i, sh, &tx, &cards) {
                     let _ = tx.send(Err(e.clone()));
                     *err.lock().unwrap() = Some(e);
                 }
@@ -360,6 +369,8 @@ fn spread(at: &[Instant]) -> String {
 fn present_loop(chain: SendCom<IDXGISwapChain1>, ctx: SendCom<ID3D11DeviceContext4>, jobs: mpsc::Receiver<Job>, sh: Arc<Shared>, probe: bool) {
     let (chain, ctx) = (chain.0, ctx.0);
     let mut shown_at: Vec<Instant> = Vec::new();
+    let mut stats: Vec<(u32, u32)> = Vec::new();
+    let mut last_stat = (0u32, 0u32);
     for job in jobs {
         match job {
             Job::Stop => break,
@@ -382,8 +393,28 @@ fn present_loop(chain: SendCom<IDXGISwapChain1>, ctx: SendCom<ID3D11DeviceContex
                 if probe {
                     let now = Instant::now();
                     shown_at.push(now);
+                    // what the screen did: the refresh each shown picture first appeared on
+                    let mut st = DXGI_FRAME_STATISTICS::default();
+                    if chain.GetFrameStatistics(&mut st).is_ok() && st.PresentCount != last_stat.0 {
+                        stats.push((st.PresentCount, st.SyncRefreshCount));
+                        last_stat = (st.PresentCount, st.SyncRefreshCount);
+                    }
                     if now - shown_at[0] >= Duration::from_secs(2) {
                         crate::log(&format!("smooth pacing: {}", spread(&shown_at)));
+                        // refreshes each picture stayed on screen: count of 1, 2, 3 ... ;
+                        // a picture never shown counts as lost
+                        let mut hist = std::collections::BTreeMap::<u32, u32>::new();
+                        let mut lost = 0;
+                        for w in stats.windows(2) {
+                            let (dp, dr) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+                            if dp == 1 {
+                                *hist.entry(dr).or_default() += 1;
+                            } else {
+                                lost += dp.saturating_sub(1);
+                            }
+                        }
+                        crate::log(&format!("smooth refreshes per picture: {hist:?}, lost {lost}, presents {}", shown_at.len()));
+                        stats.clear();
                         shown_at.clear();
                     }
                 }
@@ -403,9 +434,40 @@ struct Target {
     stream: ezs_core::Stream,
 }
 
-fn run(mpv: Arc<crate::mpv::Mpv>, out: isize, sh: Arc<Shared>, ready: &mpsc::Sender<Result<(), String>>) -> Result<(), String> {
+/// Which card draws and which works out the motion, for the cards chosen in the menu.
+/// mpv draws through OpenGL, which shares only with a Direct3D device on its own card
+/// (`gl`): so that card always draws. A chosen card other than it works out the motion;
+/// with no such card, `gl` does all. No choice: EZS-Core's own pick, as before.
+/// A name the PC no longer has is dropped.
+pub fn card_plan(cards: &[String], have: &[String], gl: Option<String>) -> (Option<String>, Option<String>) {
+    let c: Vec<&String> = cards.iter().filter(|n| have.contains(n)).collect();
+    if c.is_empty() {
+        return (None, None);
+    }
+    let make = c.iter().find(|n| Some(**n) != gl.as_ref()).map(|s| s.to_string());
+    (gl, make)
+}
+
+fn run(mpv: Arc<crate::mpv::Mpv>, out: isize, sh: Arc<Shared>, ready: &mpsc::Sender<Result<(), String>>, cards: &[String]) -> Result<(), String> {
     unsafe {
-        let core = ezs_core::Core::new(None).map_err(|e| e.to_string())?;
+        // OpenGL runs on the card of the main screen (the hidden window below opens there)
+        let gl = {
+            use ezs_core::windows::Win32::Foundation::POINT;
+            use ezs_core::windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+            ezs_core::gpu::adapter_of_monitor(MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY))
+        };
+        let (show, make) = card_plan(cards, &ezs_core::gpu::adapters(), gl);
+        let core = ezs_core::Core::new(show.as_deref()).map_err(|e| e.to_string())?;
+        // the second card: a failure there leaves the work on the first
+        let far = match make.as_deref().map(ezs_core::Far::spawn) {
+            Some(Ok(f)) => Some(f),
+            Some(Err(e)) => {
+                crate::log(&format!("smooth motion: second card failed: {e}"));
+                None
+            }
+            None => None,
+        };
+        crate::log(&format!("smooth motion: card {}{}", core.gpu.name, far.as_ref().map(|f| format!(", motion on {}", f.name())).unwrap_or_default()));
         // OpenGL: a hidden window's context, made current on this thread
         let class = wide("STATIC");
         let gl_win = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 16, 16, std::ptr::null_mut(), std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
@@ -453,7 +515,16 @@ fn run(mpv: Arc<crate::mpv::Mpv>, out: isize, sh: Arc<Shared>, ready: &mpsc::Sen
             Param { kind: 0, data: std::ptr::null_mut() },
         ];
         let mut rctx: *mut c_void = std::ptr::null_mut();
-        let r = create(&mut rctx, mpv.handle(), ps.as_mut_ptr());
+        // right after a restart mpv may still be letting the last context go (error -20
+        // on a card change 0.5 s after a restart): a few tries, 100 ms apart
+        let mut r = create(&mut rctx, mpv.handle(), ps.as_mut_ptr());
+        for _ in 0..10 {
+            if r >= 0 && !rctx.is_null() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            r = create(&mut rctx, mpv.handle(), ps.as_mut_ptr());
+        }
         if r < 0 || rctx.is_null() {
             return Err(format!("mpv render context: error {r}"));
         }
@@ -476,6 +547,7 @@ fn run(mpv: Arc<crate::mpv::Mpv>, out: isize, sh: Arc<Shared>, ready: &mpsc::Sen
         // The presenter: its own thread shows each picture at its time. Timed on this thread,
         // the waits held mpv's next frame back (it arrived every 35 ms, not 33.3).
         let probe = std::env::var_os("ARKVID_SMOOTH_PROBE").is_some();
+        let pacing_only = std::env::var("ARKVID_SMOOTH_PROBE").is_ok_and(|v| v == "pacing");
         let (jobs, jobs_rx) = mpsc::channel::<Job>();
         let presenter = {
             let chain = SendCom(chain.clone());
@@ -568,7 +640,11 @@ fn run(mpv: Arc<crate::mpv::Mpv>, out: isize, sh: Arc<Shared>, ready: &mpsc::Sen
                 bind_fb(GL_FRAMEBUFFER, fbo);
                 fb_tex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gl_tex, 0);
                 dx_unlock(dx, 1, hs.as_mut_ptr());
-                let stream = ezs_core::Stream::new(&core, w, h, ezs_core::Detail::Auto).map_err(|e| e.to_string())?;
+                let stream = match &far {
+                    Some(f) => ezs_core::Stream::with_far(&core, f, w, h, ezs_core::Detail::Auto),
+                    None => ezs_core::Stream::new(&core, w, h, ezs_core::Detail::Auto),
+                }
+                .map_err(|e| e.to_string())?;
                 crate::log(&format!("smooth motion: {w}x{h}"));
                 target = Some(Target { w, h, tex, gl_tex, fbo, handle, stream });
             }
@@ -634,7 +710,8 @@ fn run(mpv: Arc<crate::mpv::Mpv>, out: isize, sh: Arc<Shared>, ready: &mpsc::Sen
             sh.latency_us.store((lead + half).as_micros() as u64, Ordering::Relaxed);
             // test hook (ARKVID_SMOOTH_PROBE): where a bright object sits in the frame before,
             // the made frame and the frame after; a made frame halfway between is motion
-            if probe && pair.as_ref().is_some_and(|p| p.show) && sh.made.load(Ordering::Relaxed) % 15 == 0 {
+            // (ARKVID_SMOOTH_PROBE=pacing skips it: the reads stall the card)
+            if probe && !pacing_only && pair.as_ref().is_some_and(|p| p.show) && sh.made.load(Ordering::Relaxed) % 15 == 0 {
                 let cx = |px: Vec<u8>| -> f64 {
                     let (mut sum, mut n) = (0f64, 0f64);
                     for (i, p) in px.chunks_exact(4).enumerate() {
@@ -667,8 +744,11 @@ fn run(mpv: Arc<crate::mpv::Mpv>, out: isize, sh: Arc<Shared>, ready: &mpsc::Sen
                     sh.made.fetch_add(1, Ordering::Relaxed);
                     send(t.stream.made(), made_at);
                 }
-                Some(_) => {
+                Some(p) => {
                     sh.held.fetch_add(1, Ordering::Relaxed);
+                    if probe {
+                        crate::log(&format!("smooth held: {:?}{}", p.decision.why, if fits { "" } else { ", above the refresh cap" }));
+                    }
                 }
                 None => {}
             }
