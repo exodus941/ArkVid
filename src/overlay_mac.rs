@@ -289,6 +289,10 @@ pub struct Overlay {
 }
 
 impl Overlay {
+    pub fn id(&self) -> isize {
+        self.view as isize
+    }
+
     /// `parent` is winit's NSView.
     pub fn new(parent: isize, id: u8) -> Self {
         let parent = parent as *mut AnyObject;
@@ -457,6 +461,28 @@ pub fn clipboard_text() -> Option<String> {
         let t = NSString::from_str("public.utf8-plain-text");
         let s: *mut NSString = msg_send![pb, stringForType: &*t];
         s.as_ref().map(|s| s.to_string())
+    }
+}
+
+/// Put `text` on the clipboard. Returns whether it is there.
+pub fn set_clipboard_text(text: &str, _window: isize) -> bool {
+    unsafe {
+        let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        let _: isize = msg_send![pb, clearContents];
+        let (s, t) = (NSString::from_str(text), NSString::from_str("public.utf8-plain-text"));
+        msg_send![pb, setString: &*s, forType: &*t]
+    }
+}
+
+/// The cursor is over a text field, or no longer: it shows the text cursor there.
+pub fn text_cursor(_h: isize, on: bool) {
+    static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) == on {
+        return;
+    }
+    unsafe {
+        let c: *mut AnyObject = if on { msg_send![class!(NSCursor), IBeamCursor] } else { msg_send![class!(NSCursor), arrowCursor] };
+        let _: () = msg_send![c, set];
     }
 }
 

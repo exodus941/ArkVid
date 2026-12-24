@@ -65,6 +65,13 @@ pub enum Item {
     SmoothCard(u8),
     /// two graphics cards may be chosen
     SmoothMulti,
+    // the right-click menu of a text field
+    TextUndo,
+    TextCut,
+    TextCopy,
+    TextPaste,
+    TextDelete,
+    TextAll,
     Track(u8),
     Device(u8),
 }
@@ -117,14 +124,14 @@ impl Item {
     }
 }
 
-const ALL: [Item; 40] = [
+const ALL: [Item; 46] = [
     Item::Open, Item::Play, Item::Stop, Item::Prev, Item::Next, Item::LoopSub, Item::SpeedSub,
     Item::Subtitles, Item::Mute, Item::VideoSub, Item::Snapshot, Item::Playlist, Item::Fullscreen,
     Item::StyleSub, Item::Updates, Item::Install, Item::LoopToggle, Item::AbLoop, Item::Cutter,
     Item::ZoomSub, Item::Bars, Item::Hdr, Item::Color, Item::Filters, Item::FitWindow,
     Item::MarkersSub, Item::AddMarker, Item::OnTop, Item::Pip, Item::Delete, Item::DeleteForGood, Item::AbOut, Item::Convert,
     Item::AudioSub, Item::DeviceSub, Item::Smooth, Item::SmoothFps, Item::Rename, Item::Reveal,
-    Item::SmoothMulti,
+    Item::SmoothMulti, Item::TextUndo, Item::TextCut, Item::TextCopy, Item::TextPaste, Item::TextDelete, Item::TextAll,
 ];
 
 /// Which menu a window shows.
@@ -140,6 +147,8 @@ pub enum Level {
     Audio,
     Device,
     Smooth,
+    /// a text field's right-click menu
+    Text,
 }
 
 /// A row as drawn: what it does, its label, the text at its right, ticked or not.
@@ -310,6 +319,16 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
             }
             v
         }
+        Level::Text => vec![
+            row(Item::TextUndo, "Undo", concat!(ctrl!(), "+Z"), false),
+            None,
+            row(Item::TextCut, "Cut", concat!(ctrl!(), "+X"), false),
+            row(Item::TextCopy, "Copy", concat!(ctrl!(), "+C"), false),
+            row(Item::TextPaste, "Paste", concat!(ctrl!(), "+V"), false),
+            row(Item::TextDelete, "Delete", if cfg!(target_os = "macos") { "" } else { "Del" }, false),
+            None,
+            row(Item::TextAll, "Select all", concat!(ctrl!(), "+A"), false),
+        ],
         Level::Style => vec![
             row(Item::Style(0), "Panel", concat!(ctrl!(), "+B"), s.style == 0),
             row(Item::Style(1), "Glass", "", s.style == 1),        ],

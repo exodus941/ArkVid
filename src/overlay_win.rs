@@ -105,6 +105,24 @@ const LINE_ID: isize = 7;
 /// the FPS counter: the mouse goes through it
 const FPS_ID: isize = 8;
 
+/// The overlay whose cursor is over a text field: it shows the text cursor there.
+static TEXT_CURSOR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// The cursor of overlay `h` is over a text field, or no longer.
+pub fn text_cursor(h: isize, on: bool) {
+    let was = TEXT_CURSOR.swap(if on { h } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    // the move that brought the cursor here has set the old shape already
+    if (was != 0) != on {
+        unsafe {
+            let mut p: POINT = std::mem::zeroed();
+            GetCursorPos(&mut p);
+            if WindowFromPoint(p) as isize == h {
+                SetCursor(LoadCursorW(std::ptr::null_mut(), if on { IDC_IBEAM } else { IDC_ARROW }));
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCHITTEST && matches!(GetWindowLongPtrW(h, GWLP_USERDATA), TIP_ID | LINE_ID | FPS_ID) {
         return HTTRANSPARENT as LRESULT;
@@ -119,6 +137,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => if bar_edge_at(h, p.x, p.y) == WMSZ_BOTTOMLEFT { IDC_SIZENESW } else { IDC_SIZENWSE },
                 WMSZ_LEFT | WMSZ_RIGHT => IDC_SIZEWE,
                 WMSZ_BOTTOM => IDC_SIZENS,
+                _ if TEXT_CURSOR.load(std::sync::atomic::Ordering::Relaxed) == h as isize => IDC_IBEAM,
                 _ => IDC_ARROW,
             };
             SetCursor(LoadCursorW(std::ptr::null_mut(), id));
@@ -197,6 +216,10 @@ pub fn set_wake(wake: Box<dyn Fn() + Send + Sync>) {
 }
 
 impl Overlay {
+    pub fn id(&self) -> isize {
+        self.hwnd as isize
+    }
+
     pub fn new(parent: isize, id: u8) -> Self {
         unsafe {
             let inst = GetModuleHandleW(std::ptr::null());
@@ -475,6 +498,37 @@ pub fn clipboard_text() -> Option<String> {
     }
 }
 
+/// Put `text` on the clipboard (CF_UNICODETEXT), which window `hwnd` then owns. Returns
+/// whether it is there.
+pub fn set_clipboard_text(text: &str, hwnd: isize) -> bool {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+        let p = GlobalLock(mem) as *mut u16;
+        if p.is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+        GlobalUnlock(mem);
+        // another program may hold the clipboard for a moment
+        for _ in 0..10 {
+            // a window owns it: SetClipboardData fails after an EmptyClipboard with none
+            if OpenClipboard(hwnd as _) != 0 {
+                EmptyClipboard();
+                // the clipboard owns the memory from here
+                let ok = !SetClipboardData(CF_UNICODETEXT, mem as _).is_null();
+                CloseClipboard();
+                return ok;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    false
+}
+
 /// Open `url` in the default browser.
 pub fn open_url(url: &str) {
     use std::os::windows::process::CommandExt;
@@ -562,4 +616,33 @@ pub fn trash(path: &str) -> Result<(), String> {
         return Err(format!("the Recycle Bin refused it (code {r})"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Text goes to the clipboard and comes back. In a window station of its own, which has
+    /// its own clipboard: the user's stays as it is. It moves the whole process there, so it
+    /// runs alone: cargo test -- --ignored clipboard
+    #[test]
+    #[ignore]
+    fn clipboard_round_trip() {
+        use windows_sys::Win32::System::StationsAndDesktops::{CreateDesktopW, CreateWindowStationW, SetProcessWindowStation, SetThreadDesktop};
+        unsafe {
+            let st = CreateWindowStationW(std::ptr::null(), 0, 0x37F, std::ptr::null());
+            assert!(!st.is_null() && SetProcessWindowStation(st) != 0, "no window station: the user's clipboard is not touched");
+            let name = wide("clip");
+            let d = CreateDesktopW(name.as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x1FF, std::ptr::null());
+            assert!(!d.is_null() && SetThreadDesktop(d) != 0);
+            let class = wide("STATIC");
+            let h = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 8, 8, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            assert!(!h.is_null());
+            assert_eq!(clipboard_text(), None, "a new station's clipboard is empty");
+            for t in ["Gundam 00 - 21", "caf\u{e9} \u{1F600} \u{65e5}\u{672c}", "x"] {
+                assert!(set_clipboard_text(t, h as isize));
+                assert_eq!(clipboard_text().as_deref(), Some(t));
+            }
+        }
+    }
 }

@@ -132,8 +132,6 @@ pub struct Ui<'a> {
     cols: Option<(f32, f32)>,
     /// list rows whose names were cut, with the full name, for a tooltip
     pub tips: Vec<(Pw, String)>,
-    /// the field in edit shows its value selected (the first key replaces it)
-    pub sel_all: bool,
     /// number fields whose value differs from its default: they show a reset button on hover
     pub changed: Vec<Pw>,
     /// the preset row asking "delete?"
@@ -172,7 +170,7 @@ const PAD: f32 = 16.0;
 /// The Bar style panel's width and its rows (label, hint): every row fits uncut.
 pub const STYLE_PANEL_W: f32 = 384.0;
 /// (Compact and Compact Glass left the choice in 1.2.6: the bar has too many buttons for
-/// one row; picture-in-picture still draws Compact Glass.)
+/// one row.)
 pub const STYLE_ROWS: [(&str, &str); 2] = [("Panel", "dark panel"), ("Glass", "fade over the video")];
 /// From a row's highlight edge to its text.
 const INSET: f32 = 10.0;
@@ -519,46 +517,63 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// A one-line text field with a caret when focused.
-    /// A field whose text is all selected while `selected` (typing replaces it), and that
-    /// shows the end of a text wider than it.
-    pub fn field_sel(&mut self, id: Pw, text: &str, placeholder: &str, focused: bool, selected: bool) {
-        let h = self.d(CONTROL_H);
-        let (x0, x1, y) = (self.x0(), self.x1(), self.y);
-        let r = rect(x0, y, x1 - x0, h);
-        self.hits.push(PHit { w: id, r, slide: None });
-        if let Some(pm) = self.pm.as_mut() {
-            rstroke(pm, r, self.s * 6.0, self.s.max(1.0), if focused { ACCENT } else { S600 }, 0x0F131C);
+    /// The text of the field being typed in, inside `room` px from `tx`: the part around
+    /// the caret, the selection behind it, and the caret. Where each character starts is
+    /// kept for the mouse (`edit_at`).
+    fn edit_line(&mut self, text: &str, face: Face, tx: f32, room: f32, top: f32, caret_color: u32) {
+        const PX: f32 = 13.0;
+        let (anchor, caret, mut first) = EDIT.with(|e| {
+            let e = e.borrow();
+            (e.anchor, e.caret, e.first)
+        });
+        let whole = |i: usize| if text.is_char_boundary(i) { i } else { text.len() };
+        let (anchor, caret) = (whole(anchor), whole(caret));
+        let next = |i: usize| text[i..].chars().next().map_or(i, |c| i + c.len_utf8());
+        let prev = |i: usize| text[..i].char_indices().next_back().map_or(0, |(j, _)| j);
+        let edge = self.s;
+        first = if text.is_char_boundary(first) { first.min(caret) } else { 0 };
+        while first < caret && self.tw(&text[first..caret], PX, face) + edge > room {
+            first = next(first);
         }
-        let tx = x0 + self.d(8.0);
-        let room = x1 - x0 - self.d(16.0);
-        let base = y + self.d(21.0);
-        // the end stays in view, as a caret at the end needs
-        let mut shown = text.to_string();
-        while !shown.is_empty() && self.tw(&shown, 13.0, Face::Ui) > room {
-            let rest: String = shown.chars().skip(2).collect();
-            shown = format!("\u{2026}{rest}");
+        // no empty space at the end while text is hidden at the start
+        while first > 0 && self.tw(&text[prev(first)..], PX, face) + edge <= room {
+            first = prev(first);
         }
-        if selected && !shown.is_empty() {
-            let w = self.tw(&shown, 13.0, Face::Ui);
-            let r = rect(tx - self.s, y + self.d(7.0), w + 2.0 * self.s, self.d(18.0));
+        let mut xs = vec![(first, tx)];
+        let mut end = first;
+        while end < text.len() {
+            let w = self.tw(&text[first..next(end)], PX, face);
+            if w + edge > room {
+                break;
+            }
+            end = next(end);
+            xs.push((end, tx + w));
+        }
+        let at = |i: usize| xs.iter().find(|p| p.0 == i.clamp(first, end)).map_or(tx, |p| p.1);
+        let (a, b) = (at(anchor.min(caret)), at(anchor.max(caret)));
+        if b > a {
+            let r = rect(a.round() - self.s, top + self.d(7.0), b.round() - a.round() + 2.0 * self.s, self.d(18.0));
+            let rad = self.s * 2.0;
             if let Some(pm) = self.pm.as_mut() {
-                fill(pm, r, &paint(ACCENT, 0.35));
+                rrect(pm, r, rad, &paint(ACCENT_FILL, 1.0));
             }
         }
-        let (t, c) = if shown.is_empty() { (placeholder, S500) } else { (shown.as_str(), S100) };
-        let w = self.text(t, 13.0, Face::Ui, tx, base, c);
-        if focused && !selected {
-            let cx = if shown.is_empty() { tx } else { tx + w + self.s };
-            let r = rect(cx, y + self.d(8.0), self.s.max(1.0), self.d(16.0));
+        self.text(&text[first..end], PX, face, tx, top + self.d(21.0), S100);
+        if anchor == caret {
+            let x = at(caret).round() + if caret == text.len() && !text.is_empty() { self.s } else { 0.0 };
+            let r = rect(x, top + self.d(8.0), self.s.max(1.0), self.d(16.0));
             if let Some(pm) = self.pm.as_mut() {
-                fill(pm, r, &paint(ACCENT, 1.0));
+                fill(pm, r, &paint(caret_color, 1.0));
             }
         }
-        self.y += h + self.d(GAP);
-        self.tail = self.d(GAP);
+        EDIT.with(|e| {
+            let mut e = e.borrow_mut();
+            (e.first, e.before, e.after, e.right) = (first, prev(first), next(end), tx + room);
+            e.xs = xs;
+        });
     }
 
+    /// A one-line text field: the one being typed in while `focused`.
     pub fn field(&mut self, id: Pw, text: &str, placeholder: &str, focused: bool) {
         let h = self.d(CONTROL_H);
         let (x0, x1, y) = (self.x0(), self.x1(), self.y);
@@ -569,14 +584,14 @@ impl<'a> Ui<'a> {
         }
         let tx = x0 + self.d(8.0);
         let base = y + self.d(21.0);
-        let (t, c) = if text.is_empty() { (placeholder, S500) } else { (text, S100) };
-        let w = self.text(t, 13.0, Face::Ui, tx, base, c);
+        if text.is_empty() {
+            self.text(placeholder, 13.0, Face::Ui, tx, base, S500);
+        }
         if focused {
-            let cx = if text.is_empty() { tx } else { tx + w + self.s };
-            let r = rect(cx, y + self.d(8.0), self.s.max(1.0), self.d(16.0));
-            if let Some(pm) = self.pm.as_mut() {
-                fill(pm, r, &paint(ACCENT, 1.0));
-            }
+            self.edit_line(text, Face::Ui, tx, x1 - x0 - self.d(16.0), y, ACCENT);
+        } else {
+            let t = self.fonts.fit(text, self.d(13.0), Face::Ui, x1 - x0 - self.d(16.0));
+            self.text(&t, 13.0, Face::Ui, tx, base, S100);
         }
         self.y += h + self.d(GAP);
         self.tail = self.d(GAP);
@@ -809,22 +824,7 @@ impl<'a> Ui<'a> {
                     let base = ry + self.d(21.0);
                     match typing {
                         Some(t) => {
-                            let selected = self.sel_all && !t.is_empty();
-                            let tw = self.tw(t, 13.0, Face::Ui);
-                            if selected {
-                                let r = rect(tx - self.s, ry + self.d(7.0), tw + 2.0 * self.s, self.d(18.0));
-                                let rad = self.s * 2.0;
-                                if let Some(pm) = self.pm.as_mut() {
-                                    rrect(pm, r, rad, &paint(ACCENT_FILL, 1.0));
-                                }
-                            }
-                            self.text(t, 13.0, Face::Ui, tx, base, S100);
-                            if !selected {
-                                let r = rect(tx + tw + self.s, ry + self.d(8.0), self.s.max(1.0), self.d(16.0));
-                                if let Some(pm) = self.pm.as_mut() {
-                                    fill(pm, r, &paint(S100, 1.0));
-                                }
-                            }
+                            self.edit_line(t, Face::Ui, tx, rx1 - rx0 - 2.0 * self.d(INSET), ry, S100);
                             targets.push(PHit { w: Pw::FilterRename, r: rr, slide: None });
                         }
                         None => {
@@ -940,27 +940,14 @@ impl<'a> Ui<'a> {
             w + self.d(6.0)
         };
         let room = r.width() - 2.0 * self.d(INSET) - uw;
-        let shown = editing.unwrap_or(value);
         let face = if value.starts_with('#') { Face::Mono } else { Face::Ui };
-        // typing: the end of the text, where the caret is, stays inside the box
-        let t = if editing.is_some() {
-            let mut t = shown.to_string();
-            while !t.is_empty() && self.tw(&t, 13.0, face) + self.s > room {
-                t.remove(0);
-            }
-            t
-        } else {
-            self.fonts.fit(shown, self.d(13.0), face, room)
-        };
-        let selected = editing.is_some() && self.sel_all && !t.is_empty();
-        if selected {
-            let sw = self.tw(&t, 13.0, face);
-            let sel = rect(tx - self.s, r.top() + self.d(7.0), sw + 2.0 * self.s, self.d(18.0));
-            if let Some(pm) = self.pm.as_mut() {
-                rrect(pm, sel, self.s * 2.0, &paint(ACCENT_FILL, 1.0));
+        match editing {
+            Some(t) => self.edit_line(t, face, tx, room, r.top(), S100),
+            None => {
+                let t = self.fonts.fit(value, self.d(13.0), face, room);
+                self.text(&t, 13.0, face, tx, base, S100);
             }
         }
-        let w = self.text(&t, 13.0, face, tx, base, S100);
         if let Some(rid) = reset {
             let on = self.hot(rid);
             if let Some(pm) = self.pm.as_mut() {
@@ -968,12 +955,6 @@ impl<'a> Ui<'a> {
                     rrect(pm, rb, self.s * 4.0, &paint(PANEL2, on));
                 }
                 self.icons.draw(pm, RESET_ICON, mix(S300, S100, on), self.s * 14.0, rb.left() + rb.width() / 2.0, rb.top() + rb.height() / 2.0);
-            }
-        }
-        if editing.is_some() && !selected {
-            let c = rect(tx + w + self.s, r.top() + self.d(8.0), self.s.max(1.0), self.d(16.0));
-            if let Some(pm) = self.pm.as_mut() {
-                fill(pm, c, &paint(S100, 1.0));
             }
         }
     }
@@ -1312,7 +1293,7 @@ pub fn render(
     mut build: impl FnMut(&mut Ui),
 ) -> (Pixmap, Vec<PHit>) {
     let w = (width_dp * s).round();
-    let mut ui = Ui { pm: None, s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false, changed: Vec::new(), dim: false, del_ask: None };
+    let mut ui = Ui { pm: None, s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), changed: Vec::new(), dim: false, del_ask: None };
     ui.y = ui.d(8.0);
     build(&mut ui);
     // 16 px under the last control, as at the sides, whatever gap it left
@@ -1321,7 +1302,7 @@ pub fn render(
     rrect(&mut pm, rect(0.0, 0.0, w, h), s * 12.0, &paint(LINE, 1.0));
     rrect(&mut pm, rect(s, s, w - 2.0 * s, h - 2.0 * s), s * 11.0, &paint(PANEL, 0.97));
     let Ui { fonts, icons, .. } = ui;
-    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), sel_all: false, changed: Vec::new(), dim: false, del_ask: None };
+    let mut ui = Ui { pm: Some(pm), s, w, y: 0.0, tail: 0.0, hits: Vec::new(), hover, fonts, icons, air, cols: None, tips: Vec::new(), changed: Vec::new(), dim: false, del_ask: None };
     ui.y = ui.d(8.0);
     build(&mut ui);
     TIPS.with(|t| *t.borrow_mut() = std::mem::take(&mut ui.tips));
@@ -1333,7 +1314,46 @@ pub fn set_fades(f: Vec<(Pw, f32)>) {
     FADES.with(|x| *x.borrow_mut() = f);
 }
 
+/// The field being typed in, for the next render: its selection's start and its caret.
+pub fn set_edit(anchor: usize, caret: usize) {
+    EDIT.with(|e| {
+        let mut e = e.borrow_mut();
+        (e.anchor, e.caret) = (anchor, caret);
+    });
+}
+
+/// The place in the text nearest to panel x. While dragging, past an end of the field it is
+/// one character beyond what shows, so the text scrolls.
+pub fn edit_at(x: f32, dragging: bool) -> usize {
+    EDIT.with(|e| {
+        let e = e.borrow();
+        let left = e.xs.first().map_or(0.0, |p| p.1);
+        if dragging && x < left {
+            return e.before;
+        }
+        if dragging && x > e.right {
+            return e.after;
+        }
+        e.xs.iter().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |p| p.0)
+    })
+}
+
+#[derive(Default)]
+struct EditView {
+    anchor: usize,
+    caret: usize,
+    /// the first character that shows, and the ones just outside what shows
+    first: usize,
+    before: usize,
+    after: usize,
+    /// where each character that shows starts, and the end: (byte, x)
+    xs: Vec<(usize, f32)>,
+    /// the right end of the room for text
+    right: f32,
+}
+
 thread_local! {
+    static EDIT: std::cell::RefCell<EditView> = std::cell::RefCell::new(EditView::default());
     static FADES: std::cell::RefCell<Vec<(Pw, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// the last panel's cut-off rows and their full names
     static TIPS: std::cell::RefCell<Vec<(Pw, String)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1425,6 +1445,26 @@ mod tests {
             assert_eq!(hits.len(), 6);
             for h in &hits {
                 assert!((h.r.height() - CONTROL_H * s).abs() < 0.01, "{:?} is {} at {s}x", h.w, h.r.height());
+            }
+        }
+    }
+
+    /// A long text keeps its caret inside the field, wherever the caret is, and the mouse
+    /// finds each character that shows.
+    #[test]
+    fn the_caret_stays_in_view() {
+        let (mut fonts, mut icons) = (Fonts::new(), Icons::new());
+        let name = "[AnimeRG] Mobile Suit Gundam 00 S1 - 12 'To The Limits Of Holy Teachings' [1080p]";
+        for caret in [name.len(), 40, 0, 70, 5, name.len()] {
+            set_edit(caret, caret);
+            render(360.0, PANEL_AIR, 1.5, None, &mut fonts, &mut icons, |ui| ui.field(Pw::RenameField, name, "Name", true));
+            let xs = EDIT.with(|e| e.borrow().xs.clone());
+            let right = EDIT.with(|e| e.borrow().right);
+            let x = xs.iter().find(|p| p.0 == caret).unwrap_or_else(|| panic!("caret {caret} is out of view")).1;
+            assert!(x <= right, "caret {caret} at {x}, field ends at {right}");
+            assert!(xs.len() > 30, "only {} characters show", xs.len());
+            for (i, x) in &xs {
+                assert_eq!(edit_at(*x, false), *i);
             }
         }
     }

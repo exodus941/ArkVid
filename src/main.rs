@@ -97,6 +97,7 @@ mod playlist;
 mod rename;
 mod series;
 mod sidecar;
+mod textedit;
 mod subs;
 mod substyle;
 mod gfonts;
@@ -119,6 +120,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use textedit::{Edit, Step};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, WindowLevel};
 
 /// One open menu window. `area` is what shows on screen; a menu taller than the screen's
@@ -564,7 +566,10 @@ struct App {
     /// the subtitle style field being typed in (its text is `edit`)
     sub_edit: Option<Pw>,
     /// its value is still selected: the first key replaces it
-    edit_fresh: bool,
+    /// the mouse is selecting text in the field being typed in
+    text_drag: bool,
+    /// the last presses on a text field: when, where, how many in a row
+    text_click: Option<(Instant, f32, u8)>,
     /// the hue, saturation and brightness last set: white and greys have no hue of their
     /// own, so the colour alone would snap H back to 0 (the user's H drag did nothing)
     sub_hsb: Option<(f32, f32, f32)>,
@@ -699,7 +704,7 @@ struct App {
     cutter: Cutter,
     bars_rx: Option<Receiver<Result<Option<String>, String>>>,
     subs: SubState,
-    edit: Option<String>,
+    edit: Option<Edit>,
     shader_dir: PathBuf,
     dur_tx: Option<Sender<String>>,
     dur_rx: Option<Receiver<(String, f64)>>,
@@ -756,6 +761,46 @@ fn apple_ok() -> bool {
             false
         }
     })
+}
+
+/// A panel control that holds text.
+fn is_text(w: Pw) -> bool {
+    matches!(w, Pw::RenameField | Pw::SubKeyField | Pw::MarkerName | Pw::SubFont | Pw::SubHex | Pw::SubQuery | Pw::SubNum(_) | Pw::FilterRename | Pw::FilterNum(_))
+}
+
+/// The clipboard, or in a test the file ARKVID_TEST_CLIP: a test never touches the user's.
+fn pasted_text() -> Option<String> {
+    match std::env::var_os("ARKVID_TEST_CLIP") {
+        Some(f) => std::fs::read_to_string(f).ok(),
+        None => overlay_win::clipboard_text(),
+    }
+}
+
+fn copy_text(t: &str, hwnd: isize) -> bool {
+    match std::env::var_os("ARKVID_TEST_CLIP") {
+        Some(f) => std::fs::write(f, t).is_ok(),
+        None => overlay_win::set_clipboard_text(t, hwnd),
+    }
+}
+
+/// A step of the start is done (ARKVID_LOG): what a slow start waits on. `main` also says
+/// how long Windows took to load the exe and reach it.
+fn mark(what: &str) {
+    log(&format!("start: {what}"));
+}
+
+#[cfg(windows)]
+fn process_age_ms() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    unsafe {
+        let (mut c, mut e, mut k, mut u, mut now): (FILETIME, FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
+        GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u);
+        GetSystemTimePreciseAsFileTime(&mut now);
+        t(now).saturating_sub(t(c)) / 10_000
+    }
 }
 
 fn log(msg: &str) {
@@ -1194,7 +1239,7 @@ impl App {
 
     /// Picture-in-picture: the same window, borderless with square corners, a third of
     /// the screen each way (or where the user last left it), above every other window.
-    /// The bar is Compact Glass with its own buttons; the right-click menu is off.
+    /// The bar is Glass with its own buttons; the right-click menu is off.
     fn enter_pip(&mut self) {
         let Some(w) = self.window.clone() else { return };
         self.close_menu();
@@ -2494,7 +2539,7 @@ impl App {
             Act::Marker(i) => {
                 if right {
                     self.open_panel(Some(Open::Marker(i)));
-                    self.edit = Some(self.side.markers.get(i).map(|m| m.name.clone()).unwrap_or_default());
+                    self.edit = Some(Edit::end(self.side.markers.get(i).map(|m| m.name.clone()).unwrap_or_default()));
                 } else if let Some(m) = self.side.markers.get(i) {
                     let t = m.t;
                     self.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
@@ -2669,7 +2714,7 @@ impl App {
         self.toast(format!("Marker at {}", gfx::fmt_time(t)));
         if open {
             self.open_panel(Some(Open::Marker(i)));
-            self.edit = Some(String::new());
+            self.edit = Some(Edit::default());
         }
         self.save_side();
     }
@@ -2931,14 +2976,15 @@ impl App {
     fn draw_menu(&mut self, level: menu::Level, hover: Option<Pw>) -> (Vec<u8>, i32, i32, Vec<PHit>) {
         let rows = menu::rows(level, &self.menu_state());
         // output names run long ("Speakers (M-Audio M-Track Solo and Duo)")
-        let base = match level { menu::Level::Speed => 160.0, menu::Level::Device => 360.0, menu::Level::Smooth => 280.0, _ => 232.0 };
+        let base = match level { menu::Level::Speed => 160.0, menu::Level::Device => 360.0, menu::Level::Smooth => 280.0, menu::Level::Text => 184.0, _ => 232.0 };
         // submenus of choices keep a tick column; the main menu has none
-        let ticks = level != menu::Level::Main;
+        let ticks = !matches!(level, menu::Level::Main | menu::Level::Text);
         // as wide as its longest row needs: "Audio device" with its output was cut short
         let texts: Vec<(&str, &str)> = rows.iter().flatten().map(|(_, l, r, _)| (l.as_str(), r.as_str())).collect();
         let width = panel::menu_width(&texts, ticks, &mut self.bar.fonts).max(base);
         // Rename and Show in Finder need a file
         let no_file = self.video.is_none();
+        let text_off = if level == menu::Level::Text { self.text_off() } else { Vec::new() };
         let cut_off = self.ab.0.is_none() || self.ab.1.is_none();
         // the Mac: Apple's frame interpolation is greyed where the system lacks it
         #[cfg(target_os = "macos")]
@@ -2952,6 +2998,7 @@ impl App {
                     // Loop Cutter waits for both points
                     Some((menu::Item::Cutter, label, right, _)) if cut_off => ui.menu_row_off(label, right, ticks),
                     Some((menu::Item::Rename | menu::Item::Reveal, label, right, _)) if no_file => ui.menu_row_off(label, right, ticks),
+                    Some((item, label, right, _)) if text_off.contains(item) => ui.menu_row_off(label, right, ticks),
                     Some((menu::Item::SmoothEngine(1), label, right, _)) if apple_off => ui.menu_row_off(label, right, ticks),
                     Some((item, label, right, on)) => ui.menu_row(Pw::Menu(item.code()), label, right, *on, ticks),
                 }
@@ -3212,7 +3259,8 @@ impl App {
             }
             Kind::Leave => self.menu_scrolling = None,
             // a second right click soon after the one that opened the menu: picture-in-picture
-            Kind::Down(_, _, true) if self.right_double() => {}
+            // (not from a text field's menu)
+            Kind::Down(_, _, true) if self.menus[0].level != menu::Level::Text && self.right_double() => {}
             Kind::Up(x, y) => {
                 if let (Some(Pw::Menu(c)), _) = self.menu_hit(i, x, y) {
                     if let Some(item) = menu::Item::from_code(c) {
@@ -3297,6 +3345,7 @@ impl App {
                     self.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
                 }
             }
+            I::TextUndo | I::TextCut | I::TextCopy | I::TextPaste | I::TextDelete | I::TextAll => self.text_act(item),
             I::LoopSub | I::SpeedSub | I::VideoSub | I::StyleSub | I::ZoomSub | I::MarkersSub => {}
         }
     }
@@ -3530,7 +3579,6 @@ impl App {
         let hsb = self.sub_hsb();
         let sub_edit = self.sub_edit;
         let edit_text = self.edit.clone().unwrap_or_default();
-        let edit_fresh = self.edit_fresh;
         // number fields away from their defaults (each gets a reset button on hover)
         let changed: Vec<Pw> = [0u8, 1, 2, 6, 7, 8, 9, 10].into_iter().filter(|&i| self.sub_changed(i)).map(Pw::SubNum).collect();
         let sub_scroll = self.sub_scroll;
@@ -3596,7 +3644,7 @@ impl App {
             }
             Open::Rename => (360.0, Box::new(move |ui: &mut Ui| {
                 ui.header("Rename", None);
-                ui.field_sel(Pw::RenameField, edit.as_deref().unwrap_or(""), "Name", true, edit_fresh);
+                ui.field(Pw::RenameField, edit.as_deref().unwrap_or(""), "Name", true);
                 ui.buttons2((Pw::RenameNo, "Cancel", false), (Pw::RenameYes, "Rename", true));
             })),
             Open::ConfirmRestore => (320.0, Box::new(move |ui: &mut Ui| {
@@ -3654,9 +3702,8 @@ impl App {
                 // which scrolls and ends where the right column ends.
                 let (l, r) = ((16.0, 16.0 + SUB_COL_W), (16.0 + SUB_COL_W + 24.0, 16.0 + 2.0 * SUB_COL_W + 24.0));
                 let top = ui.d(SUB_TOP);
-                ui.sel_all = edit_fresh;
                 ui.changed = changed.clone();
-                let ed = |w: Pw| if sub_edit == Some(w) { Some(edit_text.as_str()) } else { None };
+                let ed = |w: Pw| if sub_edit == Some(w) { Some(&*edit_text) } else { None };
                 ui.y = top;
                 ui.column(r.0, r.1);
                 ui.label("Font");
@@ -3819,8 +3866,7 @@ impl App {
                 let top = ui.y;
                 let sel = filters::index_of(&presets, f);
                 let locked = sel.is_none_or(filters::is_builtin);
-                let ed = |w: Pw| if sub_edit == Some(w) { Some(edit_text.as_str()) } else { None };
-                ui.sel_all = edit_fresh;
+                let ed = |w: Pw| if sub_edit == Some(w) { Some(&*edit_text) } else { None };
                 let lx = (16.0, 16.0 + panel::FILTER_LIST_W);
                 // the fields column starts with the preset name and Save (the user, 2026-12-01)
                 let name = sel.map(|i| if i < filters::builtin_count() { filters::builtins()[i].name.clone() } else { presets[i - filters::builtin_count()].name.clone() }).unwrap_or_default();
@@ -3894,6 +3940,9 @@ impl App {
             Open::Act(_) => return,
         };
         panel::set_fades(self.pfades.now());
+        if let Some(e) = &self.edit {
+            panel::set_edit(e.anchor(), e.caret());
+        }
         let (pm, hits) = panel::render(width, panel::PANEL_AIR, s, self.phover, &mut self.bar.fonts, &mut self.bar.icons, |ui| build(ui));
         // test hook: the panel's own picture (screen captures can be covered by other windows)
         if let Some(f) = std::env::var_os("ARKVID_DUMP_PANEL") {
@@ -3972,38 +4021,228 @@ impl App {
         }
         self.close_menu();
         let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        self.edit = Some(rename::split_ext(&name).0.to_string());
-        self.edit_fresh = true;
         self.open_panel(Some(Open::Rename));
-        self.edit = Some(rename::split_ext(&name).0.to_string());
-        self.edit_fresh = true;
+        self.edit = Some(Edit::all(rename::split_ext(&name).0));
         self.poke();
     }
 
-    /// Text typed into the generic field: Rename takes only what a file name can hold, and
-    /// replaces its selected text; a name holds 255 units with its extension.
+    /// The panel field being typed in.
+    fn text_field(&self) -> Option<Pw> {
+        self.edit.as_ref()?;
+        self.sub_edit.or(match self.open {
+            Some(Open::Rename) => Some(Pw::RenameField),
+            Some(Open::SubKey) => Some(Pw::SubKeyField),
+            Some(Open::Marker(_)) => Some(Pw::MarkerName),
+            _ => None,
+        })
+    }
+
+    /// Text typed or pasted into the field in edit, in place of its selection. Rename takes
+    /// only what a file name can hold, 255 units with its extension; numbers take digits, a
+    /// dot and a minus; the colour field hex digits.
     fn edit_type(&mut self, s: &str) {
-        let renaming = self.open == Some(Open::Rename);
-        let fresh = std::mem::take(&mut self.edit_fresh) && renaming;
-        let max = if renaming {
-            let ext = self.video.as_ref().and_then(|v| v.file_name()).map(|n| rename::split_ext(&n.to_string_lossy()).1.encode_utf16().count()).unwrap_or(0);
-            255usize.saturating_sub(ext)
-        } else if self.open == Some(Open::SubKey) {
-            128
-        } else {
-            48
+        let Some(w) = self.text_field() else { return };
+        let ext = self.video.as_ref().and_then(|v| v.file_name()).map(|n| rename::split_ext(&n.to_string_lossy()).1.encode_utf16().count()).unwrap_or(0);
+        let ok = move |c: char| match w {
+            Pw::RenameField => rename::allowed(c),
+            Pw::SubHex => c.is_ascii_hexdigit() || c == '#',
+            Pw::SubNum(_) | Pw::FilterNum(_) => c.is_ascii_digit() || c == '.' || c == '-',
+            _ => true,
+        };
+        let fits = move |t: &str| match w {
+            Pw::RenameField => t.encode_utf16().count() + ext <= 255,
+            Pw::SubKeyField => t.chars().count() <= 128,
+            Pw::SubQuery => t.chars().count() <= 120,
+            _ => t.chars().count() <= 48,
         };
         let Some(e) = &mut self.edit else { return };
-        if fresh {
-            e.clear();
+        if e.insert(s, ok, fits) {
+            self.text_changed();
         }
-        for c in s.chars().filter(|c| !renaming || rename::allowed(*c)) {
-            let used = if renaming { e.encode_utf16().count() + c.len_utf16() } else { e.chars().count() + 1 };
-            if used > max {
-                break;
+    }
+
+    /// The text in edit changed: the font matches start from the top again.
+    fn text_changed(&mut self) {
+        self.font_scroll = 0;
+        self.pdirty = true;
+    }
+
+    /// Cut, copy, paste and the rest, from the field's right-click menu or a shortcut.
+    fn text_act(&mut self, item: menu::Item) {
+        use menu::Item as I;
+        let Some(e) = &mut self.edit else { return };
+        let changed = match item {
+            I::TextUndo => e.undo(),
+            I::TextCut | I::TextCopy => {
+                if e.selected().is_empty() || !copy_text(e.selected(), self.hwnd) {
+                    return;
+                }
+                item == I::TextCut && e.delete(Step::Char, false)
             }
-            e.push(c);
+            I::TextPaste => {
+                // one line: a field has no second
+                if let Some(t) = pasted_text() {
+                    self.edit_type(t.trim().lines().next().unwrap_or(""));
+                }
+                return;
+            }
+            I::TextDelete => !e.selected().is_empty() && e.delete(Step::Char, true),
+            I::TextAll => {
+                e.select_all();
+                false
+            }
+            _ => false,
+        };
+        if changed {
+            self.text_changed();
         }
+        self.pdirty = true;
+    }
+
+    /// The rows of the text menu with nothing to work on.
+    fn text_off(&self) -> Vec<menu::Item> {
+        use menu::Item as I;
+        let Some(e) = &self.edit else { return Vec::new() };
+        let mut off = Vec::new();
+        if !e.can_undo() {
+            off.push(I::TextUndo);
+        }
+        if e.selected().is_empty() {
+            off.extend([I::TextCut, I::TextCopy, I::TextDelete]);
+        }
+        if pasted_text().is_none_or(|t| t.trim().is_empty()) {
+            off.push(I::TextPaste);
+        }
+        if e.selected().len() == e.len() {
+            off.push(I::TextAll);
+        }
+        off
+    }
+
+    /// A key for the field in edit: caret, selection, clipboard, undo and typing. Returns
+    /// whether it was one (Enter, Esc and Tab are the panel's).
+    fn text_key(&mut self, key: &Key) -> bool {
+        use menu::Item as I;
+        let mac = cfg!(target_os = "macos");
+        let m = self.mods;
+        let (shift, ctrl) = (m.shift_key(), m.control_key() || m.super_key());
+        let Some(e) = &mut self.edit else { return false };
+        // the Mac: Option steps words, Cmd goes to the ends
+        let step = if mac && m.super_key() {
+            Step::Line
+        } else if if mac { m.alt_key() } else { m.control_key() } {
+            Step::Word
+        } else {
+            Step::Char
+        };
+        let changed = match key {
+            Key::Named(k @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) => {
+                e.go(step, *k == NamedKey::ArrowRight, shift);
+                false
+            }
+            Key::Named(k @ (NamedKey::Home | NamedKey::End)) => {
+                e.go(Step::Line, *k == NamedKey::End, shift);
+                false
+            }
+            Key::Named(NamedKey::Backspace) => e.delete(step, false),
+            Key::Named(NamedKey::Delete) if shift && !mac => return self.text_shortcut(I::TextCut),
+            Key::Named(NamedKey::Delete) => e.delete(step, true),
+            Key::Named(NamedKey::Insert) if shift => return self.text_shortcut(I::TextPaste),
+            Key::Named(NamedKey::Insert) if ctrl => return self.text_shortcut(I::TextCopy),
+            Key::Named(NamedKey::Space) => {
+                self.edit_type(" ");
+                return true;
+            }
+            // AltGr is Ctrl+Alt on Windows: it types
+            Key::Character(c) if !ctrl || (!mac && m.alt_key()) => {
+                self.edit_type(&c.clone());
+                return true;
+            }
+            Key::Character(c) => match c.to_lowercase().as_str() {
+                "a" => return self.text_shortcut(I::TextAll),
+                "c" => return self.text_shortcut(I::TextCopy),
+                "x" => return self.text_shortcut(I::TextCut),
+                "v" => return self.text_shortcut(I::TextPaste),
+                "z" if shift => e.redo(),
+                "z" => return self.text_shortcut(I::TextUndo),
+                "y" => e.redo(),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        if changed {
+            self.text_changed();
+        }
+        self.pdirty = true;
+        true
+    }
+
+    fn text_shortcut(&mut self, item: menu::Item) -> bool {
+        self.text_act(item);
+        true
+    }
+
+    /// A press on the field in edit at panel x: the caret goes there (Shift selects up to
+    /// it), a second press selects the word, a third everything. A number or a colour is
+    /// one word.
+    fn text_press(&mut self, w: Pw, x: f32) {
+        let now = Instant::now();
+        let n = match self.text_click {
+            Some((t, at, n)) if now - t < Duration::from_millis(400) && (x - at).abs() < 4.0 * self.bar.scale => n + 1,
+            _ => 1,
+        };
+        self.text_click = Some((now, x, n));
+        let shift = self.mods.shift_key();
+        // a press on a panel leaves the window as it was: a field needs the keyboard
+        if let Some(win) = self.window.as_ref().filter(|w| !w.has_focus() && std::env::var_os("ARKVID_TEST_NOACTIVATE").is_none()) {
+            win.focus_window();
+        }
+        let at = panel::edit_at(x, false);
+        let Some(e) = &mut self.edit else { return };
+        let one = matches!(w, Pw::SubNum(_) | Pw::FilterNum(_) | Pw::SubHex);
+        match n {
+            1 => {
+                e.place(at, shift);
+                self.text_drag = true;
+            }
+            2 if !one => e.select_word(at),
+            _ => e.select_all(),
+        }
+        self.pdirty = true;
+    }
+
+    /// The right-click menu of the text field `w`: Undo, Cut, Copy, Paste, Delete, Select
+    /// all. A field not in edit yet goes into it first, its text selected.
+    fn text_menu(&mut self, w: Pw, x: f32, y: f32) {
+        if self.text_field() != Some(w) {
+            match w {
+                Pw::SubNum(i) => {
+                    self.sub_edit = Some(w);
+                    self.edit = Some(Edit::all(substyle::fmt_n(self.sub_num(i).round_to(i), 4)));
+                }
+                _ => self.panel_click(w, 0.0),
+            }
+        } else if let Some(e) = &mut self.edit {
+            // a press outside the selection moves the caret; inside, the selection stays
+            let (at, (a, b)) = (panel::edit_at(x, false), e.range());
+            if a == b || at < a || at > b {
+                e.place(at, false);
+            }
+        }
+        self.pdirty = true;
+        if self.edit.is_none() {
+            return;
+        }
+        let (ox, oy) = (self.ov[PANEL as usize].x, self.ov[PANEL as usize].y);
+        let p = self.menu_point(ox + x as i32, oy + y as i32);
+        let work = self.menu_work(p.x, p.y);
+        let (_, mw, full_h, hits) = self.draw_menu(menu::Level::Text, None);
+        let h = full_h.min(work.h);
+        let (mx, my) = menu::place_at_cursor(p.x, p.y, mw, h, work);
+        self.menus.push(MenuWin { level: menu::Level::Text, area: menu::Area { x: mx, y: my, w: mw, h }, full_h, scroll: 0, hits, hover: None, fades: Default::default() });
+        self.show_menu(0);
+        self.ov[MENU0 as usize].set_visible(true);
+        log(&format!("text menu for {w:?} at {mx},{my} {mw}x{h}"));
     }
 
     /// Rename the playing file. It plays on: the player lets go of its lock, the file and
@@ -4303,8 +4542,7 @@ impl App {
             return;
         }
         self.sub_edit = Some(Pw::FilterRename);
-        self.edit = Some(self.side.filter.preset.clone());
-        self.edit_fresh = true;
+        self.edit = Some(Edit::all(self.side.filter.preset.clone()));
         self.pdirty = true;
     }
 
@@ -4445,8 +4683,7 @@ impl App {
             Pw::SubWeight => self.sub_weights_open = true,
             Pw::SubNum(i) => {
                 self.sub_edit = Some(Pw::SubNum(i));
-                self.edit = Some(substyle::fmt_n(self.sub_num(i).round_to(i), 4));
-                self.edit_fresh = true;
+                self.edit = Some(Edit::all(substyle::fmt_n(self.sub_num(i).round_to(i), 4)));
             }
             w => self.panel_click(w, 0.0),
         }
@@ -4857,16 +5094,14 @@ impl App {
             Pw::SubQuery => {
                 if self.sub_edit != Some(w) {
                     self.sub_edit = Some(w);
-                    self.edit = Some(self.subs.query.clone());
-                    self.edit_fresh = !self.subs.query.is_empty();
+                    self.edit = Some(Edit::all(self.subs.query.clone()));
                 }
             }
             Pw::SubQueryGo => self.search_words(),
             Pw::SubHex | Pw::SubFont => {
                 self.sub_edit = Some(w);
                 // the font field starts empty: what is typed searches Google Fonts
-                self.edit = Some(if w == Pw::SubHex { self.cfg.sub.hex() } else { String::new() });
-                self.edit_fresh = w == Pw::SubHex;
+                self.edit = Some(Edit::all(if w == Pw::SubHex { self.cfg.sub.hex() } else { String::new() }));
                 if w == Pw::SubFont {
                     // the menu opens on the font in use
                     let at = self.gfonts.iter().position(|f| f.name.eq_ignore_ascii_case(&self.cfg.sub.font)).unwrap_or(0);
@@ -4875,8 +5110,7 @@ impl App {
             }
             Pw::SubSwatch => {
                 self.sub_edit = Some(Pw::SubHex);
-                self.edit = Some(self.cfg.sub.hex());
-                self.edit_fresh = true;
+                self.edit = Some(Edit::all(self.cfg.sub.hex()));
             }
             Pw::SubWeight => {
                 self.sub_weights_open = !self.sub_weights_open;
@@ -5058,14 +5292,13 @@ impl App {
             Pw::FilterNum(i) => {
                 let f = &self.side.filter;
                 self.sub_edit = Some(w);
-                self.edit = Some(match i {
+                self.edit = Some(Edit::all(match i {
                     0 => f.halo.to_string(),
                     1 => format!("{:.2}", f.amount as f32 / 100.0),
                     2 => format!("{:.2}", f.radius as f32 / 100.0),
                     3 => f.threshold.to_string(),
                     _ => f.grain.to_string(),
-                });
-                self.edit_fresh = true;
+                }));
             }
             Pw::FilterRename => {
                 if self.sub_edit != Some(Pw::FilterRename) {
@@ -5088,7 +5321,7 @@ impl App {
             Pw::FilterList => {}
             Pw::MarkerName => {
                 if self.edit.is_none() {
-                    self.edit = Some(String::new());
+                    self.edit = Some(Edit::default());
                 }
             }
             Pw::MarkerSave => self.marker_save(),
@@ -5122,8 +5355,10 @@ impl App {
     /// Ask for the user's own OpenSubtitles key: the built-in one was refused or used up.
     fn subkey_prompt(&mut self, reason: String) {
         self.subkey_reason = reason;
-        self.edit = Some(String::new());
+        // after the panel opens: opening it drops the text of the panel before (the field
+        // took no key while this came first)
         self.open_panel(Some(Open::SubKey));
+        self.edit = Some(Edit::default());
         // the panel sits above the bar: bring the bar up with it
         self.poke();
         log(&format!("subtitle key prompt: {}", self.subkey_reason));
@@ -5851,9 +6086,6 @@ impl App {
                     if moved || dx.abs() > 3.0 {
                         let (mut x0, mut v0) = (x0, v0);
                         if !moved {
-                            if self.sub_edit == Some(w) {
-                                self.sub_commit();
-                            }
                             // the value starts moving from where it was, with no jump
                             // over the 3 px dead zone
                             x0 = x;
@@ -5879,14 +6111,23 @@ impl App {
                         }
                     }
                 }
+                if self.text_drag {
+                    let at = panel::edit_at(x, true);
+                    if let Some(e) = self.edit.as_mut().filter(|e| e.caret() != at) {
+                        e.place(at, true);
+                        self.pdirty = true;
+                    }
+                    return;
+                }
                 let h = panel::hit(&self.phits, x, y).map(|h| h.w);
+                overlay_win::text_cursor(self.ov[PANEL as usize].id(), h.is_some_and(|w| is_text(w) && (!matches!(w, Pw::SubNum(_)) || self.text_field() == Some(w))));
                 if h != self.phover {
                     self.phover = h;
                     self.pdirty = true;
                 }
                 self.hovering_bar = true;
             }
-            Kind::Down(x, y, _) => {
+            Kind::Down(x, y, right) => {
                 self.close_menu();
                 let hit = panel::hit(&self.phits, x, y);
                 if std::env::var_os("ARKVID_HITS").is_some() {
@@ -5914,6 +6155,15 @@ impl App {
                     self.pdirty = true;
                 }
                 if let Some(h) = hit {
+                    if right && is_text(h.w) {
+                        self.text_menu(h.w, x, y);
+                        return;
+                    }
+                    // in the field being typed in, the mouse works on its text
+                    if self.text_field() == Some(h.w) {
+                        self.text_press(h.w, x);
+                        return;
+                    }
                     if h.slide.is_some() {
                         self.pdrag = Some(h.w);
                         if matches!(h.w, Pw::FilterSlider(_)) {
@@ -5921,7 +6171,6 @@ impl App {
                         }
                     }
                     if let Pw::SubNum(i) = h.w {
-                        // also on the field being typed in: a drag there applies the typing first
                         self.sub_drag = Some((h.w, x, self.sub_num(i), false));
                     } else {
                         self.panel_click(h.w, x + ox);
@@ -5929,6 +6178,7 @@ impl App {
                 }
             }
             Kind::Up(..) | Kind::Lost => {
+                self.text_drag = false;
                 self.ab_press(None);
                 if let Some(from) = self.slide_from.take() {
                     self.ab_note(from);
@@ -5936,13 +6186,10 @@ impl App {
                 if let Some((w, _, _, moved)) = self.sub_drag.take() {
                     if moved {
                         self.cfg.save();
-                    } else if self.sub_edit == Some(w) {
-                        // a click in the field being typed in keeps typing
                     } else if let Pw::SubNum(i) = w {
                         // a click without a drag types a value
                         self.sub_edit = Some(w);
-                        self.edit = Some(substyle::fmt_n(self.sub_num(i).round_to(i), 4));
-                        self.edit_fresh = true;
+                        self.edit = Some(Edit::all(substyle::fmt_n(self.sub_num(i).round_to(i), 4)));
                         self.pdirty = true;
                     }
                 }
@@ -6138,6 +6385,13 @@ impl App {
 
     fn key(&mut self, key: &Key) {
         self.hold_cancel();
+        // a key closes a text field's menu; Esc does only that
+        if self.menus.first().is_some_and(|m| m.level == menu::Level::Text) {
+            self.close_menu();
+            if matches!(key, Key::Named(NamedKey::Escape)) {
+                return;
+            }
+        }
         let ctrl = self.mods.control_key() || self.mods.super_key();
         // Fullscreen: Alt+Enter on Windows, Ctrl+Cmd+F on the Mac, as other apps there;
         // Enter alone never (the user, 2026-12-19). The Enter that confirmed a file dialog
@@ -6187,6 +6441,9 @@ impl App {
             return;
         }
         // text field first
+        if self.text_key(key) {
+            return;
+        }
         if self.edit.is_some() && self.sub_edit.is_some() {
             match key {
                 Key::Named(NamedKey::Enter) => {
@@ -6202,54 +6459,6 @@ impl App {
                 Key::Named(NamedKey::Escape) => {
                     self.sub_edit = None;
                     self.edit = None;
-                }
-                Key::Named(NamedKey::Backspace) => {
-                    if let Some(e) = &mut self.edit {
-                        if self.edit_fresh {
-                            e.clear();
-                        } else {
-                            e.pop();
-                        }
-                    }
-                    self.edit_fresh = false;
-                }
-                Key::Named(NamedKey::Space) if matches!(self.sub_edit, Some(Pw::SubFont | Pw::FilterRename | Pw::SubQuery)) => {
-                    if let Some(e) = &mut self.edit {
-                        if std::mem::take(&mut self.edit_fresh) {
-                            e.clear();
-                        }
-                        e.push(' ');
-                    }
-                }
-                Key::Character(c) if ctrl && c.to_lowercase() == "v" => {
-                    if let (Some(e), Some(t)) = (&mut self.edit, overlay_win::clipboard_text()) {
-                        if self.edit_fresh {
-                            e.clear();
-                        }
-                        e.push_str(t.trim());
-                    }
-                    self.edit_fresh = false;
-                }
-                Key::Character(c) if !ctrl => {
-                    if self.edit_fresh {
-                        if let Some(e) = &mut self.edit {
-                            e.clear();
-                        }
-                        self.edit_fresh = false;
-                    }
-                    // numbers take digits, a dot and a minus; the hex field hex digits
-                    let ok = match self.sub_edit {
-                        Some(Pw::SubFont | Pw::FilterRename | Pw::SubQuery) => true,
-                        Some(Pw::SubHex) => c.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '#'),
-                        _ => c.chars().all(|ch| ch.is_ascii_digit() || ch == '.' || ch == '-'),
-                    };
-                    if let Some(e) = &mut self.edit {
-                        let max = if self.sub_edit == Some(Pw::SubQuery) { 120 } else { 48 };
-                        if ok && e.chars().count() < max {
-                            e.push_str(c.as_str());
-                        }
-                    }
-                    self.font_scroll = 0;
                 }
                 _ => {}
             }
@@ -6271,25 +6480,6 @@ impl App {
                     self.edit = None;
                     self.open_panel(None);
                 }
-                Key::Named(NamedKey::Backspace) => {
-                    // the Rename field opens with its whole text selected
-                    let fresh = std::mem::take(&mut self.edit_fresh) && self.open == Some(Open::Rename);
-                    if let Some(e) = &mut self.edit {
-                        if fresh {
-                            e.clear();
-                        } else {
-                            e.pop();
-                        }
-                    }
-                }
-                Key::Named(NamedKey::Space) => self.edit_type(" "),
-                // Ctrl+V pastes (an API key is pasted, not typed)
-                Key::Character(c) if ctrl && c.to_lowercase() == "v" => {
-                    if let Some(t) = overlay_win::clipboard_text() {
-                        self.edit_type(t.trim());
-                    }
-                }
-                Key::Character(c) if !ctrl => self.edit_type(&c.clone()),
                 _ => {}
             }
             self.pdirty = true;
@@ -6481,6 +6671,7 @@ impl ApplicationHandler<UserEv> for App {
             attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
         }
         let window = Arc::new(el.create_window(attrs).expect("window"));
+        mark("window");
         let hwnd = match window.window_handle().expect("handle").as_raw() {
             RawWindowHandle::Win32(h) => h.hwnd.get(),
             // the NSView, as mpv's wid takes it
@@ -6534,6 +6725,7 @@ impl ApplicationHandler<UserEv> for App {
             opts.push(("input-ipc-server", &ipc));
         }
         let mpv = Arc::new(mpv::Mpv::new(self.dll.as_deref(), &opts).unwrap_or_else(|e| fatal(&e)));
+        mark("mpv");
         #[cfg(target_os = "macos")]
         {
             mac_video::attach(&mpv, hwnd).unwrap_or_else(|e| fatal(&e));
@@ -6554,10 +6746,12 @@ impl ApplicationHandler<UserEv> for App {
         }
         self.ov.push(Overlay::new(hwnd, LINE));
         self.ov.push(Overlay::new(hwnd, FPS));
+        mark("overlays");
         for (key, cmd) in MEDIA_KEYS {
             let _ = mpv.command(&["keybind", key, cmd]);
         }
         spawn_events(mpv.clone(), self.proxy.clone());
+        mark("media keys");
         let sz = window.inner_size();
         self.size = (sz.width, sz.height);
         self.bar.scale = window.scale_factor() as f32;
@@ -6568,6 +6762,7 @@ impl ApplicationHandler<UserEv> for App {
         }
         self.mpv = Some(mpv);
         self.apply_audio_device();
+        mark("audio device");
         export::warm();
         self.window = Some(window);
         self.osd = Some(osd::Osd::new(hwnd as isize));
@@ -6575,15 +6770,18 @@ impl ApplicationHandler<UserEv> for App {
         self.dur_tx = Some(tx);
         self.dur_rx = Some(rx);
         let files = std::mem::take(&mut self.files);
+        mark("osd and prober");
         if let Some(s) = self.restore.clone() {
             self.restore_session(s);
         } else if !files.is_empty() {
             self.add_files(files, true);
         }
         self.poll_view();
+        mark("first status");
         self.poke();
         self.place_bar(true);
         self.maybe_offer_install();
+        mark("file given to mpv");
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, e: UserEv) {
@@ -7158,7 +7356,7 @@ impl App {
             }
             // arkvid-edit <text>: set the open text field; arkvid-enter: press Enter in it
             Some("arkvid-edit") => {
-                self.edit = Some(a.get(1).cloned().unwrap_or_default());
+                self.edit = Some(Edit::end(a.get(1).cloned().unwrap_or_default()));
                 self.pdirty = true;
             }
             Some("arkvid-enter") => self.key(&Key::Named(NamedKey::Enter)),
@@ -7173,6 +7371,9 @@ impl App {
                 Some("left") => self.key(&Key::Named(NamedKey::ArrowLeft)),
                 Some("right") => self.key(&Key::Named(NamedKey::ArrowRight)),
                 Some("space") => self.key(&Key::Named(NamedKey::Space)),
+                Some("back") => self.key(&Key::Named(NamedKey::Backspace)),
+                Some("home") => self.key(&Key::Named(NamedKey::Home)),
+                Some("end") => self.key(&Key::Named(NamedKey::End)),
                 Some("f2") => self.key(&Key::Named(NamedKey::F2)),
                 Some(c) => self.key(&Key::Character(c.into())),
                 None => {}
@@ -7278,6 +7479,7 @@ impl App {
                 let (x, y) = (n(1) - ox, n(2) - oy);
                 match a.get(3).map(String::as_str) {
                     Some("down") => self.panel_event(Kind::Down(x, y, false)),
+                    Some("right") => self.panel_event(Kind::Down(x, y, true)),
                     Some("up") => self.panel_event(Kind::Up(x, y)),
                     Some("wheel") => self.panel_event(Kind::Wheel(n(4))),
                     _ => self.panel_event(Kind::Move(x, y)),
@@ -7354,6 +7556,11 @@ fn spawn_events(mpv: Arc<mpv::Mpv>, proxy: EventLoopProxy<UserEv>) {
             mpv::EVENT_END_FILE => UserEv::EndFile,
             mpv::EVENT_AUDIO_RECONFIG => UserEv::AudioReconfig,
             mpv::EVENT_CLIENT_MESSAGE => UserEv::Message(args),
+            mpv::EVENT_PLAYBACK_RESTART => {
+                // the first one after a start is what the user waits for
+                log("picture");
+                UserEv::Wake
+            }
             _ => UserEv::Wake,
         };
         let _ = proxy.send_event(u);
@@ -7473,6 +7680,8 @@ fn tip_spot(cx: f32, cy: f32, pw: f32, ph: f32, ww: f32, s: f32) -> (f32, f32) {
 
 fn main() {
     let _ = START.set(Instant::now());
+    #[cfg(windows)]
+    mark(&format!("main, {} ms after Windows made the process", process_age_ms()));
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(windows)]
     {
@@ -7565,6 +7774,7 @@ fn main() {
     }
     update::cleanup();
     let dll = libinit::prepare().unwrap_or_else(|e| fatal(&e));
+    mark("libraries unpacked");
     #[cfg(target_os = "macos")]
     filelock::sweep();
     // Windows' stored per-program channel volumes, all near zero, silence this exe with
@@ -7575,6 +7785,7 @@ fn main() {
             log(&format!("Windows volume store {f}"));
         }
     }
+    mark("volume store checked");
     // Test hook: --export <src> <a> <b> <lossless|smart|h264|h265> <scale> runs one export.
     if args.first().map(String::as_str) == Some("--export") && args.len() >= 6 {
         let (tx, rx) = channel();
@@ -7596,6 +7807,7 @@ fn main() {
     stackdump::start();
     let cfg = Config::load();
     let resume_on = cfg.resume_playback;
+    mark("settings read");
     // after an update with nothing open, the pid and state path are not files
     let files: Vec<String> = if takeover.is_some() || updated { Vec::new() } else { args.into_iter().filter(|a| !a.starts_with("--")).collect() };
     // a running ArkVid of another exe takes the files and this launch ends; the same
@@ -7608,6 +7820,7 @@ fn main() {
     };
     #[cfg(windows)]
     std::thread::spawn(install::refresh_registration);
+    mark("hand-over socket");
     let el = EventLoop::<UserEv>::with_user_event().build().expect("event loop");
     // macOS: Finder's files for this launch come as an open event during startup,
     // before the window exists, so the hooks go on as soon as the loop is built
@@ -7632,6 +7845,7 @@ fn main() {
     }
     let mut bar = Bar::new();
     bar.style = Style::from_u8(cfg.bar_style);
+    mark("fonts and icons");
     let mut pl = Playlist::default();
     pl.repeat = cfg.repeat_playlist;
     let mut app = App {
@@ -7700,7 +7914,8 @@ fn main() {
         ab_value: None,
         slide_from: None,
         sub_edit: None,
-        edit_fresh: false,
+        text_drag: false,
+        text_click: None,
         sub_hsb: None,
         sub_drag_fast: 1.0,
         pip: None,

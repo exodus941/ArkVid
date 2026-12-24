@@ -26,11 +26,9 @@ Status: agreed on 2026-11-26. Built on Windows on 2026-11-26; open items are at 
 - Every UI animation takes 250 ms. Hover changes in the bar, panels and menus blend over 250 ms (ease-out).
 - Every icon is from Tabler Icons.
 - All buttons sit in the bottom bar for now. We sort them later.
-- Four bar styles, switched with Ctrl / Cmd + B:
+- Two bar styles, switched with Ctrl / Cmd + B:
   1. Panel: a dark panel, 88 px.
   2. Glass: no panel, white icons over a fade from black, 112 px.
-  3. Compact: one 56 px row, the seek bar between the two button groups.
-  4. Compact Glass: Compact's row at the foot of Glass's 112 px fade.
 - Audio track (bar button, right-click menu, A): shown only when the video has more than one audio track. The button opens a menu above it with each track (language, title, codec, channels); the current one is ticked. A picks the next track. The OSD names the track.
 - EZS Smooth Motion (Windows; bar button and Video menu): 2x frame generation by EZS-Core (github.com/mhassan999/EZS-Core). The button opens a menu: Disabled, Enabled (this video), Enabled only for this folder (every file directly in the video's folder, not its subfolders; kept in ArkVid.ini as smooth_folders). Off by default. Colour, filters, HDR Fixer, zoom and crop stay applied; the sound is delayed by the picture's latency (half a frame plus the model's time). On a built-in graphics card (Intel, or AMD under 1 GB of its own memory) a warning asks first. Exports with the on-screen effects include the made frames at twice the frame rate.
 - Audio device (bar button, right-click menu): shown only when the system has more than one audio output. The menu lists System default, then each output. The choice persists in ArkVid.ini (audio_device); an output that is gone at the next start falls back to the system default. When mpv reports that no output opened for a file with sound, ArkVid falls back to the system default, selects the last track again and retries every 3 s. A quiet passage keeps its output open and never counts. At each start on Windows, before any sound opens, ArkVid checks Windows' stored per-program channel volumes for its own exe: when every channel is near zero (under 1%), it sets them to 100%. Nothing changes while ArkVid runs.
@@ -282,10 +280,11 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - Tooltips show at once (no delay), fade in and out over 125 ms, and let the mouse through.
 - With a panel open, every other bar button still shows its tooltip, over the panel; only the button that owns the open panel shows none.
 - Every button label is in Initial Caps (units such as "ms" stay as written). A test fails on any other.
+- Every text field edits like the system's. Arrows, Home and End move the caret; Ctrl steps words (Option on the Mac, Cmd to the ends); Shift selects. A click places the caret, a drag selects, a double click takes the word. Cut, Copy, Paste, Select all, Undo and Redo have their usual keys. A right click opens a menu: Undo, Cut, Copy, Paste, Delete, Select all.
 - A click on the right-hand time switches it between the total and the time left ("-00:40:00"), saved as `show_remaining`.
-- The seek track takes the room between the controls; the times drop out when it would be under 48 px. Compact at a narrow window (no room between its button groups) draws the track as a line along the bar's top edge.
+- The seek track takes the room between the controls; the times drop out when it would be under 48 px.
 - The window title always names the app and its version: "ArkVid 0.7.8", or "<video> - ArkVid 0.7.8".
-- A gear button opens Settings: the bar style (Panel, Glass, Compact; Ctrl+B too), Check for updates with the version, and Install ArkVid while the running copy is not installed. A check the user asks for reports its result in the OSD.
+- A gear button opens Settings: the bar style (Panel, Glass; Ctrl+B too), Check for updates with the version, and Install ArkVid while the running copy is not installed. A check the user asks for reports its result in the OSD.
 - A click on the video pauses or plays at once; a double click goes fullscreen and undoes the first click's pause, as MPC-HC.
 - Media keys and the system media controls work, also with ArkVid in the background: play/pause, play, pause, stop, next and previous (through ArkVid's playlist), forward and rewind (10 s). Volume keys change the system volume, as in every player.
 - A sideways scroll does nothing: no timeline scrubbing on Windows or macOS.

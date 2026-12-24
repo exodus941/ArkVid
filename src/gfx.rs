@@ -201,9 +201,9 @@ pub struct Icons {
 
 impl Icons {
     pub fn new() -> Self {
-        let mut opt = resvg::usvg::Options::default();
-        opt.fontdb_mut().load_system_fonts();
-        Icons { cache: HashMap::new(), opt }
+        // no fonts: every icon is paths. Loading the system's fonts here read each font
+        // file on the PC at every start.
+        Icons { cache: HashMap::new(), opt: resvg::usvg::Options::default() }
     }
 
     /// `body` uses the literal colour "C".
