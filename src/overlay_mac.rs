@@ -454,10 +454,21 @@ pub fn reveal(path: &str) {
     }
 }
 
+/// The system's clipboard; in a unit test one of its own, never the user's.
+fn pasteboard() -> *mut AnyObject {
+    unsafe {
+        if cfg!(test) {
+            let n = NSString::from_str(&format!("arkvid-test-{}", std::process::id()));
+            return msg_send![class!(NSPasteboard), pasteboardWithName: &*n];
+        }
+        msg_send![class!(NSPasteboard), generalPasteboard]
+    }
+}
+
 /// The clipboard's text, if any.
 pub fn clipboard_text() -> Option<String> {
     unsafe {
-        let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        let pb = pasteboard();
         let t = NSString::from_str("public.utf8-plain-text");
         let s: *mut NSString = msg_send![pb, stringForType: &*t];
         s.as_ref().map(|s| s.to_string())
@@ -467,7 +478,7 @@ pub fn clipboard_text() -> Option<String> {
 /// Put `text` on the clipboard. Returns whether it is there.
 pub fn set_clipboard_text(text: &str, _window: isize) -> bool {
     unsafe {
-        let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        let pb = pasteboard();
         let _: isize = msg_send![pb, clearContents];
         let (s, t) = (NSString::from_str(text), NSString::from_str("public.utf8-plain-text"));
         msg_send![pb, setString: &*s, forType: &*t]
@@ -560,5 +571,16 @@ pub fn trash(path: &str) -> Result<(), String> {
         let fm: *mut AnyObject = msg_send![class!(NSFileManager), defaultManager];
         let ok: bool = msg_send![fm, trashItemAtURL: &*url, resultingItemURL: std::ptr::null_mut::<*mut AnyObject>(), error: std::ptr::null_mut::<*mut AnyObject>()];
         if ok { Ok(()) } else { Err("the Trash refused it".into()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn text_goes_to_the_clipboard_and_back() {
+        for s in ["Movie 2.srt", "caf\u{e9} \u{1f3ac} \u{6620}\u{753b}"] {
+            assert!(super::set_clipboard_text(s, 0));
+            assert_eq!(super::clipboard_text().as_deref(), Some(s));
+        }
     }
 }

@@ -20,6 +20,7 @@ pub enum Item {
     Playlist,
     Fullscreen,
     OnTop,
+    MultiInstance,
     Pip,
     Delete,
     DeleteForGood,
@@ -124,7 +125,7 @@ impl Item {
     }
 }
 
-const ALL: [Item; 46] = [
+const ALL: [Item; 47] = [
     Item::Open, Item::Play, Item::Stop, Item::Prev, Item::Next, Item::LoopSub, Item::SpeedSub,
     Item::Subtitles, Item::Mute, Item::VideoSub, Item::Snapshot, Item::Playlist, Item::Fullscreen,
     Item::StyleSub, Item::Updates, Item::Install, Item::LoopToggle, Item::AbLoop, Item::Cutter,
@@ -132,6 +133,7 @@ const ALL: [Item; 46] = [
     Item::MarkersSub, Item::AddMarker, Item::OnTop, Item::Pip, Item::Delete, Item::DeleteForGood, Item::AbOut, Item::Convert,
     Item::AudioSub, Item::DeviceSub, Item::Smooth, Item::SmoothFps, Item::Rename, Item::Reveal,
     Item::SmoothMulti, Item::TextUndo, Item::TextCut, Item::TextCopy, Item::TextPaste, Item::TextDelete, Item::TextAll,
+    Item::MultiInstance,
 ];
 
 /// Which menu a window shows.
@@ -178,6 +180,7 @@ pub struct State {
     /// the video's markers: time label and name
     pub markers: Vec<(String, String)>,
     pub on_top: bool,
+    pub multi_instance: bool,
     /// the video's audio tracks and the system's outputs: label, current
     pub tracks: Vec<(String, bool)>,
     pub devices: Vec<(String, bool)>,
@@ -247,6 +250,7 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
                 }
                 let _ = at;
             }
+            v.push(row(Item::MultiInstance, if s.multi_instance { "Multi-instance mode: on" } else { "Multi-instance mode" }, "", false));
             v.push(row(Item::Updates, "Check for updates", concat!("v", env!("CARGO_PKG_VERSION")), false));
             v
         }

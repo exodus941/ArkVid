@@ -263,7 +263,12 @@ pub fn lowest_refresh(view: isize) -> u32 {
         if win.is_null() {
             return 0;
         }
-        let wf: NSRect = msg_send![win, frame];
+        // the picture's own area, not the window with its title bar: a screen that only the
+        // title bar touches does not cap smoothing
+        let b: NSRect = msg_send![view, bounds];
+        let nil: *mut AnyObject = std::ptr::null_mut();
+        let b: NSRect = msg_send![view, convertRect: b, toView: nil];
+        let wf: NSRect = msg_send![win, convertRectToScreen: b];
         let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
         let n: usize = msg_send![screens, count];
         let key = NSString::from_str("NSScreenNumber");

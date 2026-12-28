@@ -215,9 +215,9 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 
 | Key | Action |
 |---|---|
-| Space | Play / pause |
+| Space | Play / pause. With the bar hidden the bar stays hidden |
 | Left / Right | Seek 5 s exactly; Shift 10 s, Ctrl / Cmd 30 s. With the bar hidden the bar stays hidden, and a 2 px accent line along the window's bottom shows the position while the OSD shows: ACCENT at 66% (normal blend), fading in 250 ms and out 600 ms, eased |
-| Up / Down, wheel | Volume 5% |
+| Up / Down, wheel | Volume 5%. With the bar hidden, Up and Down leave it hidden |
 | , and . | Previous / next frame |
 | Ctrl + wheel | One frame per wheel click |
 | PageUp / PageDown | Previous / next file |
@@ -258,7 +258,11 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 
 ## Like ArkImage
 
-- Windows: starting the same exe again opens a new window. Starting a different ArkVid exe hands its files to the open window, which plays them in place of the current video. A file opened from File Explorer always opens a new window: of the installed copy if there is one, else of the exe Explorer starts.
+- Multi-instance mode (right-click menu; `multi_instance` in the ini; off by default; the user, 2026-12-29).
+  - Off: a file from Explorer or Finder plays in the open window. It takes the place of the current file and clears the playlist and Up next. Files selected and opened together make one playlist. Starting ArkVid again with no file brings the window to the front.
+  - Turned off with several windows open: none closes. The window opened last takes each new file; when it closes, the newest one left does.
+  - On: every file from Explorer or Finder opens a window of its own.
+- Windows, with Multi-instance mode on: starting the same exe again opens a new window. Starting a different ArkVid exe hands its files to the open window, which plays them in place of the current video. A file opened from File Explorer always opens a new window: of the installed copy if there is one, else of the exe Explorer starts.
 - A bar button opens files (Ctrl+O); the drawer's Add button adds them to the playlist.
 - Resume (playlist drawer, `resume_playback` in the ini): each video reopens where it was left. On by default.
 - In and Out points: buttons A and B (Tabler square-letter-a/b; keys I and O) set them at the play head. An Out point before the In point swaps them. A play head outside A to B jumps to A. The points belong to the file and clear on the next one.

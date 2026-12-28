@@ -409,6 +409,8 @@ pub enum UserEv {
     /// macOS: files Finder sent (double-click, Open With, a drop on the Dock icon)
     #[cfg(target_os = "macos")]
     FinderOpen(Vec<String>),
+    /// a launch in single-window mode gave this window its files, and when (ipc.rs)
+    OpenHere(Vec<String>, Instant),
     /// macOS: Cmd+Q or Quit from the Dock; quits as the close button does
     #[cfg(target_os = "macos")]
     Quit,
@@ -568,6 +570,8 @@ struct App {
     /// its value is still selected: the first key replaces it
     /// the mouse is selecting text in the field being typed in
     text_drag: bool,
+    /// when Explorer or Finder last gave this window a file (open_here)
+    opened_at: Option<Instant>,
     /// the last presses on a text field: when, where, how many in a row
     text_click: Option<(Instant, f32, u8)>,
     /// the hue, saturation and brightness last set: white and greys have no hue of their
@@ -1511,6 +1515,7 @@ impl App {
             self.cfg.fullscreen = self.is_fullscreen();
         }
         self.cfg.save();
+        ipc::unregister();
         // let go of the loaded file (the Mac lock clears its flag on drop)
         self.held = None;
         // and keep the next tick from taking it again
@@ -1738,7 +1743,63 @@ impl App {
         self.play_entry(e);
     }
 
+    /// Files from Explorer or Finder for this window, in single-window mode: they play in
+    /// place of the current file and the whole playlist. Explorer starts one process for each
+    /// file of a selection, so files that come within a second of the last ones join them.
+    /// With no files (the app started again), the window only comes to the front.
+    fn open_here(&mut self, files: Vec<String>, at: Instant) {
+        if self.mpv.is_none() {
+            self.files.extend(files);
+            return;
+        }
+        if let Some(w) = &self.window {
+            if w.is_minimized() == Some(true) {
+                w.set_minimized(false);
+            }
+            if std::env::var_os("ARKVID_TEST_NOACTIVATE").is_none() {
+                w.focus_window();
+            }
+        }
+        if files.is_empty() {
+            log("opened again: this window comes forward");
+            return;
+        }
+        let joins = self.opened_at.is_some_and(|t| at.saturating_duration_since(t) < Duration::from_secs(1)) && !self.pl.items.is_empty();
+        self.opened_at = Some(at);
+        log(&format!("open here ({}): {files:?}", if joins { "joins the last" } else { "replaces" }));
+        if joins {
+            self.add_list(files);
+            self.sync_next();
+        } else {
+            // an open Rename or Delete question was about the old file
+            self.open_panel(None);
+            self.pl.items.clear();
+            self.pl.queue.clear();
+            self.pl.sel.clear();
+            self.pl.anchor = None;
+            self.pl.cursor = None;
+            self.pl.now = None;
+            self.add_files(files, true);
+        }
+    }
+
     fn add_files(&mut self, paths: Vec<String>, play: bool) {
+        let first = self.pl.items.len();
+        if !self.add_list(paths) {
+            return;
+        }
+        let idle = self.mpv().get("idle-active").as_deref() == Some("yes");
+        if play || idle {
+            let e = self.pl.play_index(first);
+            self.play_entry(e);
+        } else {
+            // the next file may have changed
+            self.sync_next();
+        }
+    }
+
+    /// Put files, and the media in folders, at the playlist's end; false with none.
+    fn add_list(&mut self, paths: Vec<String>) -> bool {
         let mut list = Vec::new();
         for p in paths {
             let pb = PathBuf::from(&p);
@@ -1753,24 +1814,16 @@ impl App {
             }
         }
         if list.is_empty() {
-            return;
+            return false;
         }
-        let first = self.pl.items.len();
         self.pl.add(&list);
         for p in &list {
             if let Some(tx) = &self.dur_tx {
                 let _ = tx.send(p.clone());
             }
         }
-        let idle = self.mpv().get("idle-active").as_deref() == Some("yes");
-        if play || idle {
-            let e = self.pl.play_index(first);
-            self.play_entry(e);
-        } else {
-            // the next file may have changed
-            self.sync_next();
-        }
         self.ddirty = true;
+        true
     }
 
     // ---------------------------------------------------- apply per-video
@@ -2953,6 +3006,7 @@ impl App {
             installed: true,
             markers: self.side.markers.iter().map(|m| (gfx::fmt_time(m.t), m.name.clone())).collect(),
             on_top: self.cfg.always_on_top,
+            multi_instance: self.cfg.multi_instance,
             tracks: self.audio_tracks.iter().map(|t| (t.1.clone(), t.2)).collect(),
             devices: self.audio_device_rows(),
         }
@@ -3310,6 +3364,12 @@ impl App {
             I::Mute => self.act(Act::Mute, false, 0.0),
             I::Snapshot => self.act(Act::Snap, false, 0.0),
             I::OnTop => self.act(Act::Top, false, 0.0),
+            I::MultiInstance => {
+                self.cfg.multi_instance = !self.cfg.multi_instance;
+                self.cfg.save();
+                log(&format!("multi-instance {}", self.cfg.multi_instance));
+                self.osd(if self.cfg.multi_instance { "Multi-instance mode: on" } else { "Multi-instance mode: off" }, false);
+            }
             I::Rename => self.ask_rename(),
             I::Reveal => self.reveal_playing(),
             I::Delete => self.ask_delete(false),
@@ -4406,6 +4466,12 @@ impl App {
                 }
             }
             log(&format!("settings: bar style {} from another window", disk.bar_style));
+        }
+        // which window takes the next file is one answer for all of them
+        if differs("multi_instance") {
+            self.cfg.multi_instance = disk.multi_instance;
+            self.cfg.adopt(&disk, &["multi_instance"]);
+            log(&format!("settings: multi-instance {} from another window", disk.multi_instance));
         }
         let sub_keys: Vec<String> = config::parse(&substyle::SubStyle::default().ini()).into_keys().collect();
         if sub_keys.iter().any(|k| differs(k)) {
@@ -6492,6 +6558,9 @@ impl App {
             return;
         }
         let drawer_keys = self.drawer && !self.pl.sel.is_empty();
+        // with the bar hidden these leave it hidden, as Left and Right do; the OSD says what
+        // they did (the user, 2026-12-29)
+        let quiet = !self.show && matches!(key, Key::Named(NamedKey::Space | NamedKey::ArrowUp | NamedKey::ArrowDown));
         match key {
             Key::Named(NamedKey::Space) => self.act(Act::Play, false, 0.0),
             // 5 s, Shift 10 s, Ctrl / Cmd 30 s; exact (mpv's default snapped to keyframes:
@@ -6625,7 +6694,9 @@ impl App {
             },
             _ => {}
         }
-        self.poke();
+        if !quiet {
+            self.poke();
+        }
     }
 }
 
@@ -6872,6 +6943,7 @@ impl ApplicationHandler<UserEv> for App {
                     self.add_files(files, true);
                 }
             }
+            UserEv::OpenHere(files, at) => self.open_here(files, at),
             UserEv::Wake => {}
             UserEv::Snapshot(Ok((tmp, name))) => self.snapshot_save(&tmp, &name),
             UserEv::Deleted(p, forever, r) => {
@@ -6885,7 +6957,7 @@ impl ApplicationHandler<UserEv> for App {
             }
             UserEv::Snapshot(Err(e)) => self.toast(errors::plain("Snapshot failed", &e)),
             // the first files Finder sends play here (they launched this window); later
-            // ones open a new window each, as Explorer does (mac-handoff.md, item 12)
+            // ones go to the window opened last, or in Multi-instance mode to a new one
             #[cfg(target_os = "macos")]
             UserEv::FinderOpen(files) => {
                 log(&format!("finder open {files:?}"));
@@ -6894,6 +6966,11 @@ impl ApplicationHandler<UserEv> for App {
                     self.files.extend(files);
                 } else if self.video.is_none() && self.pl.items.is_empty() && self.restore.is_none() {
                     self.add_files(files, true);
+                } else if !config::Config::read(&self.cfg.dir).multi_instance {
+                    // Finder tells one running copy, not always the window opened last
+                    if !ipc::open_in_newest(&files) {
+                        self.open_here(files, Instant::now());
+                    }
                 } else if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe).arg("--new").args(&files).spawn();
                 }
@@ -7387,6 +7464,8 @@ impl App {
             // arkvid-smooth-engine ezs|apple: the Mac's engine, as the menu sets it
             #[cfg(target_os = "macos")]
             Some("arkvid-smooth-engine") => self.pick_engine((a.get(1).map(String::as_str) == Some("apple")) as u8),
+            // arkvid-multi: the Multi-instance mode row
+            Some("arkvid-multi") => self.menu_act(menu::Item::MultiInstance),
             // arkvid-smooth-multi: the Multi-GPU row
             Some("arkvid-smooth-multi") => self.menu_act(menu::Item::SmoothMulti),
             // arkvid-smooth-card <row>: the menu's card row (0 the fastest card)
@@ -7810,14 +7889,27 @@ fn main() {
     mark("settings read");
     // after an update with nothing open, the pid and state path are not files
     let files: Vec<String> = if takeover.is_some() || updated { Vec::new() } else { args.into_iter().filter(|a| !a.starts_with("--")).collect() };
+    let from_explorer = std::env::args().any(|a| a == "--new");
+    // Multi-instance mode off: the window opened last takes the files, and this launch ends.
+    // A restart after an update or a crash is that window itself. On the Mac --new comes from
+    // ArkVid, for a new window, and Finder's files come later (FinderOpen).
+    let turn = ipc::turn();
+    let own_window = takeover.is_some() || updated || (cfg!(target_os = "macos") && (from_explorer || files.is_empty()));
+    if !cfg.multi_instance && !own_window && ipc::open_in_newest(&files) {
+        std::process::exit(0);
+    }
+    // Multi-instance mode, or no window open:
     // a running ArkVid of another exe takes the files and this launch ends; the same
     // exe, or a file from File Explorer (--new), opens a window of its own (ipc.rs)
-    let from_explorer = std::env::args().any(|a| a == "--new");
     let listener = match ipc::listen() {
         Some(l) => Some(l),
         None if !from_explorer && takeover.is_none() && ipc::forward(&files) => std::process::exit(0),
         None => None,
     };
+    let window_listener = ipc::register();
+    drop(turn);
+    // the files of this launch may be the first of a selection
+    let opened_at = START.get().copied().filter(|_| !files.is_empty());
     #[cfg(windows)]
     std::thread::spawn(install::refresh_registration);
     mark("hand-over socket");
@@ -7915,6 +8007,7 @@ fn main() {
         slide_from: None,
         sub_edit: None,
         text_drag: false,
+        opened_at,
         text_click: None,
         sub_hsb: None,
         sub_drag_fast: 1.0,
@@ -8007,6 +8100,7 @@ fn main() {
         cfg,
     };
     ipc::serve(listener, el.create_proxy());
+    ipc::serve_window(window_listener, el.create_proxy());
     if update::enabled() && !updated {
         update::spawn_check(el.create_proxy(), false);
         // the font list refreshes silently at launch (a week between fetches)

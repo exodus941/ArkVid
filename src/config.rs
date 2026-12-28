@@ -24,6 +24,9 @@ pub struct Config {
     pub repeat_playlist: bool,
     /// the window stays above other windows
     pub always_on_top: bool,
+    /// Multi-instance mode: a file from Explorer or Finder opens a window of its own. Off:
+    /// it plays in the window opened last (ipc.rs)
+    pub multi_instance: bool,
     /// the audio output chosen with the Audio device button (mpv's name); empty: the system's
     pub audio_device: String,
     /// folders whose files all play with EZS Smooth Motion (not their subfolders)
@@ -74,6 +77,7 @@ impl Default for Config {
             export_fx: false,
             repeat_playlist: false,
             always_on_top: false,
+            multi_instance: false,
             audio_device: String::new(),
             smooth_folders: Vec::new(),
             smooth_fps: false,
@@ -332,6 +336,7 @@ impl Config {
             }
             "repeat_playlist" => self.repeat_playlist = b(v),
             "always_on_top" => self.always_on_top = b(v),
+            "multi_instance" => self.multi_instance = b(v),
             "audio_device" => self.audio_device = v.trim().to_string(),
             "smooth_fps" => self.smooth_fps = b(v),
             "smooth_cards" => self.smooth_cards = v.split('|').map(str::trim).filter(|f| !f.is_empty()).take(2).map(String::from).collect(),
@@ -411,6 +416,8 @@ impl Config {
              repeat_playlist = {}\n\
              ; the window stays above other windows\n\
              always_on_top = {}\n\
+             ; 1: each file from Explorer or Finder opens its own window; 0: the window opened last plays it\n\
+             multi_instance = {}\n\
              ; the audio output (Audio device button); empty follows the system's default\n\
              audio_device = {}\n\
              ; folders whose files all play with EZS Smooth Motion, separated by |\n\
@@ -447,6 +454,7 @@ impl Config {
             self.export_scale,
             self.repeat_playlist as u8,
             self.always_on_top as u8,
+            self.multi_instance as u8,
             self.audio_device,
             self.smooth_folders.join("|"),
             self.smooth_fps as u8,
