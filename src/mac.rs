@@ -227,6 +227,47 @@ pub fn test_smart_zoom(view: isize) {
     }
 }
 
+/// Show the windows again after Cmd+H; focus_window does nothing on a hidden app's window.
+pub fn unhide() {
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let hidden: bool = msg_send![app, isHidden];
+        if hidden {
+            // the windows return a moment later, too late for focus_window, so this call
+            // brings the app forward as well; a test copy only shows
+            if std::env::var_os("ARKVID_TEST_NOACTIVATE").is_some() {
+                let _: () = msg_send![app, unhideWithoutActivation];
+            } else {
+                let nil: *mut AnyObject = std::ptr::null_mut();
+                let _: () = msg_send![app, unhide: nil];
+            }
+            crate::log("shown again after Cmd+H");
+        }
+    }
+}
+
+/// Finder brought this copy to the front, but another copy's window takes the files. Since
+/// macOS 14 an app comes forward only when the active one lets it: let `pid` do so. Does
+/// nothing in a copy that is not in front. Main thread only.
+pub fn yield_front_to(pid: i32) {
+    if pid == std::process::id() as i32 {
+        return;
+    }
+    unsafe {
+        let me: *mut AnyObject = msg_send![class!(NSRunningApplication), currentApplication];
+        let active: bool = msg_send![me, isActive];
+        if !active {
+            return;
+        }
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let can: bool = msg_send![app, respondsToSelector: sel!(yieldActivationToApplication:)];
+        let to: *mut AnyObject = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+        if can && !to.is_null() {
+            let _: () = msg_send![app, yieldActivationToApplication: to];
+        }
+    }
+}
+
 static REOPEN: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 /// A Dock click on the running app (`applicationShouldHandleReopen:hasVisibleWindows:`);

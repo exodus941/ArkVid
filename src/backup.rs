@@ -28,11 +28,15 @@ pub const HANG_AFTER: Duration = Duration::from_secs(15);
 
 /// One backup per window: the socket carries the window's process ID.
 fn name(window_pid: u32) -> io::Result<Name<'static>> {
+    socket(window_pid).to_ns_name::<GenericNamespaced>()
+}
+
+fn socket(window_pid: u32) -> String {
     let user = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default();
     let tag = std::env::var("ARKVID_APPDATA")
         .map(|d| format!("-{:x}", d.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))))
         .unwrap_or_default();
-    format!("arkvid-{user}{tag}-backup-{window_pid}.sock").to_ns_name::<GenericNamespaced>()
+    format!("arkvid-{user}{tag}-backup-{window_pid}.sock")
 }
 
 /// What the window looks like and plays, as sent to the backup.
@@ -393,6 +397,9 @@ impl Guard {
     /// Normal exit: tell the backup to stand down.
     pub fn bye(&mut self) {
         self.send("bye");
+        // a Unix socket's file outlives the process: one stayed in /tmp for each window
+        #[cfg(target_os = "macos")]
+        let _ = std::fs::remove_file(format!("/tmp/{}", socket(std::process::id())));
     }
 }
 

@@ -13,7 +13,8 @@
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use interprocess::local_socket::{prelude::*, GenericNamespaced, Listener, ListenerOptions, Name, Stream};
@@ -23,6 +24,24 @@ use crate::UserEv;
 
 fn name() -> io::Result<Name<'static>> {
     socket("").to_ns_name::<GenericNamespaced>()
+}
+
+/// How long a window may take to answer. A frozen one must not swallow the files: its
+/// backup ends it after 15 s (backup.rs) and does not know of them.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+
+/// Files sent to a window belong to whoever takes this first: the window's main thread, or
+/// its socket thread, which then tells the sender to look further.
+#[derive(Clone, Debug, Default)]
+pub struct Claim(Arc<AtomicBool>);
+
+impl Claim {
+    pub fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+    fn taken(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// The user's socket name with `part` in it.
@@ -74,13 +93,45 @@ pub fn turn() -> Option<std::fs::File> {
     Some(f)
 }
 
-/// `files` as absolute paths, tab separated after `head`.
+fn absolute(files: &[String]) -> Vec<String> {
+    files.iter().map(|f| std::path::absolute(f).map(|p| p.display().to_string()).unwrap_or_else(|_| f.clone())).collect()
+}
+
+/// macOS allows a tab or a line break in a file name, and both end a name in a request.
+/// Windows allows neither, and its paths stay as they are.
+fn escape(f: &str) -> String {
+    if cfg!(windows) {
+        return f.to_string();
+    }
+    f.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r")
+}
+
+fn unescape(f: &str) -> String {
+    if cfg!(windows) {
+        return f.to_string();
+    }
+    let (mut out, mut it) = (String::new(), f.chars());
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => match it.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(c) => out.push(c),
+                None => {}
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `files`, tab separated after `head`.
 fn request(head: &str, files: &[String]) -> String {
     let mut line = head.to_string();
     for f in files {
-        let p = std::path::absolute(f).map(|p| p.display().to_string()).unwrap_or_else(|_| f.clone());
         line.push('\t');
-        line.push_str(&p);
+        line.push_str(f);
     }
     line.push('\n');
     line
@@ -96,19 +147,29 @@ fn ask(name: Name<'static>, line: &str) -> io::Result<String> {
 }
 
 /// Play `files` in the window opened last (none: only bring it to the front); false with
-/// no window open. A window that ended without a word is forgotten, and the next one asked.
+/// no window open, or when this very window is the one. A window that ended without a word
+/// is forgotten, and the next one asked; so is the next after one that does not answer.
 pub fn open_in_newest(files: &[String]) -> bool {
-    let line = request("play", files);
+    let line = request("play", &absolute(files).iter().map(|f| escape(f)).collect::<Vec<_>>());
+    let own = format!("-{}", std::process::id());
     for w in windows() {
+        // the caller plays them itself; asking here would wait for the thread that asks
+        if w.ends_with(&own) {
+            return false;
+        }
         // this process was started by the user's click: it may pass the foreground on
         #[cfg(windows)]
         if let Some(pid) = w.rsplit('-').next().and_then(|p| p.parse().ok()) {
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid) };
         }
+        #[cfg(target_os = "macos")]
+        if let Some(pid) = w.rsplit('-').next().and_then(|p| p.parse().ok()) {
+            crate::mac::yield_front_to(pid);
+        }
         let Ok(n) = socket(&format!("-w{w}")).to_ns_name::<GenericNamespaced>() else { continue };
         match ask(n, &line) {
             Ok(r) if r == "ok" => return true,
-            // open, but closing
+            // open, but closing or frozen
             Ok(_) => {}
             Err(_) => forget(&w),
         }
@@ -149,7 +210,14 @@ pub fn serve_window(listener: Option<Listener>, proxy: EventLoopProxy<UserEv>) {
             }
             let mut parts = line.trim_end_matches(['\r', '\n']).split('\t');
             let open = MINE.lock().unwrap().is_some();
-            let ok = open && parts.next() == Some("play") && proxy.send_event(UserEv::OpenHere(parts.map(String::from).collect(), Instant::now())).is_ok();
+            let claim = Claim::default();
+            let sent = open && parts.next() == Some("play") && proxy.send_event(UserEv::OpenHere(parts.map(unescape).collect(), Instant::now(), claim.clone())).is_ok();
+            let t0 = Instant::now();
+            while sent && !claim.taken() && t0.elapsed() < ANSWER_WITHIN {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // not taken by now: this takes them back, and the sender asks the next window
+            let ok = sent && !claim.take();
             let _ = conn.get_mut().write_all(if ok { b"ok\n" } else { b"no\n" });
         }
     });
@@ -165,7 +233,7 @@ fn own_exe() -> String {
 /// should exit). False for no ArkVid, an older one, or one of this same exe.
 pub fn forward(files: &[String]) -> bool {
     let Ok(n) = name() else { return false };
-    ask(n, &request(&format!("open2\t{}", own_exe()), files)).is_ok_and(|r| r == "ok")
+    ask(n, &request(&format!("open2\t{}", own_exe()), &absolute(files))).is_ok_and(|r| r == "ok")
 }
 
 /// Claim the socket; None if another process holds it.
@@ -214,4 +282,20 @@ pub fn serve(listener: Option<Listener>, proxy: EventLoopProxy<UserEv>) {
             let _ = conn.get_mut().write_all(reply);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_cross_the_socket_whole() {
+        for f in ["/a/b.mp4", "/a\\tb/c\\.mp4"] {
+            assert_eq!(super::unescape(&super::escape(f)), f);
+        }
+        #[cfg(unix)]
+        for f in ["/a\tb/c\nd\r.mp4", "/\\\t\\n"] {
+            let e = super::escape(f);
+            assert!(!e.contains(['\t', '\n', '\r']));
+            assert_eq!(super::unescape(&e), f);
+        }
+    }
 }

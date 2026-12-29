@@ -410,7 +410,7 @@ pub enum UserEv {
     #[cfg(target_os = "macos")]
     FinderOpen(Vec<String>),
     /// a launch in single-window mode gave this window its files, and when (ipc.rs)
-    OpenHere(Vec<String>, Instant),
+    OpenHere(Vec<String>, Instant, ipc::Claim),
     /// macOS: Cmd+Q or Quit from the Dock; quits as the close button does
     #[cfg(target_os = "macos")]
     Quit,
@@ -1651,7 +1651,11 @@ impl App {
         self.apply_all();
         let dur = self.getf("duration").unwrap_or(0.0);
         let resume = self.side.position;
-        if let Some(s) = self.restore.take() {
+        // the restored file may not have loaded, and this is another one the user opened:
+        // the old position and pause are not for it
+        let path = self.mpv().get("path").unwrap_or_default();
+        let restore = self.restore.take().filter(|s| s.current == path);
+        if let Some(s) = restore {
             // after a crash: the exact position, whatever the Resume setting
             self.cmd(&["seek", &format!("{:.3}", s.pos), "absolute+exact"]);
             self.set("pause", if s.paused { "yes" } else { "no" });
@@ -1756,6 +1760,8 @@ impl App {
             if w.is_minimized() == Some(true) {
                 w.set_minimized(false);
             }
+            #[cfg(target_os = "macos")]
+            mac::unhide();
             if std::env::var_os("ARKVID_TEST_NOACTIVATE").is_none() {
                 w.focus_window();
             }
@@ -6943,7 +6949,14 @@ impl ApplicationHandler<UserEv> for App {
                     self.add_files(files, true);
                 }
             }
-            UserEv::OpenHere(files, at) => self.open_here(files, at),
+            UserEv::OpenHere(files, at, claim) => {
+                // too late after a freeze: another window has them
+                if claim.take() {
+                    self.open_here(files, at);
+                } else {
+                    log(&format!("open here: answered too late, {files:?} went elsewhere"));
+                }
+            }
             UserEv::Wake => {}
             UserEv::Snapshot(Ok((tmp, name))) => self.snapshot_save(&tmp, &name),
             UserEv::Deleted(p, forever, r) => {
@@ -6964,13 +6977,14 @@ impl ApplicationHandler<UserEv> for App {
                 if self.mpv.is_none() {
                     // before the window: they open with it
                     self.files.extend(files);
-                } else if self.video.is_none() && self.pl.items.is_empty() && self.restore.is_none() {
-                    self.add_files(files, true);
                 } else if !config::Config::read(&self.cfg.dir).multi_instance {
-                    // Finder tells one running copy, not always the window opened last
+                    // Finder tells one running copy, not always the window opened last; that
+                    // window gets the files even when this one is empty
                     if !ipc::open_in_newest(&files) {
                         self.open_here(files, Instant::now());
                     }
+                } else if self.video.is_none() && self.pl.items.is_empty() && self.restore.is_none() {
+                    self.add_files(files, true);
                 } else if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe).arg("--new").args(&files).spawn();
                 }

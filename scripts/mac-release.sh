@@ -28,6 +28,7 @@ if gh release view "v$VER" -R $REPO >/dev/null 2>&1; then AHEAD=0; else
 fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/arkvid-macrel.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
 assets=("$DIST/ArkVid-macOS.zip" "$DIST/ArkVid-$VER-macOS.dmg")
 patches=()
 for old in "$ARCH"/*/ArkVid.app; do
