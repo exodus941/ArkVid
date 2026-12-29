@@ -6166,7 +6166,9 @@ impl App {
                     if !a.has_panel() && !matches!(a, Act::Marker(_)) && !(a == Act::Seek && right) && self.open.is_some() {
                         self.open_panel(None);
                     }
-                    self.drag = Some(a);
+                    // only a slider is held. A button that opens a dialog never gets its release:
+                    // it stayed held, and Liquid Glass did not come up for the file (1.3.0)
+                    self.drag = Some(a).filter(|a| matches!(a, Act::Seek | Act::Vol));
                     self.act(a, right, x);
                 } else {
                     self.open_panel(None);
