@@ -572,6 +572,9 @@ struct App {
     text_drag: bool,
     /// when Explorer or Finder last gave this window a file (open_here)
     opened_at: Option<Instant>,
+    /// Liquid Glass: the picture in the window (x, y, width, height), and when it was read
+    picture: (f32, f32, f32, f32),
+    glass_at: Instant,
     /// the last presses on a text field: when, where, how many in a row
     text_click: Option<(Instant, f32, u8)>,
     /// the hue, saturation and brightness last set: white and greys have no hue of their
@@ -2372,7 +2375,22 @@ impl App {
                 None => self.toast("LUT not loaded: the file is not a 3D .cube or .3dl table."),
             }
         }
+        // last, so it bends the picture as shown
+        if self.bar.on_glass {
+            shaders.push(format!("{dir}/glass.glsl"));
+        }
         self.set_once("glsl-shaders", &shaders.join("\n"));
+        let opts = self.shader_opts();
+        self.set_once("glsl-shader-opts", &opts);
+        log(&format!("shaders: {shaders:?}"));
+        if std::env::var_os("ARKVID_TIME_PANEL").is_some() {
+            log(&format!("apply shaders {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0));
+        }
+    }
+
+    /// The values of every shader in the list.
+    fn shader_opts(&self) -> String {
+        let c = &self.side.color;
         let mut opts = format!(
             "temperature={:.2},shadows={:.2},mids={:.2},highlights={:.2}",
             c.temperature as f64 / 100.0,
@@ -2382,10 +2400,56 @@ impl App {
         );
         opts.push(',');
         opts.push_str(&filters::sharpen_opts(self.ab_hold.as_ref().unwrap_or(&self.side.filter)));
-        self.set_once("glsl-shader-opts", &opts);
-        log(&format!("shaders: {shaders:?}"));
-        if std::env::var_os("ARKVID_TIME_PANEL").is_some() {
-            log(&format!("apply shaders {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0));
+        if self.bar.on_glass {
+            let s = self.bar.scale;
+            // whole pixels: the 1 px outline blurs over two on a fraction
+            let (x0, foot) = ((8.0 * s).round(), (self.picture.3 - 8.0 * s).round());
+            opts.push_str(&format!(
+                ",glass_a={:.3},glass_x0={x0:.1},glass_y0={:.1},glass_x1={:.1},glass_y1={foot:.1},glass_s={s:.3}",
+                self.alpha.clamp(0.0, 1.0),
+                (self.picture.3 - (112.0 - 24.0) * s).round(),
+                self.picture.2 - x0,
+            ));
+        }
+        opts
+    }
+
+    /// Liquid Glass: where the picture is, whether the bar fits on it, and the glass's
+    /// opacity with the bar's. No picture, or one too narrow for the buttons: plain Glass.
+    fn glass_follow(&mut self) {
+        let liquid = self.bar.style == Style::Liquid && self.pip.is_none();
+        // one question to mpv, and none while a control is held: each waits for mpv, which is
+        // busy seeking then (eight a time made presses wait 50 ms instead of 10)
+        if liquid && self.drag.is_none() && self.glass_at.elapsed() >= Duration::from_millis(100) {
+            let t0 = Instant::now();
+            let d: serde_json::Value = self.mpv().get("osd-dimensions").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            if t0.elapsed() >= Duration::from_millis(100) {
+                log(&format!("glass: mpv answered after {} ms", t0.elapsed().as_millis()));
+            }
+            self.glass_at = Instant::now();
+            // mpv writes the numbers bare or in quotes, by version
+            let f = |n: &str| d[n].as_f64().or_else(|| d[n].as_str().and_then(|t| t.parse().ok())).unwrap_or(0.0) as f32;
+            let (w, h, l, t) = (f("w"), f("h"), f("ml").max(0.0), f("mt").max(0.0));
+            let r = (l, t, w - l - f("mr").max(0.0), h - t - f("mb").max(0.0));
+            let fits = self.video.is_some() && r.2 >= 1280.0 * self.bar.scale && r.3 >= 240.0 * self.bar.scale;
+            if fits != self.bar.on_glass || (fits && r != self.picture) {
+                self.picture = r;
+                self.bar.on_glass = fits;
+                (self.bar.x0, self.bar.lift) = if fits { (l, h - t - r.3) } else { (0.0, 0.0) };
+                log(&format!("glass {fits}: picture {r:?}"));
+                self.apply_shaders();
+                self.place_bar(true);
+                self.pdirty = true;
+            }
+        } else if !liquid && self.bar.on_glass {
+            self.bar.on_glass = false;
+            (self.bar.x0, self.bar.lift) = (0.0, 0.0);
+            self.apply_shaders();
+            self.place_bar(true);
+        }
+        if self.bar.on_glass {
+            let o = self.shader_opts();
+            self.set_once("glsl-shader-opts", &o);
         }
     }
 
@@ -2979,7 +3043,7 @@ impl App {
         self.place_bar(true);
         // the bar's height changes: the open panel moves with it
         self.pdirty = true;
-        let name = ["Panel", "Glass"][v.min(1) as usize];
+        let name = panel::STYLE_ROWS.iter().find(|r| r.0 == v).map_or("", |r| r.1);
         self.osd(format!("Bar style: {name}"), false);
     }
 
@@ -3590,8 +3654,8 @@ impl App {
         self.open_panel(None);
         let Some(r) = self.bar.rect_of(a) else { return };
         // above the bar's content, as the panels open
-        let top = self.size.1 as f32 - self.bar.height_px() as f32 + self.bar.content_top_px();
-        let p = self.menu_point(r.left() as i32, top as i32);
+        let top = self.size.1 as f32 - self.bar.lift - self.bar.height_px() as f32 + self.bar.content_top_px();
+        let p = self.menu_point((r.left() + self.bar.x0) as i32, top as i32);
         let work = self.menu_work(p.x, p.y);
         let (_, w, full_h, hits) = self.draw_menu(level, None);
         let h = full_h.min(work.h);
@@ -3628,7 +3692,7 @@ impl App {
         let tracks = self.sub_tracks();
         let sid = self.mpv().get("sid").unwrap_or_default();
         let ab = (self.view.ab_a, self.view.ab_b);
-        let fx_ok = export::fx_works();
+        let fx_ok = export::fx_ready();
         let cfg = (self.cfg.export_mode, self.cfg.export_scale, self.cfg.export_fx && fx_ok);
         let cut_status = self.cutter.status.clone();
         let cut_last = self.cutter.last.is_some();
@@ -3738,8 +3802,8 @@ impl App {
             })),
             Open::Act(Act::Style) => (panel::STYLE_PANEL_W, Box::new(move |ui: &mut Ui| {
                 ui.header("Bar style", None);
-                for (i, (l, r)) in panel::STYLE_ROWS.iter().enumerate() {
-                    ui.item(Pw::BarStyle(i as u8), l, r, style == i as u8);
+                for (i, l, r) in panel::STYLE_ROWS {
+                    ui.item(Pw::BarStyle(i), l, r, style == i);
                 }
                 ui.note(concat!(ctrl!(), "+B switches styles too"), gfx::S500);
                 ui.sep();
@@ -4023,8 +4087,8 @@ impl App {
             Open::ConfirmDelete(_) | Open::Rename => None,
         };
         // above the bar's content, not above Glass's fade
-        let bar_top = self.size.1 as f32 - self.bar.height_px() as f32 + self.bar.content_top_px();
-        let cx = anchor.map(|r| r.left() + r.width() / 2.0).unwrap_or(self.size.0 as f32 / 2.0);
+        let bar_top = self.size.1 as f32 - self.bar.lift - self.bar.height_px() as f32 + self.bar.content_top_px();
+        let cx = anchor.map(|r| self.bar.x0 + r.left() + r.width() / 2.0).unwrap_or(self.size.0 as f32 / 2.0);
         let (pw, ph) = (pm.width() as f32, pm.height() as f32);
         let x = (cx - pw / 2.0).clamp(8.0 * s, (self.size.0 as f32 - pw - 8.0 * s).max(8.0 * s));
         let y = (bar_top - ph - 8.0 * s).max(8.0 * s);
@@ -5595,7 +5659,7 @@ impl App {
             self.cutter.status = "Set A and B first.".into();
             return;
         };
-        let fx = (self.cfg.export_fx && export::fx_works()).then(|| self.screen_fx());
+        let fx = (self.cfg.export_fx && export::fx_ready()).then(|| self.screen_fx());
         let mode = if self.cfg.export_mode == 0 && fx.is_none() { export::Mode::Lossless } else { export::Mode::from_index(self.cut_fmt) };
         self.start_export(Some((a, b)), mode, fx, "Export Clip");
     }
@@ -5605,7 +5669,7 @@ impl App {
         if self.cutter.rx.is_some() || self.video.is_none() {
             return;
         }
-        let fx = (self.cfg.export_fx && export::fx_works()).then(|| self.screen_fx());
+        let fx = (self.cfg.export_fx && export::fx_ready()).then(|| self.screen_fx());
         let (_, sel) = self.conv_formats();
         self.start_export(None, export::Mode::from_index(sel), fx, "Quick Convert");
     }
@@ -5614,7 +5678,7 @@ impl App {
     /// the source's own format is left out (the same file again); the default is H.264,
     /// or H.265 for an H.264 source without effects (the user, 2026-12-02).
     fn conv_formats(&self) -> (Vec<u8>, u8) {
-        let fx = self.cfg.export_fx && export::fx_works();
+        let fx = self.cfg.export_fx && export::fx_ready();
         let codec = self.mpv().get("video-format").unwrap_or_default();
         let own = export::index_of_codec(&codec);
         let list: Vec<u8> = (1..=4u8).filter(|&i| fx || Some(i) != own).collect();
@@ -5919,13 +5983,13 @@ impl App {
 
     fn place_bar(&mut self, force: bool) {
         let (w, h) = self.size;
-        self.bar.width = w as f32;
+        self.bar.width = if self.bar.on_glass { self.picture.2 } else { w as f32 };
         let bh = self.bar.height_px();
         let key = (self.view.clone(), self.bar.style, w, h);
         let a = (self.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         if force || self.drawn.as_ref() != Some(&key) {
             let pm = self.bar.draw(&self.view);
-            self.ov[BAR as usize].present(pm.data(), pm.width() as i32, bh as i32, 0, h as i32 - bh as i32, a);
+            self.ov[BAR as usize].present(pm.data(), pm.width() as i32, bh as i32, self.bar.x0 as i32, h as i32 - self.bar.lift as i32 - bh as i32, a);
             if let Some(p) = &self.dump {
                 let _ = pm.save_png(p);
             }
@@ -5987,8 +6051,8 @@ impl App {
                     }).unwrap_or_default(),
                     _ => a.tip(),
                 };
-                let top = self.size.1 as f32 - self.bar.height_px() as f32;
-                Some((name, Some((self.tip_cursor.0, top + self.tip_cursor.1))))
+                let top = self.size.1 as f32 - self.bar.lift - self.bar.height_px() as f32;
+                Some((name, Some((self.bar.x0 + self.tip_cursor.0, top + self.tip_cursor.1))))
             }
             _ => None,
         });
@@ -7302,6 +7366,7 @@ impl ApplicationHandler<UserEv> for App {
             log(&format!("fade to {target} done after {} ms", (now - t0).as_millis()));
         }
         self.was_fading = fading;
+        self.glass_follow();
         if self.alpha <= 0.0 && !self.show {
             self.ov[BAR as usize].set_visible(false);
         } else {
@@ -7723,6 +7788,7 @@ fn write_shaders() -> PathBuf {
     let px = include_str!("../assets/shaders/pixelart.glsl");
     let files = [
         ("color.glsl", include_str!("../assets/shaders/color.glsl").to_string()),
+        ("glass.glsl", include_str!("../assets/shaders/glass.glsl").to_string()),
         ("sharpen.glsl", include_str!("../assets/shaders/sharpen.glsl").to_string()),
         ("easu.glsl", include_str!("../assets/shaders/easu.glsl").to_string()),
         ("pixelart-20.glsl", px.replace("#define MODE 20", "#define MODE 20")),
@@ -8022,6 +8088,8 @@ fn main() {
         sub_edit: None,
         text_drag: false,
         opened_at,
+        picture: (0.0, 0.0, 0.0, 0.0),
+        glass_at: Instant::now(),
         text_click: None,
         sub_hsb: None,
         sub_drag_fast: 1.0,

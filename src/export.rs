@@ -770,15 +770,22 @@ pub fn has_filter(name: &str) -> bool {
 
 /// Whether the effects export can run: ffmpeg has the libplacebo filter and a Vulkan
 /// device starts (MoltenVK needs macOS 12). One tiny real run, asked once.
-pub fn fx_works() -> bool {
-    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| {
+fn fx_works() -> bool {
+    *FX_OK.get_or_init(|| {
         has_filter("libplacebo") && {
             let mut c = cmd("ffmpeg");
             c.args(["-v", "error", "-init_hw_device", "vulkan", "-f", "lavfi", "-i", "testsrc2=s=64x64:d=0.04", "-vf", "libplacebo=w=64:h=64", "-frames:v", "1", "-f", "null", "-"]);
             run(c).is_ok()
         }
     })
+}
+
+static FX_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// `fx_works` without the wait, for the window's thread: until the check at the start has
+/// answered, yes. A panel opened during the check froze the window 7.9 s.
+pub fn fx_ready() -> bool {
+    FX_OK.get().copied().unwrap_or(true)
 }
 
 /// Ask once, off the main thread, whether the effects export can run.

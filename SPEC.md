@@ -26,9 +26,10 @@ Status: agreed on 2026-11-26. Built on Windows on 2026-11-26; open items are at 
 - Every UI animation takes 250 ms. Hover changes in the bar, panels and menus blend over 250 ms (ease-out).
 - Every icon is from Tabler Icons.
 - All buttons sit in the bottom bar for now. We sort them later.
-- Two bar styles, switched with Ctrl / Cmd + B:
+- Three bar styles, switched with Ctrl / Cmd + B:
   1. Panel: a dark panel, 88 px.
   2. Glass: no panel, white icons over a fade from black, 112 px.
+  3. Liquid Glass (the user, 2026-12-30): a slab 80 px high that bends and blurs the video under it, 8 px inside the picture's edges. The metrics are the user's, in `assets/shaders/glass.glsl`: corners 8 px, curved edge 16 px, bend 32 px, colour split 25%, blur 32 px, #101010 at 66%; no outline, rim or shadow. With no picture, or one under 1280 x 240 px, it shows Glass's fade.
 - Audio track (bar button, right-click menu, A): shown only when the video has more than one audio track. The button opens a menu above it with each track (language, title, codec, channels); the current one is ticked. A picks the next track. The OSD names the track.
 - EZS Smooth Motion (Windows; bar button and Video menu): 2x frame generation by EZS-Core (github.com/mhassan999/EZS-Core). The button opens a menu: Disabled, Enabled (this video), Enabled only for this folder (every file directly in the video's folder, not its subfolders; kept in ArkVid.ini as smooth_folders). Off by default. Colour, filters, HDR Fixer, zoom and crop stay applied; the sound is delayed by the picture's latency (half a frame plus the model's time). On a built-in graphics card (Intel, or AMD under 1 GB of its own memory) a warning asks first. Exports with the on-screen effects include the made frames at twice the frame rate.
 - Audio device (bar button, right-click menu): shown only when the system has more than one audio output. The menu lists System default, then each output. The choice persists in ArkVid.ini (audio_device); an output that is gone at the next start falls back to the system default. When mpv reports that no output opened for a file with sound, ArkVid falls back to the system default, selects the last track again and retries every 3 s. A quiet passage keeps its output open and never counts. At each start on Windows, before any sound opens, ArkVid checks Windows' stored per-program channel volumes for its own exe: when every channel is near zero (under 1%), it sets them to 100%. Nothing changes while ArkVid runs.
@@ -136,6 +137,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 
 - Set A and B (I and O). The section between them loops while the Loop button is in A-B form.
 - I (or O) on the play head's own A (or B), within half a frame, removes that point. Removing one closes the Loop Cutter. While the play head sits on A (or B), that button turns red (#FB7185) instead of blue. Each point shows its own tick on the seek bar; the band between them needs both.
+- The seek bar takes clicks over the whole blank strip round its line, along its whole length, in every bar style: 20 px above and 20 px below, from the bar's top edge to the buttons (the user, 2026-12-30).
 - A press or drag on the seek bar snaps to A, B or a marker within 8 px (times the interface scale). Measured: 5 px right and 7 px left of each land on it; 12 px does not.
 - The Loop Cutter stays off until A and B are both set: the bar button and the menu row are grey, and C or L shows "Set A (I) and B (O) first".
 - Export the section to a new file. Two modes; each chip's hint sits under the chips:
@@ -288,7 +290,7 @@ All three run as GPU shaders in one chain. Each one has a toggle to show the ori
 - A click on the right-hand time switches it between the total and the time left ("-00:40:00"), saved as `show_remaining`.
 - The seek track takes the room between the controls; the times drop out when it would be under 48 px.
 - The window title always names the app and its version: "ArkVid 0.7.8", or "<video> - ArkVid 0.7.8".
-- A gear button opens Settings: the bar style (Panel, Glass; Ctrl+B too), Check for updates with the version, and Install ArkVid while the running copy is not installed. A check the user asks for reports its result in the OSD.
+- A gear button opens Settings: the bar style (Panel, Glass, Liquid Glass; Ctrl+B too), Check for updates with the version, and Install ArkVid while the running copy is not installed. A check the user asks for reports its result in the OSD.
 - A click on the video pauses or plays at once; a double click goes fullscreen and undoes the first click's pause, as MPC-HC.
 - Media keys and the system media controls work, also with ArkVid in the background: play/pause, play, pause, stop, next and previous (through ArkVid's playlist), forward and rewind (10 s). Volume keys change the system volume, as in every player.
 - A sideways scroll does nothing: no timeline scrubbing on Windows or macOS.

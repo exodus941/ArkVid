@@ -335,7 +335,9 @@ pub fn rows(level: Level, s: &State) -> Vec<Row> {
         ],
         Level::Style => vec![
             row(Item::Style(0), "Panel", concat!(ctrl!(), "+B"), s.style == 0),
-            row(Item::Style(1), "Glass", "", s.style == 1),        ],
+            row(Item::Style(1), "Glass", "", s.style == 1),
+            row(Item::Style(4), "Liquid Glass", "", s.style == 4),
+        ],
     }
 }
 

@@ -8,30 +8,39 @@ use resvg::tiny_skia::{GradientStop, LinearGradient, Paint, Pixmap, Point, Rect,
 pub enum Style {
     Panel,
     Glass,
+    /// a slab of glass that bends the video under it (glass.glsl draws it in mpv)
+    Liquid,
 }
 
 impl Style {
     pub fn next(self) -> Self {
         match self {
             Style::Panel => Style::Glass,
-            Style::Glass => Style::Panel,
+            Style::Glass => Style::Liquid,
+            Style::Liquid => Style::Panel,
         }
     }
     /// The user picks Panel or Glass; a stored Compact becomes Panel, Compact Glass Glass.
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 | 3 => Style::Glass,
+            4 => Style::Liquid,
             _ => Style::Panel,
         }
     }
     pub fn to_u8(self) -> u8 {
-        self as u8
+        // 2 and 3 were the Compact styles: a stored one must not turn into Liquid
+        match self {
+            Style::Panel => 0,
+            Style::Glass => 1,
+            Style::Liquid => 4,
+        }
     }
     /// Bar height in design px.
     pub fn height(self) -> f32 {
         match self {
             Style::Panel => 88.0,
-            Style::Glass => 112.0,
+            Style::Glass | Style::Liquid => 112.0,
         }
     }
 }
@@ -222,6 +231,12 @@ pub struct Bar {
     pub icons: Icons,
     /// picture-in-picture: its own buttons, Glass
     pub pip: bool,
+    /// the bar's place in the window: its left edge, and how far its foot is above the
+    /// window's (Liquid stays on the picture)
+    pub x0: f32,
+    pub lift: f32,
+    /// Liquid: mpv draws the glass under the bar now
+    pub on_glass: bool,
     /// the time item's width in design px, measured each draw
     time_w: f32,
 }
@@ -231,6 +246,9 @@ impl Bar {
         Bar {
             style: Style::Panel,
             pip: false,
+            x0: 0.0,
+            lift: 0.0,
+            on_glass: false,
             time_w: 96.0,
             scale: 1.0,
             width: 1280.0,
@@ -251,16 +269,17 @@ impl Bar {
     pub fn content_top_px(&self) -> f32 {
         let top = match self.style {
             Style::Panel => 0.0,
-            Style::Glass => 24.0,
+            Style::Glass | Style::Liquid => 24.0,
         };
         top * self.scale
     }
 
-    /// Markers win over the seek track they sit on.
+    /// Markers win over the seek track they sit on, and every control over its blank strip.
     pub fn hit(&self, x: f32, y: f32) -> Option<Act> {
         self.hits
             .iter()
             .find(|h| matches!(h.act, Act::Marker(_)) && inside(&h.r, x, y))
+            .or_else(|| self.hits.iter().find(|h| h.act != Act::Seek && inside(&h.r, x, y)))
             .or_else(|| self.hits.iter().find(|h| inside(&h.r, x, y)))
             .map(|h| h.act)
     }
@@ -326,7 +345,13 @@ impl Bar {
                 fill(&mut pm, rect(0.0, 0.0, w, h), &paint(PANEL, 0.88));
                 fill(&mut pm, rect(0.0, 0.0, w, s.round().max(1.0)), &paint(LINE, 1.0));
             }
-            Style::Glass => {
+            // over the picture mpv has drawn the glass; with no picture, Glass's fade
+            Style::Liquid if self.on_glass => {
+                // Windows passes clicks through pixels with no alpha: they paused the video
+                // behind the glass. 1/255 of black is not seen and takes them.
+                fill(&mut pm, rect(8.0 * s, 24.0 * s, w - 16.0 * s, 80.0 * s), &paint(0, 1.0 / 255.0));
+            }
+            Style::Glass | Style::Liquid => {
                 let grad = LinearGradient::new(
                     Point::from_xy(0.0, 0.0),
                     Point::from_xy(0.0, h),
@@ -343,9 +368,10 @@ impl Bar {
 
         let (seek_cy, row_cy) = match st {
             Style::Panel => (20.0, 56.0),
-            Style::Glass => (44.0, 80.0),
+            Style::Glass | Style::Liquid => (44.0, 80.0),
         };
-        let pad = 16.0 * s;
+        // the glass slab is 8 px inside the bar; its corners need more room
+        let pad = if st == Style::Liquid { 24.0 } else { 16.0 } * s;
         let gap = 4.0 * s;
 
         let (left, right) = if self.pip { (PIP_LEFT, PIP_RIGHT) } else { (LEFT, RIGHT) };
@@ -416,7 +442,11 @@ impl Bar {
         let th = 4.0 * s;
         let tr = rect(tx0, cy - th / 2.0, tx1 - tx0, th);
         self.seek_track = tr;
-        self.hits.push(Hit { act: Act::Seek, r: rect(tx0, cy - 12.0 * s, tx1 - tx0, 24.0 * s) });
+        // the whole blank strip round the line, from the bar's top edge to the buttons, in
+        // every style: the user pressed 11 to 16 px above it and nothing answered (2026-12-30)
+        let kr = 6.0 * s;
+        let reach = 20.0 * s;
+        self.hits.push(Hit { act: Act::Seek, r: rect(tx0, cy - reach, tx1 - tx0, reach * 2.0) });
         rrect(pm, tr, th, &paint(S600, 1.0));
         let frac = |t: f64| if v.dur > 0.0 { (t / v.dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
         let fx = |t: f64| tx0 + (tx1 - tx0) * frac(t);
@@ -437,7 +467,6 @@ impl Bar {
             fill(pm, rect(mx - mw / 2.0, cy - 10.0 * s, mw, 8.0 * s), &paint(ROSE, 1.0));
             self.hits.push(Hit { act: Act::Marker(i), r: rect(mx - 4.0 * s, cy - 12.0 * s, 8.0 * s, 10.0 * s) });
         }
-        let kr = 6.0 * s;
         let kx = fx(pos);
         rrect(pm, rect(kx - kr, cy - kr, kr * 2.0, kr * 2.0), kr, &paint(S100, 1.0));
     }
@@ -512,7 +541,7 @@ impl Bar {
     }
 
     fn fg(&self) -> u32 {
-        if self.style == Style::Glass { S100 } else { S300 }
+        if self.style != Style::Panel { S100 } else { S300 }
     }
 
     fn btn_bg(&self, pm: &mut Pixmap, r: Rect, a: Act, on: bool, v: &View) {
@@ -571,7 +600,7 @@ mod fit_tests {
     /// 150% scale, no two controls overlap and every control lies inside the bar.
     #[test]
     fn bar_fits_smallest_window() {
-        for style in 0..4u8 {
+        for style in 0..5u8 {
             for (w, s) in [(1280.0, 1.0), (1920.0, 1.5)] {
                 let mut b = Bar::new();
                 b.style = Style::from_u8(style);
@@ -580,8 +609,16 @@ mod fit_tests {
                 // both audio buttons shown: the widest bar
                 let v = View { dur: 100.0, pos: 10.0, speed: 1.0, volume: 100.0, audio_tracks: true, audio_devs: true, ..Default::default() };
                 b.draw(&v);
-                // the seek track counts too: it must not run into a button either
-                let hits: Vec<&Hit> = b.hits.iter().filter(|h| !matches!(h.act, Act::Marker(_))).collect();
+                // the seek line counts too, as drawn (its handle's height): it must not run into
+                // a button either. Its click strip may, and there the button wins
+                let line = Hit { act: Act::Seek, r: rect(b.seek_track.left(), b.seek_track.top() - 4.0 * s, b.seek_track.width(), 12.0 * s) };
+                let hits: Vec<&Hit> = b.hits.iter().filter(|h| !matches!(h.act, Act::Marker(_) | Act::Seek)).chain([&line]).collect();
+                for h in &hits {
+                    for (fx, fy) in [(0.5, 0.02), (0.5, 0.5), (0.5, 0.98), (0.02, 0.5), (0.98, 0.5)] {
+                        let (x, y) = (h.r.left() + h.r.width() * fx, h.r.top() + h.r.height() * fy);
+                        assert_eq!(b.hit(x, y), Some(h.act), "style {style} {w}: a press on {:?} at {x},{y}", h.act);
+                    }
+                }
                 assert!(hits.iter().any(|h| h.act == Act::Open), "style {style}: no Open button");
                 let mut min_gap = f32::MAX;
                 for (i, a) in hits.iter().enumerate() {
