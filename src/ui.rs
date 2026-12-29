@@ -237,6 +237,8 @@ pub struct Bar {
     pub lift: f32,
     /// Liquid: mpv draws the glass under the bar now
     pub on_glass: bool,
+    /// Liquid: the picture's left and right edge, in the bar's pixels (equal: no picture)
+    pub seen: (f32, f32),
     /// the time item's width in design px, measured each draw
     time_w: f32,
 }
@@ -249,6 +251,7 @@ impl Bar {
             x0: 0.0,
             lift: 0.0,
             on_glass: false,
+            seen: (0.0, 0.0),
             time_w: 96.0,
             scale: 1.0,
             width: 1280.0,
@@ -345,11 +348,21 @@ impl Bar {
                 fill(&mut pm, rect(0.0, 0.0, w, h), &paint(PANEL, 0.88));
                 fill(&mut pm, rect(0.0, 0.0, w, s.round().max(1.0)), &paint(LINE, 1.0));
             }
-            // over the picture mpv has drawn the glass; with no picture, Glass's fade
+            // over the picture mpv has drawn the glass; the bar paints the slab beside it
             Style::Liquid if self.on_glass => {
                 // Windows passes clicks through pixels with no alpha: they paused the video
                 // behind the glass. 1/255 of black is not seen and takes them.
-                fill(&mut pm, rect(8.0 * s, 24.0 * s, w - 16.0 * s, 80.0 * s), &paint(0, 1.0 / 255.0));
+                let slab = rect((8.0 * s).round(), (24.0 * s).round(), (w - 16.0 * s).round(), (80.0 * s).round());
+                let (a, b) = (self.seen.0.max(slab.left()), self.seen.1.min(slab.right()));
+                if b - a < slab.width() {
+                    // the glass over black: its #101010 at 66%
+                    rrect(&mut pm, slab, 8.0 * s, &paint(0x0B0B0B, 1.0));
+                }
+                if b > a {
+                    let mut p = paint(0, 1.0 / 255.0);
+                    p.blend_mode = resvg::tiny_skia::BlendMode::Source;
+                    fill(&mut pm, rect(a, slab.top(), b - a, slab.height()), &p);
+                }
             }
             Style::Glass | Style::Liquid => {
                 let grad = LinearGradient::new(

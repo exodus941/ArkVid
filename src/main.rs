@@ -2376,7 +2376,7 @@ impl App {
             }
         }
         // last, so it bends the picture as shown
-        if self.bar.on_glass {
+        if self.bar.on_glass && self.picture.2 > 0.0 {
             shaders.push(format!("{dir}/glass.glsl"));
         }
         self.set_once("glsl-shaders", &shaders.join("\n"));
@@ -2400,43 +2400,57 @@ impl App {
         );
         opts.push(',');
         opts.push_str(&filters::sharpen_opts(self.ab_hold.as_ref().unwrap_or(&self.side.filter)));
-        if self.bar.on_glass {
+        if self.bar.on_glass && self.picture.2 > 0.0 {
             let s = self.bar.scale;
+            // the slab in the picture's pixels; past its sides the bar paints the rest
+            let (bx, bw) = self.glass_span();
             // whole pixels: the 1 px outline blurs over two on a fraction
-            let (x0, foot) = ((8.0 * s).round(), (self.picture.3 - 8.0 * s).round());
+            let (x0, foot) = ((bx - self.picture.0 + 8.0 * s).round(), (self.picture.3 - 8.0 * s).round());
             opts.push_str(&format!(
                 ",glass_a={:.3},glass_x0={x0:.1},glass_y0={:.1},glass_x1={:.1},glass_y1={foot:.1},glass_s={s:.3}",
                 self.alpha.clamp(0.0, 1.0),
                 (self.picture.3 - (112.0 - 24.0) * s).round(),
-                self.picture.2 - x0,
+                (bx + bw - self.picture.0 - 8.0 * s).round(),
             ));
         }
         opts
     }
 
-    /// Liquid Glass: where the picture is, whether the bar fits on it, and the glass's
-    /// opacity with the bar's. No picture, or one too narrow for the buttons: plain Glass.
+    /// Liquid Glass: where the picture is, and the glass's opacity with the bar's. mpv draws
+    /// the glass over the picture; the bar paints the slab where there is none (black sides,
+    /// an empty window). It once fell back to Glass on a picture under 1280 px wide: an
+    /// upright video never had it (the user, 2026-12-30).
     fn glass_follow(&mut self) {
         let liquid = self.bar.style == Style::Liquid && self.pip.is_none();
         // one question to mpv, and none while a control is held: each waits for mpv, which is
         // busy seeking then (eight a time made presses wait 50 ms instead of 10)
-        if liquid && self.drag.is_none() && self.glass_at.elapsed() >= Duration::from_millis(100) {
-            let t0 = Instant::now();
-            let d: serde_json::Value = self.mpv().get("osd-dimensions").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-            if t0.elapsed() >= Duration::from_millis(100) {
-                log(&format!("glass: mpv answered after {} ms", t0.elapsed().as_millis()));
+        if liquid && self.drag.is_none() && (!self.bar.on_glass || self.glass_at.elapsed() >= Duration::from_millis(100)) {
+            let s = self.bar.scale;
+            let (mut r, mut lift) = ((0.0, 0.0, 0.0, 0.0), 0.0);
+            if self.video.is_some() {
+                let t0 = Instant::now();
+                let d: serde_json::Value = self.mpv().get("osd-dimensions").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+                if t0.elapsed() >= Duration::from_millis(100) {
+                    log(&format!("glass: mpv answered after {} ms", t0.elapsed().as_millis()));
+                }
+                // mpv writes the numbers bare or in quotes, by version
+                let f = |n: &str| d[n].as_f64().or_else(|| d[n].as_str().and_then(|t| t.parse().ok())).unwrap_or(0.0) as f32;
+                let (w, h, l, t) = (f("w"), f("h"), f("ml").max(0.0), f("mt").max(0.0));
+                let p = (l, t, w - l - f("mr").max(0.0), h - t - f("mb").max(0.0));
+                let foot = h - t - p.3;
+                // a flat picture would hold the bar in the middle of the window, and a narrow one
+                // that ends above the window's foot is not under it: the bar is at the foot, all slab
+                if p.2 >= 1.0 && p.3 >= 240.0 * s && (p.2 >= 1280.0 * s || foot < 1.0) {
+                    (r, lift) = (p, foot);
+                }
             }
             self.glass_at = Instant::now();
-            // mpv writes the numbers bare or in quotes, by version
-            let f = |n: &str| d[n].as_f64().or_else(|| d[n].as_str().and_then(|t| t.parse().ok())).unwrap_or(0.0) as f32;
-            let (w, h, l, t) = (f("w"), f("h"), f("ml").max(0.0), f("mt").max(0.0));
-            let r = (l, t, w - l - f("mr").max(0.0), h - t - f("mb").max(0.0));
-            let fits = self.video.is_some() && r.2 >= 1280.0 * self.bar.scale && r.3 >= 240.0 * self.bar.scale;
-            if fits != self.bar.on_glass || (fits && r != self.picture) {
+            if !self.bar.on_glass || r != self.picture || lift != self.bar.lift {
                 self.picture = r;
-                self.bar.on_glass = fits;
-                (self.bar.x0, self.bar.lift) = if fits { (l, h - t - r.3) } else { (0.0, 0.0) };
-                log(&format!("glass {fits}: picture {r:?}"));
+                self.bar.on_glass = true;
+                self.bar.lift = lift;
+                self.bar.x0 = self.glass_span().0;
+                log(&format!("glass true: picture {r:?}, bar {:?}", self.glass_span()));
                 self.apply_shaders();
                 self.place_bar(true);
                 self.pdirty = true;
@@ -2447,10 +2461,16 @@ impl App {
             self.apply_shaders();
             self.place_bar(true);
         }
-        if self.bar.on_glass {
+        if self.bar.on_glass && self.picture.2 > 0.0 {
             let o = self.shader_opts();
             self.set_once("glsl-shader-opts", &o);
         }
+    }
+
+    /// Liquid Glass's bar in the window, left edge and width: on the picture when the buttons
+    /// fit there, else the whole window.
+    fn glass_span(&self) -> (f32, f32) {
+        if self.picture.2 >= 1280.0 * self.bar.scale { (self.picture.0, self.picture.2) } else { (0.0, self.size.0 as f32) }
     }
 
     /// The picture settings shown on screen, for an export with effects: the same
@@ -5983,7 +6003,12 @@ impl App {
 
     fn place_bar(&mut self, force: bool) {
         let (w, h) = self.size;
-        self.bar.width = if self.bar.on_glass { self.picture.2 } else { w as f32 };
+        self.bar.width = w as f32;
+        if self.bar.on_glass {
+            let (x, bw) = self.glass_span();
+            (self.bar.x0, self.bar.width) = (x, bw);
+            self.bar.seen = (self.picture.0 - x, self.picture.0 - x + self.picture.2);
+        }
         let bh = self.bar.height_px();
         let key = (self.view.clone(), self.bar.style, w, h);
         let a = (self.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
