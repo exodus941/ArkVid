@@ -61,6 +61,7 @@ pub fn running_installed() -> bool {
 #[cfg(windows)]
 mod reg {
     use super::*;
+    use crate::shellopen;
     use winreg::{enums::*, RegKey};
 
     fn software() -> std::io::Result<RegKey> {
@@ -82,8 +83,11 @@ mod reg {
     pub fn refresh(exe: &std::path::Path) {
         let want = format!("\"{}\" --new \"%1\"", exe.display());
         let have: Option<String> = software().and_then(|s| s.open_subkey(format!("Classes\\{PROG_VIDEO}\\shell\\open\\command"))).and_then(|k| k.get_value("")).ok();
-        if have.as_deref() != Some(want.as_str()) {
+        // 1.3.3: the open window takes Explorer's files itself (shellopen.rs)
+        let class: Option<String> = software().and_then(|s| s.open_subkey(format!("Classes\\{PROG_VIDEO}\\shell\\open\\DropTarget"))).and_then(|k| k.get_value("CLSID")).ok();
+        if have.as_deref() != Some(want.as_str()) || class.as_deref() != Some(shellopen::class_id().as_str()) {
             let r = register(exe);
+            notify();
             crate::log(&format!("file types refreshed: {}", r.is_ok()));
         }
     }
@@ -104,6 +108,8 @@ mod reg {
             k.set_value("", &name)?;
             k.create_subkey("DefaultIcon")?.0.set_value("", &icon)?;
             k.create_subkey("shell\\open\\command")?.0.set_value("", &open)?;
+            // Explorer tries this before the command: the open window gets the files itself
+            k.create_subkey("shell\\open\\DropTarget")?.0.set_value("CLSID", &shellopen::class_id())?;
         }
         for (e, prog) in exts() {
             classes.create_subkey(format!(".{e}\\OpenWithProgids"))?.0.set_value(prog, &"")?;
@@ -111,6 +117,7 @@ mod reg {
         let (app, _) = classes.create_subkey("Applications\\ArkVid.exe")?;
         app.set_value("FriendlyAppName", &APP)?;
         app.create_subkey("shell\\open\\command")?.0.set_value("", &open)?;
+        app.create_subkey("shell\\open\\DropTarget")?.0.set_value("CLSID", &shellopen::class_id())?;
         let (st, _) = app.create_subkey("SupportedTypes")?;
         for (e, _) in exts() {
             st.set_value(format!(".{e}"), &"")?;

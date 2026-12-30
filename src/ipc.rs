@@ -28,7 +28,7 @@ fn name() -> io::Result<Name<'static>> {
 
 /// How long a window may take to answer. A frozen one must not swallow the files: its
 /// backup ends it after 15 s (backup.rs) and does not know of them.
-const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+pub const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 /// Files sent to a window belong to whoever takes this first: the window's main thread, or
 /// its socket thread, which then tells the sender to look further.
@@ -39,7 +39,7 @@ impl Claim {
     pub fn take(&self) -> bool {
         !self.0.swap(true, Ordering::SeqCst)
     }
-    fn taken(&self) -> bool {
+    pub fn taken(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
 }
@@ -91,6 +91,21 @@ pub fn turn() -> Option<std::fs::File> {
         std::thread::sleep(Duration::from_millis(5));
     }
     Some(f)
+}
+
+/// Now, in ms since 1970.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// When this process was made, in the same ms. Explorer makes the processes of one selection
+/// right after each other; when their files arrive says little, a starting window takes them late.
+pub fn born() -> u64 {
+    #[cfg(windows)]
+    let age = crate::process_age_ms();
+    #[cfg(not(windows))]
+    let age = crate::START.get().map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+    now_ms().saturating_sub(age)
 }
 
 fn absolute(files: &[String]) -> Vec<String> {
@@ -150,7 +165,10 @@ fn ask(name: Name<'static>, line: &str) -> io::Result<String> {
 /// no window open, or when this very window is the one. A window that ended without a word
 /// is forgotten, and the next one asked; so is the next after one that does not answer.
 pub fn open_in_newest(files: &[String]) -> bool {
-    let line = request("play", &absolute(files).iter().map(|f| escape(f)).collect::<Vec<_>>());
+    let names = absolute(files).iter().map(|f| escape(f)).collect::<Vec<_>>();
+    let line = request(&format!("play2\t{}", born()), &names);
+    // windows before 1.3.3 know only this one, and say "no" to the other at once
+    let old = request("play", &names);
     let own = format!("-{}", std::process::id());
     for w in windows() {
         // the caller plays them itself; asking here would wait for the thread that asks
@@ -166,8 +184,16 @@ pub fn open_in_newest(files: &[String]) -> bool {
         if let Some(pid) = w.rsplit('-').next().and_then(|p| p.parse().ok()) {
             crate::mac::yield_front_to(pid);
         }
-        let Ok(n) = socket(&format!("-w{w}")).to_ns_name::<GenericNamespaced>() else { continue };
-        match ask(n, &line) {
+        let addr = || socket(&format!("-w{w}")).to_ns_name::<GenericNamespaced>();
+        let Ok(n) = addr() else { continue };
+        let t0 = Instant::now();
+        let mut answer = ask(n, &line);
+        if answer.as_deref().is_ok_and(|r| r == "no") && t0.elapsed() < Duration::from_millis(500) {
+            if let Ok(n) = addr() {
+                answer = ask(n, &old);
+            }
+        }
+        match answer {
             Ok(r) if r == "ok" => return true,
             // open, but closing or frozen
             Ok(_) => {}
@@ -211,7 +237,13 @@ pub fn serve_window(listener: Option<Listener>, proxy: EventLoopProxy<UserEv>) {
             let mut parts = line.trim_end_matches(['\r', '\n']).split('\t');
             let open = MINE.lock().unwrap().is_some();
             let claim = Claim::default();
-            let sent = open && parts.next() == Some("play") && proxy.send_event(UserEv::OpenHere(parts.map(unescape).collect(), Instant::now(), claim.clone())).is_ok();
+            // "play" is a launch of a version before 1.3.3, which does not say when it was made
+            let made = match parts.next() {
+                Some("play2") => parts.next().and_then(|t| t.parse().ok()),
+                Some("play") => Some(now_ms()),
+                _ => None,
+            };
+            let sent = open && made.is_some_and(|t| proxy.send_event(UserEv::OpenHere(parts.map(unescape).collect(), t, claim.clone())).is_ok());
             let t0 = Instant::now();
             while sent && !claim.taken() && t0.elapsed() < ANSWER_WITHIN {
                 std::thread::sleep(Duration::from_millis(5));

@@ -96,6 +96,8 @@ mod panel;
 mod playlist;
 mod rename;
 mod series;
+#[cfg(windows)]
+mod shellopen;
 mod sidecar;
 mod textedit;
 mod subs;
@@ -410,7 +412,10 @@ pub enum UserEv {
     #[cfg(target_os = "macos")]
     FinderOpen(Vec<String>),
     /// a launch in single-window mode gave this window its files, and when (ipc.rs)
-    OpenHere(Vec<String>, Instant, ipc::Claim),
+    OpenHere(Vec<String>, u64, ipc::Claim),
+    /// Explorer handed files to this process (shellopen.rs): one double-click or selection
+    #[cfg(windows)]
+    ShellOpen(Vec<String>, ipc::Claim),
     /// macOS: Cmd+Q or Quit from the Dock; quits as the close button does
     #[cfg(target_os = "macos")]
     Quit,
@@ -571,7 +576,7 @@ struct App {
     /// the mouse is selecting text in the field being typed in
     text_drag: bool,
     /// when Explorer or Finder last gave this window a file (open_here)
-    opened_at: Option<Instant>,
+    opened_at: Option<u64>,
     /// Liquid Glass: the picture in the window (x, y, width, height), and when it was read
     picture: (f32, f32, f32, f32),
     glass_at: Instant,
@@ -1519,6 +1524,8 @@ impl App {
         }
         self.cfg.save();
         ipc::unregister();
+        #[cfg(windows)]
+        shellopen::stop();
         // let go of the loaded file (the Mac lock clears its flag on drop)
         self.held = None;
         // and keep the next tick from taking it again
@@ -1752,11 +1759,22 @@ impl App {
 
     /// Files from Explorer or Finder for this window, in single-window mode: they play in
     /// place of the current file and the whole playlist. Explorer starts one process for each
-    /// file of a selection, so files that come within a second of the last ones join them.
+    /// file of a selection where it does not hand them over itself (shellopen.rs), so files of
+    /// launches made within 500 ms of each other join (`at`, ipc::born). At a second, by arrival,
+    /// the second of two quick double-clicks joined and did not play (the user, 2026-12-30).
     /// With no files (the app started again), the window only comes to the front.
-    fn open_here(&mut self, files: Vec<String>, at: Instant) {
+    fn open_here(&mut self, files: Vec<String>, at: u64) {
+        let soon = self.opened_at.is_some_and(|t| at.abs_diff(t) < 500);
         if self.mpv.is_none() {
-            self.files.extend(files);
+            // before the window: it opens with them, in place of the first ones unless they
+            // are one selection
+            if !files.is_empty() {
+                if !soon {
+                    self.files.clear();
+                }
+                self.files.extend(files);
+                self.opened_at = Some(at);
+            }
             return;
         }
         if let Some(w) = &self.window {
@@ -1773,7 +1791,7 @@ impl App {
             log("opened again: this window comes forward");
             return;
         }
-        let joins = self.opened_at.is_some_and(|t| at.saturating_duration_since(t) < Duration::from_secs(1)) && !self.pl.items.is_empty();
+        let joins = soon && !self.pl.items.is_empty();
         self.opened_at = Some(at);
         log(&format!("open here ({}): {files:?}", if joins { "joins the last" } else { "replaces" }));
         if joins {
@@ -2376,7 +2394,7 @@ impl App {
             }
         }
         // last, so it bends the picture as shown
-        if self.bar.on_glass && self.picture.2 > 0.0 {
+        if self.bar.seen.is_some() {
             shaders.push(format!("{dir}/glass.glsl"));
         }
         self.set_once("glsl-shaders", &shaders.join("\n"));
@@ -2400,33 +2418,32 @@ impl App {
         );
         opts.push(',');
         opts.push_str(&filters::sharpen_opts(self.ab_hold.as_ref().unwrap_or(&self.side.filter)));
-        if self.bar.on_glass && self.picture.2 > 0.0 {
-            let s = self.bar.scale;
-            // the slab in the picture's pixels; past its sides the bar paints the rest
-            let (bx, bw) = self.glass_span();
-            // whole pixels: the 1 px outline blurs over two on a fraction
-            let (x0, foot) = ((bx - self.picture.0 + 8.0 * s).round(), (self.picture.3 - 8.0 * s).round());
+        if self.bar.seen.is_some() {
+            // the slab in the picture's pixels; past the picture the bar paints the rest
+            let (p, g) = (self.picture, self.glass_slab());
             opts.push_str(&format!(
-                ",glass_a={:.3},glass_x0={x0:.1},glass_y0={:.1},glass_x1={:.1},glass_y1={foot:.1},glass_s={s:.3}",
+                ",glass_a={:.3},glass_x0={:.1},glass_y0={:.1},glass_x1={:.1},glass_y1={:.1},glass_s={:.3}",
                 self.alpha.clamp(0.0, 1.0),
-                (self.picture.3 - (112.0 - 24.0) * s).round(),
-                (bx + bw - self.picture.0 - 8.0 * s).round(),
+                g.0 - p.0,
+                g.1 - p.1,
+                g.2 - p.0,
+                g.3 - p.1,
+                self.bar.scale,
             ));
         }
         opts
     }
 
-    /// Liquid Glass: where the picture is, and the glass's opacity with the bar's. mpv draws
-    /// the glass over the picture; the bar paints the slab where there is none (black sides,
-    /// an empty window). It once fell back to Glass on a picture under 1280 px wide: an
-    /// upright video never had it (the user, 2026-12-30).
+    /// Liquid Glass: where the picture is, and the glass's opacity with the bar's. The bar is
+    /// at the window's foot and as wide as the window, as in the other styles (the user,
+    /// 2026-12-30). mpv draws the glass where the picture is under it; the bar paints the
+    /// slab where there is none (black sides, a black strip below, an empty window).
     fn glass_follow(&mut self) {
         let liquid = self.bar.style == Style::Liquid && self.pip.is_none();
         // one question to mpv, and none while a control is held: each waits for mpv, which is
         // busy seeking then (eight a time made presses wait 50 ms instead of 10)
         if liquid && self.drag.is_none() && (!self.bar.on_glass || self.glass_at.elapsed() >= Duration::from_millis(100)) {
-            let s = self.bar.scale;
-            let (mut r, mut lift) = ((0.0, 0.0, 0.0, 0.0), 0.0);
+            let mut r = (0.0, 0.0, 0.0, 0.0);
             if self.video.is_some() {
                 let t0 = Instant::now();
                 let d: serde_json::Value = self.mpv().get("osd-dimensions").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -2435,42 +2452,45 @@ impl App {
                 }
                 // mpv writes the numbers bare or in quotes, by version
                 let f = |n: &str| d[n].as_f64().or_else(|| d[n].as_str().and_then(|t| t.parse().ok())).unwrap_or(0.0) as f32;
-                let (w, h, l, t) = (f("w"), f("h"), f("ml").max(0.0), f("mt").max(0.0));
-                let p = (l, t, w - l - f("mr").max(0.0), h - t - f("mb").max(0.0));
-                let foot = h - t - p.3;
-                // a flat picture would hold the bar in the middle of the window, and a narrow one
-                // that ends above the window's foot is not under it: the bar is at the foot, all slab
-                if p.2 >= 1.0 && p.3 >= 240.0 * s && (p.2 >= 1280.0 * s || foot < 1.0) {
-                    (r, lift) = (p, foot);
-                }
+                let (l, t) = (f("ml").max(0.0), f("mt").max(0.0));
+                r = (l, t, (f("w") - l - f("mr").max(0.0)).max(0.0), (f("h") - t - f("mb").max(0.0)).max(0.0));
             }
             self.glass_at = Instant::now();
-            if !self.bar.on_glass || r != self.picture || lift != self.bar.lift {
-                self.picture = r;
+            let was = self.bar.seen;
+            self.picture = r;
+            self.bar.seen = self.glass_seen();
+            if !self.bar.on_glass || was != self.bar.seen {
                 self.bar.on_glass = true;
-                self.bar.lift = lift;
-                self.bar.x0 = self.glass_span().0;
-                log(&format!("glass true: picture {r:?}, bar {:?}", self.glass_span()));
+                log(&format!("glass true: picture {r:?}, under the slab {:?}", self.bar.seen));
                 self.apply_shaders();
                 self.place_bar(true);
                 self.pdirty = true;
             }
         } else if !liquid && self.bar.on_glass {
             self.bar.on_glass = false;
-            (self.bar.x0, self.bar.lift) = (0.0, 0.0);
+            self.bar.seen = None;
             self.apply_shaders();
             self.place_bar(true);
         }
-        if self.bar.on_glass && self.picture.2 > 0.0 {
+        if self.bar.seen.is_some() {
             let o = self.shader_opts();
             self.set_once("glsl-shader-opts", &o);
         }
     }
 
-    /// Liquid Glass's bar in the window, left edge and width: on the picture when the buttons
-    /// fit there, else the whole window.
-    fn glass_span(&self) -> (f32, f32) {
-        if self.picture.2 >= 1280.0 * self.bar.scale { (self.picture.0, self.picture.2) } else { (0.0, self.size.0 as f32) }
+    /// Liquid Glass's slab in the window: left, top, right, bottom, whole pixels.
+    fn glass_slab(&self) -> (f32, f32, f32, f32) {
+        let (s, w, h) = (self.bar.scale, self.size.0 as f32, self.size.1 as f32);
+        let r = |v: f32| (v * s).round();
+        (r(8.0), h - r(112.0) + r(24.0), w - r(8.0), h - r(112.0) + r(24.0) + r(80.0))
+    }
+
+    /// The part of the slab with the picture under it, in the bar's pixels.
+    fn glass_seen(&self) -> Option<(f32, f32, f32, f32)> {
+        let (p, g) = (self.picture, self.glass_slab());
+        let (l, t, r, b) = (p.0.max(g.0), p.1.max(g.1), (p.0 + p.2).min(g.2), (p.1 + p.3).min(g.3));
+        let top = self.size.1 as f32 - self.bar.height_px() as f32;
+        (r - l >= 1.0 && b - t >= 1.0).then_some((l, t - top, r, b - top))
     }
 
     /// The picture settings shown on screen, for an export with effects: the same
@@ -3674,8 +3694,8 @@ impl App {
         self.open_panel(None);
         let Some(r) = self.bar.rect_of(a) else { return };
         // above the bar's content, as the panels open
-        let top = self.size.1 as f32 - self.bar.lift - self.bar.height_px() as f32 + self.bar.content_top_px();
-        let p = self.menu_point((r.left() + self.bar.x0) as i32, top as i32);
+        let top = self.size.1 as f32 - self.bar.height_px() as f32 + self.bar.content_top_px();
+        let p = self.menu_point(r.left() as i32, top as i32);
         let work = self.menu_work(p.x, p.y);
         let (_, w, full_h, hits) = self.draw_menu(level, None);
         let h = full_h.min(work.h);
@@ -4107,8 +4127,8 @@ impl App {
             Open::ConfirmDelete(_) | Open::Rename => None,
         };
         // above the bar's content, not above Glass's fade
-        let bar_top = self.size.1 as f32 - self.bar.lift - self.bar.height_px() as f32 + self.bar.content_top_px();
-        let cx = anchor.map(|r| self.bar.x0 + r.left() + r.width() / 2.0).unwrap_or(self.size.0 as f32 / 2.0);
+        let bar_top = self.size.1 as f32 - self.bar.height_px() as f32 + self.bar.content_top_px();
+        let cx = anchor.map(|r| r.left() + r.width() / 2.0).unwrap_or(self.size.0 as f32 / 2.0);
         let (pw, ph) = (pm.width() as f32, pm.height() as f32);
         let x = (cx - pw / 2.0).clamp(8.0 * s, (self.size.0 as f32 - pw - 8.0 * s).max(8.0 * s));
         let y = (bar_top - ph - 8.0 * s).max(8.0 * s);
@@ -6004,17 +6024,12 @@ impl App {
     fn place_bar(&mut self, force: bool) {
         let (w, h) = self.size;
         self.bar.width = w as f32;
-        if self.bar.on_glass {
-            let (x, bw) = self.glass_span();
-            (self.bar.x0, self.bar.width) = (x, bw);
-            self.bar.seen = (self.picture.0 - x, self.picture.0 - x + self.picture.2);
-        }
         let bh = self.bar.height_px();
         let key = (self.view.clone(), self.bar.style, w, h);
         let a = (self.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         if force || self.drawn.as_ref() != Some(&key) {
             let pm = self.bar.draw(&self.view);
-            self.ov[BAR as usize].present(pm.data(), pm.width() as i32, bh as i32, self.bar.x0 as i32, h as i32 - self.bar.lift as i32 - bh as i32, a);
+            self.ov[BAR as usize].present(pm.data(), pm.width() as i32, bh as i32, 0, h as i32 - bh as i32, a);
             if let Some(p) = &self.dump {
                 let _ = pm.save_png(p);
             }
@@ -6076,8 +6091,8 @@ impl App {
                     }).unwrap_or_default(),
                     _ => a.tip(),
                 };
-                let top = self.size.1 as f32 - self.bar.lift - self.bar.height_px() as f32;
-                Some((name, Some((self.bar.x0 + self.tip_cursor.0, top + self.tip_cursor.1))))
+                let top = self.size.1 as f32 - self.bar.height_px() as f32;
+                Some((name, Some((self.tip_cursor.0, top + self.tip_cursor.1))))
             }
             _ => None,
         });
@@ -7048,6 +7063,24 @@ impl ApplicationHandler<UserEv> for App {
                     log(&format!("open here: answered too late, {files:?} went elsewhere"));
                 }
             }
+            #[cfg(windows)]
+            UserEv::ShellOpen(files, claim) => {
+                if !claim.take() {
+                    log(&format!("explorer drop: answered too late, {files:?} went elsewhere"));
+                } else if self.cfg.multi_instance {
+                    // each file a window of its own
+                    if let Ok(exe) = std::env::current_exe() {
+                        for f in &files {
+                            let _ = std::process::Command::new(&exe).arg("--new").arg(f).spawn();
+                        }
+                    }
+                } else if !ipc::open_in_newest(&files) {
+                    // COM asks any one of the open windows; the one opened last is this one.
+                    // The call holds the whole selection, so it never joins the last files
+                    self.opened_at = None;
+                    self.open_here(files, ipc::now_ms());
+                }
+            }
             UserEv::Wake => {}
             UserEv::Snapshot(Ok((tmp, name))) => self.snapshot_save(&tmp, &name),
             UserEv::Deleted(p, forever, r) => {
@@ -7072,7 +7105,7 @@ impl ApplicationHandler<UserEv> for App {
                     // Finder tells one running copy, not always the window opened last; that
                     // window gets the files even when this one is empty
                     if !ipc::open_in_newest(&files) {
-                        self.open_here(files, Instant::now());
+                        self.open_here(files, ipc::now_ms());
                     }
                 } else if self.video.is_none() && self.pl.items.is_empty() && self.restore.is_none() {
                     self.add_files(files, true);
@@ -8016,7 +8049,7 @@ fn main() {
     let window_listener = ipc::register();
     drop(turn);
     // the files of this launch may be the first of a selection
-    let opened_at = START.get().copied().filter(|_| !files.is_empty());
+    let opened_at = Some(ipc::born()).filter(|_| !files.is_empty());
     #[cfg(windows)]
     std::thread::spawn(install::refresh_registration);
     mark("hand-over socket");
@@ -8210,6 +8243,8 @@ fn main() {
     };
     ipc::serve(listener, el.create_proxy());
     ipc::serve_window(window_listener, el.create_proxy());
+    #[cfg(windows)]
+    shellopen::serve(el.create_proxy());
     if update::enabled() && !updated {
         update::spawn_check(el.create_proxy(), false);
         // the font list refreshes silently at launch (a week between fetches)

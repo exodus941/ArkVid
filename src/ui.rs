@@ -231,14 +231,10 @@ pub struct Bar {
     pub icons: Icons,
     /// picture-in-picture: its own buttons, Glass
     pub pip: bool,
-    /// the bar's place in the window: its left edge, and how far its foot is above the
-    /// window's (Liquid stays on the picture)
-    pub x0: f32,
-    pub lift: f32,
-    /// Liquid: mpv draws the glass under the bar now
+    /// Liquid is up: the slab, and mpv's glass where the picture is
     pub on_glass: bool,
-    /// Liquid: the picture's left and right edge, in the bar's pixels (equal: no picture)
-    pub seen: (f32, f32),
+    /// Liquid: the part of the slab with the picture under it (left, top, right, bottom)
+    pub seen: Option<(f32, f32, f32, f32)>,
     /// the time item's width in design px, measured each draw
     time_w: f32,
 }
@@ -248,10 +244,8 @@ impl Bar {
         Bar {
             style: Style::Panel,
             pip: false,
-            x0: 0.0,
-            lift: 0.0,
             on_glass: false,
-            seen: (0.0, 0.0),
+            seen: None,
             time_w: 96.0,
             scale: 1.0,
             width: 1280.0,
@@ -353,15 +347,12 @@ impl Bar {
                 // Windows passes clicks through pixels with no alpha: they paused the video
                 // behind the glass. 1/255 of black is not seen and takes them.
                 let slab = rect((8.0 * s).round(), (24.0 * s).round(), (w - 16.0 * s).round(), (80.0 * s).round());
-                let (a, b) = (self.seen.0.max(slab.left()), self.seen.1.min(slab.right()));
-                if b - a < slab.width() {
-                    // the glass over black: its #101010 at 66%
-                    rrect(&mut pm, slab, 8.0 * s, &paint(0x0B0B0B, 1.0));
-                }
-                if b > a {
+                // the glass over black: its #101010 at 66%
+                rrect(&mut pm, slab, 8.0 * s, &paint(0x0B0B0B, 1.0));
+                if let Some((l, t, r, b)) = self.seen {
                     let mut p = paint(0, 1.0 / 255.0);
                     p.blend_mode = resvg::tiny_skia::BlendMode::Source;
-                    fill(&mut pm, rect(a, slab.top(), b - a, slab.height()), &p);
+                    fill(&mut pm, rect(l, t, r - l, b - t), &p);
                 }
             }
             Style::Glass | Style::Liquid => {
